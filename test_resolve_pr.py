@@ -11,7 +11,8 @@ spec.loader.exec_module(resolver)
 
 def pr(base, sha='a' * 40, number=30895):
     return {'number': number, 'html_url': f'https://github.com/openwrt/packages/pull/{number}',
-            'base': {'ref': base, 'repo': {'full_name': 'openwrt/packages'}},
+            'base': {'ref': base, 'sha': 'b' * 40,
+                     'repo': {'full_name': 'openwrt/packages'}},
             'head': {'sha': sha}, 'changed_files': 1}
 
 
@@ -63,6 +64,10 @@ class ResolvePRTests(unittest.TestCase):
     def test_rejects_invalid_sha_and_repo(self):
         with self.assertRaises(ValueError):
             resolver.select(pr('master', sha='short'), ['net/netbird/Makefile'])
+        wrong_base = pr('master')
+        wrong_base['base']['sha'] = 'short'
+        with self.assertRaises(ValueError):
+            resolver.select(wrong_base, ['net/netbird/Makefile'])
         wrong = pr('master')
         wrong['base']['repo']['full_name'] = 'someone/else'
         with self.assertRaises(ValueError):
