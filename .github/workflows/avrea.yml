@@ -1,5 +1,5 @@
 ---
-name: Avrea runner preflight
+name: GitHub runner preflight
 
 "on":
   push:
@@ -19,10 +19,10 @@ jobs:
         include:
           - arch: x86_64
             machine: x86_64
-            runner: avrea-ubuntu-latest-4-vcpu
+            runner: ubuntu-24.04
           - arch: arm64
             machine: aarch64
-            runner: avrea-ubuntu-latest-arm-4-vcpu
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
@@ -41,12 +41,19 @@ jobs:
         run: |
           set -euo pipefail
           command -v docker
-          command -v qemu-system-x86_64 || true
+          docker info >/dev/null
           test -c /dev/net/tun
-          test -c /dev/kvm
-          command -v nft || true
-          command -v iptables || true
-          echo 'KVM is available'
+          if test -c /dev/kvm; then
+            echo 'KVM device present'
+          else
+            echo 'KVM unavailable; QEMU TCG required'
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y iproute2 iptables
+          sudo ip netns add nb-preflight
+          sudo ip netns del nb-preflight
+          sudo iptables -L -n >/dev/null
+          df -h "$RUNNER_TEMP"
       - name: Validate harness
         shell: bash
         run: |

@@ -27,11 +27,13 @@ class BuildMatrixTests(unittest.TestCase):
         self.assertNotIn('packages_ref:', workflow)
 
 
-    def test_all_jobs_use_avrea_runners(self):
-        workflow = WORKFLOW.read_text()
-        self.assertNotIn('runs-on: ubuntu-latest', workflow)
-        self.assertIn('Resolve and validate NetBird PR', workflow)
-        self.assertIn('Human-readable E2E report', workflow)
+    def test_github_runner_preflight_checks_both_architectures(self):
+        workflow = (BUILD.parent / '.github/workflows/avrea.yml').read_text()
+        self.assertIn('runner: ubuntu-24.04', workflow)
+        self.assertIn('runner: ubuntu-24.04-arm', workflow)
+        self.assertNotIn('avrea-ubuntu', workflow)
+        self.assertIn('df -h', workflow)
+        self.assertIn('/dev/net/tun', workflow)
 
 
     def test_untrusted_pr_build_receives_no_github_token(self):
