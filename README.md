@@ -1,6 +1,6 @@
 # OpenWrt NetBird QEMU E2E
 
-Standalone, disposable OpenWrt package test on [Avrea](https://docs.avrea.com/runners/). Requires no separate repository checkout or permanent runner network changes.
+Standalone, disposable OpenWrt package test on standard GitHub-hosted x86_64 and arm64 Ubuntu runners. Requires no separate repository checkout or permanent runner network changes.
 
 ## Run
 
@@ -10,9 +10,9 @@ For a `master` PR, the build uses matching x86/64 and armsr/armv8 **OpenWrt mast
 
 The workflow needs no prebuilt image, APK URL, or long-lived credentials:
 
-1. On x86_64 Avrea build runners, cross-compile the NetBird package from the resolved PR head using the matching checksum-verified release or snapshot x86/64 and armsr/armv8 SDKs.
+1. On x86_64 GitHub-hosted build runners, cross-compile the NetBird package from the resolved PR head using the matching checksum-verified release or snapshot x86/64 and armsr/armv8 SDKs.
 2. Re-sign only temporary copies of the built APKs into signed local APK v3 repositories; build x86_64 and arm64 OpenWrt images with matching ImageBuilders.
-3. Upload architecture-specific images and SHA-256 manifests as workflow artifacts. Download and verify the manifest on each target-architecture Avrea runner.
+3. Upload architecture-specific images and SHA-256 manifests as workflow artifacts. Download and verify the manifest on each target-architecture GitHub-hosted runner.
 4. Boot the upstream combined NetBird server fixture, create an ephemeral owner/PAT and a two-use setup key, and enroll a known-good Docker peer.
 5. Boot the OpenWrt guest with **only one TAP NIC**, enroll it, require P2P plus a fresh overlay nonce, restart with `NB_FORCE_RELAY=true`, and require `Relayed` plus a second, distinct nonce.
 6. Read back cleanup: no named namespace, host TAP/bridge/gateway, fixture container, peer, payload server, firewall rule, temporary image, or fixture credential directory.
@@ -27,4 +27,4 @@ bash -n build-image.sh run-e2e.sh harness.sh verify-cleanup.sh fixtures/upstream
 shellcheck build-image.sh run-e2e.sh harness.sh verify-cleanup.sh guest-e2e.sh fixtures/upstream/*.sh
 ```
 
-`build-image.sh x86_64|arm64 OUTPUT_DIR` requires an x86_64 Linux host and the official OpenWrt release downloads. `run-e2e.sh x86_64|arm64 IMAGE` requires a disposable root-capable host with Docker, TUN and the architecture's QEMU binary. The x86 guest uses KVM; the ARM guest currently uses TCG on Avrea because its nested ARM KVM run reproducibly stalled in the guest kernel's RCU path. Use the GitHub workflow for the complete integration gate.
+`build-image.sh x86_64|arm64 OUTPUT_DIR` requires an x86_64 Linux host and the official OpenWrt release downloads. `run-e2e.sh x86_64|arm64 IMAGE` requires a disposable root-capable host with Docker, TUN and the architecture's QEMU binary. The x86 guest requests KVM (the GitHub-hosted x86 preflight found `/dev/kvm`); the GitHub-hosted ARM runner lacks `/dev/kvm`, so its arm64 guest uses TCG. The full workflow, not the preflight, proves the overlay gate.

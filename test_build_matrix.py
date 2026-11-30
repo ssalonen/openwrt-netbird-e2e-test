@@ -28,13 +28,23 @@ class BuildMatrixTests(unittest.TestCase):
 
 
     def test_github_runner_preflight_checks_both_architectures(self):
-        workflow = (BUILD.parent / '.github/workflows/avrea.yml').read_text()
+        workflow = (BUILD.parent / '.github/workflows/runner-preflight.yml').read_text()
         self.assertIn('runner: ubuntu-24.04', workflow)
         self.assertIn('runner: ubuntu-24.04-arm', workflow)
         self.assertNotIn('avrea-ubuntu', workflow)
         self.assertIn('df -h', workflow)
         self.assertIn('/dev/net/tun', workflow)
 
+
+    def test_e2e_uses_github_hosted_runners(self):
+        workflow = WORKFLOW.read_text()
+        self.assertIn('runs-on: ubuntu-24.04', workflow)
+        self.assertIn('runner: ubuntu-24.04-arm', workflow)
+        self.assertNotIn('avrea-ubuntu', workflow)
+        self.assertIn('Resolve and validate NetBird PR', workflow)
+        self.assertIn('Human-readable E2E report', workflow)
+        self.assertIn('test -c /dev/net/tun', workflow)
+        self.assertNotIn('test -c /dev/kvm && test -c /dev/net/tun', workflow)
 
     def test_untrusted_pr_build_receives_no_github_token(self):
         workflow = WORKFLOW.read_text()

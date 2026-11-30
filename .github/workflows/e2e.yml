@@ -13,7 +13,7 @@ permissions:
 jobs:
   prepare:
     name: Resolve and validate NetBird PR
-    runs-on: avrea-ubuntu-latest-4-vcpu
+    runs-on: ubuntu-24.04
     outputs:
       pr_number: ${{ steps.pr.outputs.pr_number }}
       head_sha: ${{ steps.pr.outputs.head_sha }}
@@ -36,7 +36,7 @@ jobs:
   build-image:
     name: Build ${{ matrix.arch }} OpenWrt image from PR package
     needs: prepare
-    runs-on: avrea-ubuntu-latest-8-vcpu
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -110,9 +110,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: avrea-ubuntu-latest-4-vcpu
+            runner: ubuntu-24.04
           - arch: arm64
-            runner: avrea-ubuntu-latest-arm-4-vcpu
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v7
@@ -131,7 +131,8 @@ jobs:
           echo "NETBIRD_TEST_VERSION=$NETBIRD_TEST_VERSION" >> "$GITHUB_ENV"
           sudo apt-get update -qq
           sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-efi-aarch64 iproute2 iptables netcat-openbsd
-          test -c /dev/kvm && test -c /dev/net/tun
+          test -c /dev/net/tun
+          if [[ '${{ matrix.arch }}' == x86_64 ]]; then test -c /dev/kvm; fi
       - name: Start fixture and reference peer, run TAP-only QEMU
         id: runtime
         run: sudo RUNNER_TEMP="$RUNNER_TEMP" NETBIRD_TEST_VERSION="$NETBIRD_TEST_VERSION" E2E_RESULT_DIR="$RUNNER_TEMP" GITHUB_RUN_ID="$GITHUB_RUN_ID" ./run-e2e.sh '${{ matrix.arch }}' "$RUNNER_TEMP/image/guest-${{ matrix.arch }}.img.gz"
@@ -161,7 +162,7 @@ jobs:
     name: Human-readable E2E report
     needs: [prepare, build-image, e2e]
     if: always()
-    runs-on: avrea-ubuntu-latest-4-vcpu
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v7
