@@ -43,5 +43,17 @@ class ProvenanceTests(unittest.TestCase):
                                   'snapshot', 'x86_64', 'a' * 40, 30896, lambda short: 'b' * 40)
 
 
+    def test_git_patch_header_expands_snapshot_commit_without_api_token(self):
+        line = b'From 899e928421cf1f6c729db32fc10816720cc98f16 Mon Sep 17 00:00:00 2001\n'
+        self.assertEqual(provenance.parse_patch_header('899e928421', line),
+                         '899e928421cf1f6c729db32fc10816720cc98f16')
+
+    def test_git_patch_header_rejects_other_or_malformed_commit(self):
+        with self.assertRaisesRegex(ValueError, 'firmware commit'):
+            provenance.parse_patch_header('2777161847',
+                b'From 899e928421cf1f6c729db32fc10816720cc98f16 Mon Sep 17 00:00:00 2001\n')
+        with self.assertRaisesRegex(ValueError, 'firmware commit'):
+            provenance.parse_patch_header('899e928421', b'<html>login required</html>\n')
+
 if __name__ == '__main__':
     unittest.main()

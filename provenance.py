@@ -47,13 +47,27 @@ def record(work, output, base, release, arch, pr_commit, pr_number, resolve_comm
             'guest_image': {'filename': 'guest.img.gz', 'sha256': digest(output / 'guest.img.gz')}}
 
 
+def parse_patch_header(short, line):
+    if not re.fullmatch(r'[a-f0-9]{7,40}', short):
+        raise ValueError('invalid firmware commit prefix')
+    header = re.fullmatch(rb'From ([a-f0-9]{40}) Mon Sep 17 00:00:00 2001\r?\n', line)
+    if not header:
+        raise ValueError('unrecognized firmware commit patch header')
+    commit = header.group(1).decode('ascii')
+    if not commit.startswith(short):
+        raise ValueError('firmware commit does not match version.buildinfo')
+    return commit
+
+
 def resolve_commit(short):
-    headers = {'Accept': 'application/vnd.github+json'}
-    if os.environ.get('GITHUB_TOKEN'):
-        headers['Authorization'] = 'Bearer ' + os.environ['GITHUB_TOKEN']
-    url = f'https://api.github.com/repos/openwrt/openwrt/commits/{short}'
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as response:
-        return json.load(response)['sha']
+    if not re.fullmatch(r'[a-f0-9]{7,40}', short):
+        raise ValueError('invalid firmware commit prefix')
+    # Public patch endpoint avoids unauthenticated GitHub API rate limits on
+    # shared GitHub-hosted runners. Do not give PR-built code a GitHub token.
+    url = f'https://github.com/openwrt/openwrt/commit/{short}.patch'
+    with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': 'netbird-openwrt-e2e'}),
+                                timeout=30) as response:
+        return parse_patch_header(short, response.readline(128))
 
 
 if __name__ == '__main__':
