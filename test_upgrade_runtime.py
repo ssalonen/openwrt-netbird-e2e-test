@@ -168,7 +168,7 @@ class GuestFailureDiagnosticsTests(unittest.TestCase):
             log = Path(tmp) / 'console.log'
             log.write_text('guest boot\r\nsetup-key=SyntheticNeverShow\r\n'
                            'UPGRADE-STAGE: baseline-package\r\n'
-                           'FAIL: baseline APK not installed\r\n'
+                           'OpenWrt console: FAIL: baseline APK not installed\r\n'
                            'FAIL: Token SyntheticNeverShow\r\n')
             result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
                                     capture_output=True, text=True)

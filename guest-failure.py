@@ -22,7 +22,8 @@ FAILURES = {
 
 def main(path):
     lines = Path(path).read_text(errors='replace').splitlines()
-    safe = [line.strip('\r') for line in lines if line.strip('\r') in STAGES | FAILURES]
+    markers = STAGES | FAILURES
+    safe = [marker for line in lines for marker in markers if marker in line]
     for line in safe[-8:]:
         print(line)
     if not safe:
