@@ -9,6 +9,8 @@ STAGES = {
     'UPGRADE-STAGE: baseline-service',
     'UPGRADE-STAGE: baseline-enrollment',
     'UPGRADE-STAGE: baseline-state',
+    'UPGRADE-STAGE: baseline-p2p',
+    'UPGRADE-BASELINE-P2P-PASS',
     'UPGRADE-IN-PLACE-PASS',
     'UPGRADE-KEYLESS-PASS',
 }
@@ -19,6 +21,7 @@ FAILURES = {
     'FAIL: baseline daemon/CLI version mismatch',
     'FAIL: baseline state invalid',
     'FAIL: baseline overlay IP missing',
+    'FAIL: baseline P2P transfer not established',
     'FAIL: NetBird state/profile continuity invalid',
     'FAIL: candidate daemon/CLI version mismatch',
     'FAIL: state invalid after restart',

@@ -266,6 +266,13 @@ class GuestWiringTests(unittest.TestCase):
         failed = harness.split('if (( serial_rc != 0 ))', 1)[1].split("grep -F 'Connection type: P2P'", 1)[0]
         self.assertIn('python3 "$root/guest-failure.py" "$state/console.normalized"', failed)
 
+    def test_baseline_p2p_is_proved_before_in_place_upgrade(self):
+        guest = (ROOT / 'guest-version-upgrade.sh').read_text()
+        baseline_fetch = 'sh "$fw/guest-fetch.sh" "$peer_ip" "$port" p2p-nonce P2P'
+        self.assertIn(baseline_fetch, guest)
+        self.assertLess(guest.index(baseline_fetch), guest.index('echo UPGRADE-BASELINE-READY'))
+        self.assertLess(guest.index('echo UPGRADE-BASELINE-READY'), guest.index('echo UPGRADE-IN-PLACE-PASS'))
+
     def test_upgrade_uses_measured_final_version_and_ordered_target_checks(self):
         guest = (ROOT / 'guest-version-upgrade.sh').read_text()
         self.assertIn('guest-fetch.sh', guest)

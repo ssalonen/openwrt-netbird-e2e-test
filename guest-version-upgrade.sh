@@ -45,6 +45,9 @@ if [ ! -e "$checkpoint" ]; then
   printf '%s\n' "$baseline_ip" > "$checkpoint"
   echo "E2E-BASELINE-IP: $baseline_ip"
   echo "E2E-BASELINE-VERSION: $baseline_measured"
+  echo 'UPGRADE-STAGE: baseline-p2p'
+  sh "$fw/guest-fetch.sh" "$peer_ip" "$port" p2p-nonce P2P || fail 'baseline P2P transfer not established'
+  echo UPGRADE-BASELINE-P2P-PASS
   echo UPGRADE-BASELINE-READY
   n=0
   while [ ! -e "$fw/continue-upgrade" ] && [ "$n" -lt 90 ]; do n=$((n + 1)); sleep 2; done

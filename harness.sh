@@ -226,7 +226,7 @@ run)
     if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
         grep -Fx 'VERSION-UPGRADE-PASS' "$state/console.normalized"
         grep -Fx 'UPGRADE-BASELINE-READY' "$state/console.normalized"
-        for marker in UPGRADE-IN-PLACE-PASS UPGRADE-STATE-PASS UPGRADE-IP-PASS UPGRADE-KEYLESS-PASS UPGRADE-REBOOT-PASS UPGRADE-P2P-PASS UPGRADE-RELAY-PASS; do
+        for marker in UPGRADE-BASELINE-P2P-PASS UPGRADE-IN-PLACE-PASS UPGRADE-STATE-PASS UPGRADE-IP-PASS UPGRADE-KEYLESS-PASS UPGRADE-REBOOT-PASS UPGRADE-P2P-PASS UPGRADE-RELAY-PASS; do
             grep -Fx "$marker" "$state/console.normalized"
         done
     fi
