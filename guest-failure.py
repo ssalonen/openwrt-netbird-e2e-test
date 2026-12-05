@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Print only fixed, non-secret guest upgrade failure/stage markers."""
+import re
 import sys
 from pathlib import Path
 
@@ -8,6 +9,8 @@ STAGES = {
     'UPGRADE-STAGE: baseline-service',
     'UPGRADE-STAGE: baseline-enrollment',
     'UPGRADE-STAGE: baseline-state',
+    'UPGRADE-IN-PLACE-PASS',
+    'UPGRADE-KEYLESS-PASS',
 }
 FAILURES = {
     'FAIL: baseline APK not installed',
@@ -17,6 +20,11 @@ FAILURES = {
     'FAIL: baseline state invalid',
     'FAIL: baseline overlay IP missing',
     'FAIL: NetBird state/profile continuity invalid',
+    'FAIL: candidate daemon/CLI version mismatch',
+    'FAIL: state invalid after restart',
+    'FAIL: state invalid after P2P transfer',
+    'FAIL: P2P target-peer transport or upgrade-p2p-nonce payload mismatch',
+    'FAIL: Relayed target-peer transport or upgrade-relay-nonce payload mismatch',
 }
 
 
@@ -24,6 +32,10 @@ def main(path):
     lines = Path(path).read_text(errors='replace').splitlines()
     markers = STAGES | FAILURES
     safe = [marker for line in lines for marker in markers if marker in line]
+    for line in lines:
+        measured = re.search(r'E2E-CANDIDATE-ACTUAL: (?:unavailable|[0-9]+\.[0-9]+\.[0-9]+ [0-9]+\.[0-9]+\.[0-9]+)', line)
+        if measured:
+            safe.append(measured.group(0))
     for line in safe[-8:]:
         print(line)
     if not safe:

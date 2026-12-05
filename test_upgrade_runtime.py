@@ -191,6 +191,29 @@ class ApkDiagnosticsTests(unittest.TestCase):
             self.assertTrue(all(len(line) <= 160 for line in result.stdout.splitlines()))
 
 
+class VersionReadinessTests(unittest.TestCase):
+    def test_waits_for_exact_daemon_and_cli_transition(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'guest-status.sh').write_bytes((ROOT / 'guest-status.sh').read_bytes())
+            mock = root / 'bin'
+            mock.mkdir()
+            counter = root / 'calls'
+            (mock / 'netbird').write_text(
+                '#!/bin/sh\n'
+                'n=$(cat "$MOCK_COUNTER" 2>/dev/null || echo 0)\n'
+                'n=$((n+1)); echo "$n" > "$MOCK_COUNTER"\n'
+                'if [ "$n" -lt 2 ]; then printf "Daemon version: 0.82.0\\nCLI version: 0.84.0\\n"; '
+                'else printf "Daemon version: 0.84.0\\nCLI version: 0.84.0\\n"; fi\n')
+            (mock / 'netbird').chmod(0o755)
+            env = dict(os.environ, PATH=f'{mock}:{os.environ["PATH"]}',
+                       E2E_CONFIG_DIR=str(root), MOCK_COUNTER=str(counter), E2E_VERSION_ATTEMPTS='2')
+            self.assertEqual(script('guest-wait-version.sh', '0.84.0', env=env).returncode, 0)
+            self.assertEqual(counter.read_text().strip(), '2')
+            counter.unlink()
+            self.assertNotEqual(script('guest-wait-version.sh', '0.85.0', env=env).returncode, 0)
+
+
 class PackageInventoryTests(unittest.TestCase):
     def test_installed_apk_db_matches_exact_baseline_version(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -217,6 +240,20 @@ class GuestFailureDiagnosticsTests(unittest.TestCase):
             self.assertIn('FAIL: baseline APK not installed', result.stdout)
             self.assertIn('UPGRADE-STAGE: baseline-package', result.stdout)
             self.assertNotIn('SyntheticNeverShow', result.stdout + result.stderr)
+
+
+    def test_post_upgrade_failure_reports_only_fixed_reason_and_numeric_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            log.write_text('secret=never-show\nUPGRADE-KEYLESS-PASS\n'
+                           'E2E-CANDIDATE-ACTUAL: 0.82.0 0.84.0\n'
+                           'FAIL: P2P target-peer transport or upgrade-p2p-nonce payload mismatch\n')
+            result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn('E2E-CANDIDATE-ACTUAL: 0.82.0 0.84.0', result.stdout)
+            self.assertIn('FAIL: P2P target-peer transport or upgrade-p2p-nonce payload mismatch', result.stdout)
+            self.assertNotIn('never-show', result.stdout + result.stderr)
 
 
 class GuestWiringTests(unittest.TestCase):

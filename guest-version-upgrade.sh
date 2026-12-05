@@ -65,7 +65,7 @@ if [ ! -e "$checkpoint" ]; then
   state_verify || fail 'state invalid after APK upgrade'
   echo UPGRADE-IN-PLACE-PASS
   /etc/init.d/netbird restart
-  versions_are "$candidate" || fail 'candidate daemon/CLI version mismatch'
+  sh "$fw/guest-wait-version.sh" "$candidate" || fail 'candidate daemon/CLI version mismatch'
   state_verify verify-migrated || fail 'state invalid after restart'
   check_ip
   echo UPGRADE-IP-PASS
