@@ -122,7 +122,7 @@ run)
     cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/guest-e2e.sh" "$state/config/guest-e2e.sh"
     if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
         cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/guest-version-upgrade.sh" "$state/config/guest-version-upgrade.sh"
-        for helper in guest-status.sh guest-fetch.sh guest-state.sh guest-apk-error.sh; do
+        for helper in guest-status.sh guest-fetch.sh guest-state.sh guest-apk-error.sh guest-package.sh; do
             cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$helper" "$state/config/$helper"
         done
         cp "$VERSION_UPGRADE_APK" "$state/config/upgrade-netbird.apk"

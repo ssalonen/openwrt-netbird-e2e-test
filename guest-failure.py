@@ -11,7 +11,7 @@ STAGES = {
 }
 FAILURES = {
     'FAIL: baseline APK not installed',
-    'FAIL: baseline NB_STATE_DIR lacks default.json or profiles.v1',
+    'FAIL: baseline NB_STATE_DIR lacks default.json',
     'FAIL: baseline daemon/CLI version unavailable',
     'FAIL: baseline daemon/CLI version mismatch',
     'FAIL: baseline state invalid',

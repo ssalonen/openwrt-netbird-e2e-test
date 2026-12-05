@@ -146,6 +146,35 @@ class StateContinuityTests(unittest.TestCase):
             self.assertNotEqual(verify('verify').returncode, 0)
 
 
+    def test_baseline_without_profiles_migrates_and_keeps_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            state.mkdir()
+            (state / 'default.json').write_text(json.dumps({
+                'PrivateKey': 'syntheticPrivateKeyNotReal1234=',
+                'ManagementURL': {'Scheme': 'http', 'Host': '192.0.2.1'}}))
+            mock = root / 'bin'
+            mock.mkdir()
+            (mock / 'jsonfilter').write_text(
+                '#!/usr/bin/env python3\nimport json,sys\n'
+                'p=json.load(open(sys.argv[sys.argv.index("-i")+1]))\n'
+                'e=sys.argv[sys.argv.index("-e")+1]\n'
+                'for k in e[2:].split(".") if e != "@" else []: p=p[k]\n'
+                'print(p)\n')
+            (mock / 'jsonfilter').chmod(0o755)
+            env = dict(os.environ, PATH=f'{mock}:{os.environ["PATH"]}', E2E_STATE_DIR=str(state))
+            checkpoint = root / 'checkpoint'
+            self.assertEqual(script('guest-state.sh', 'snapshot', str(checkpoint), env=env).returncode, 0)
+            self.assertEqual(script('guest-state.sh', 'verify', str(checkpoint), env=env).returncode, 0)
+            self.assertNotEqual(script('guest-state.sh', 'verify-migrated', str(checkpoint), env=env).returncode, 0)
+            (state / 'profiles.v1').mkdir()
+            self.assertEqual(script('guest-state.sh', 'verify-migrated', str(checkpoint), env=env).returncode, 0)
+            (state / 'profiles.v1').rename(state / 'profiles.v1.old')
+            (state / 'profiles.v1').mkdir()
+            self.assertNotEqual(script('guest-state.sh', 'verify-migrated', str(checkpoint), env=env).returncode, 0)
+
+
 class ApkDiagnosticsTests(unittest.TestCase):
     def test_bounded_error_excerpt_retains_dependency_cause_but_not_token(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,6 +189,18 @@ class ApkDiagnosticsTests(unittest.TestCase):
             self.assertNotIn('nbp_SyntheticDoNotShow', result.stdout + result.stderr)
             self.assertLessEqual(len(result.stdout.splitlines()), 8)
             self.assertTrue(all(len(line) <= 160 for line in result.stdout.splitlines()))
+
+
+class PackageInventoryTests(unittest.TestCase):
+    def test_installed_apk_db_matches_exact_baseline_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'installed'
+            db.write_text('P:netbird\nV:0.82.0-r1\nA:x86_64\n\nP:other\nV:1-r1\n')
+            env = dict(os.environ, E2E_APK_DB=str(db))
+            self.assertEqual(script('guest-package.sh', '0.82.0', '1', env=env).returncode, 0)
+            self.assertNotEqual(script('guest-package.sh', '0.84.0', '1', env=env).returncode, 0)
+            db.write_text('P:netbird\nV:0.82.0-r1\n\nP:netbird\nV:0.82.0-r1\n')
+            self.assertNotEqual(script('guest-package.sh', '0.82.0', '1', env=env).returncode, 0)
 
 
 class GuestFailureDiagnosticsTests(unittest.TestCase):

@@ -11,13 +11,13 @@ base=$(cat "$fw/baseline-version")
 candidate=$(cat "$fw/candidate-version")
 release=$(cat "$fw/candidate-release")
 fail() { echo "FAIL: $1" >&2; exit 1; }
-package_is() { apk info -v netbird | grep -Fxq "netbird-$1-r$2"; }
+package_is() { sh "$fw/guest-package.sh" "$1" "$2"; }
 versions_are() {
   measured=$(netbird status | sh "$fw/guest-status.sh" versions) || return 1
   [ "$measured" = "$1 $1" ]
 }
-state_exists() { [ -s "$state/default.json" ] && [ -d "$state/profiles.v1" ]; }
-state_verify() { sh "$fw/guest-state.sh" verify "$checkpoint.state"; }
+state_exists() { [ -s "$state/default.json" ]; }
+state_verify() { sh "$fw/guest-state.sh" "${1:-verify}" "$checkpoint.state"; }
 get_ip() {
   netbird status | sed -nE 's/.*NetBird IP: (100\.[0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | sed -n '1p'
 }
@@ -35,7 +35,7 @@ if [ ! -e "$checkpoint" ]; then
   echo 'UPGRADE-STAGE: baseline-state'
   n=0
   while ! state_exists && [ "$n" -lt 30 ]; do n=$((n + 1)); sleep 2; done
-  state_exists || fail 'baseline NB_STATE_DIR lacks default.json or profiles.v1'
+  state_exists || fail 'baseline NB_STATE_DIR lacks default.json'
   baseline_versions=$(netbird status | sh "$fw/guest-status.sh" versions) || fail 'baseline daemon/CLI version unavailable'
   [ "$baseline_versions" = "$base $base" ] || fail 'baseline daemon/CLI version mismatch'
   baseline_measured=${baseline_versions%% *}
@@ -66,7 +66,7 @@ if [ ! -e "$checkpoint" ]; then
   echo UPGRADE-IN-PLACE-PASS
   /etc/init.d/netbird restart
   versions_are "$candidate" || fail 'candidate daemon/CLI version mismatch'
-  state_verify || fail 'state invalid after restart'
+  state_verify verify-migrated || fail 'state invalid after restart'
   check_ip
   echo UPGRADE-IP-PASS
   echo UPGRADE-STATE-PASS
@@ -76,7 +76,7 @@ if [ ! -e "$checkpoint" ]; then
   check_ip
   echo UPGRADE-KEYLESS-PASS
   sh "$fw/guest-fetch.sh" "$peer_ip" "$port" upgrade-p2p-nonce P2P
-  state_verify || fail 'state invalid after P2P transfer'
+  state_verify verify-migrated || fail 'state invalid after P2P transfer'
   echo UPGRADE-P2P-PASS
   echo P2P-OVERLAY-PASS
   touch /root/e2e-upgrade-rebooting
@@ -87,7 +87,7 @@ fi
 [ -e /root/e2e-upgrade-rebooting ] || fail 'reboot checkpoint missing'
 [ ! -e "$fw/setup-key" ] || fail 'setup key reappeared after reboot'
 package_is "$candidate" "$release" || fail 'candidate APK not retained across reboot'
-state_verify || fail 'state invalid on same-disk reboot'
+state_verify verify-migrated || fail 'state invalid on same-disk reboot'
 /etc/init.d/netbird start
 netbird up --management-url "$url"
 versions_are "$candidate" || fail 'candidate daemon/CLI version wrong after reboot'
@@ -105,7 +105,7 @@ timeout 3 netbird status --check live >/dev/null 2>&1 || fail 'forced-relay daem
 netbird up --management-url "$url"
 sh "$fw/guest-fetch.sh" "$peer_ip" "$port" upgrade-relay-nonce Relayed
 check_ip
-state_verify || fail 'state invalid in forced-relay phase'
+state_verify verify-migrated || fail 'state invalid in forced-relay phase'
 final_status=$(netbird status -d) || fail 'final live daemon status unavailable'
 final_versions=$(printf '%s\n' "$final_status" | sh "$fw/guest-status.sh" versions) || fail 'final live daemon/CLI versions invalid'
 [ "$final_versions" = "$candidate $candidate" ] || fail 'final daemon/CLI version differs from candidate'
