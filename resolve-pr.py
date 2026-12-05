@@ -71,8 +71,23 @@ def package_version(makefile):
     return versions[0], releases[0]
 
 
+def choose_baseline(live_sha, requested_sha, compare):
+    if not isinstance(live_sha, str) or not re.fullmatch(r'[a-f0-9]{40}', live_sha):
+        raise ValueError('invalid live master SHA')
+    if not requested_sha:
+        return live_sha, 'live_master'
+    if not re.fullmatch(r'[a-f0-9]{40}', requested_sha):
+        raise ValueError('before_packages_commit must be a full 40-character SHA')
+    relationship = compare(requested_sha, live_sha)
+    if (relationship.get('status') != 'ahead' or
+            relationship.get('merge_base_commit', {}).get('sha') != requested_sha):
+        raise ValueError('before_packages_commit must be a strict ancestor of current packages master')
+    return requested_sha, 'explicit'
+
+
 def select(pr, filenames, resolve_release=discover_latest, *, version_upgrade=False,
-           master_sha=None, master_makefile=None, candidate_makefile=None):
+           master_sha=None, master_makefile=None, candidate_makefile=None,
+           before_source='live_master', live_master_sha=None):
     if pr['base']['repo']['full_name'] != 'openwrt/packages':
         raise ValueError('PR must target openwrt/packages')
     branch = pr['base']['ref']
@@ -99,12 +114,16 @@ def select(pr, filenames, resolve_release=discover_latest, *, version_upgrade=Fa
         if branch != 'master':
             raise ValueError('version upgrade requires master PR')
         if not isinstance(master_sha, str) or not re.fullmatch(r'[a-f0-9]{40}', master_sha):
-            raise ValueError('invalid live master SHA')
+            raise ValueError('invalid baseline packages SHA')
+        live_master_sha = live_master_sha or master_sha
+        if not re.fullmatch(r'[a-f0-9]{40}', live_master_sha) or before_source not in ('live_master', 'explicit'):
+            raise ValueError('invalid baseline source or live master SHA')
         base_version, base_release = package_version(master_makefile)
         candidate_version, candidate_release = package_version(candidate_makefile)
         if tuple(map(int, candidate_version.split('.'))) <= tuple(map(int, base_version.split('.'))):
-            raise ValueError('candidate is not newer than live master NetBird package')
+            raise ValueError('candidate is not newer than selected before-state NetBird package')
         result.update(mode='version_upgrade', base_sha=master_sha,
+                      before_source=before_source, live_master_sha=live_master_sha,
                       base_version=base_version, base_release=base_release,
                       candidate_version=candidate_version, candidate_release=candidate_release)
     return result
@@ -146,10 +165,17 @@ def main():
     if len(filenames) != pr['changed_files']:
         raise ValueError('PR file list incomplete')
     upgrade = os.environ.get('VERSION_UPGRADE', 'false') == 'true'
+    requested_before = os.environ.get('BEFORE_PACKAGES_COMMIT', '')
+    if requested_before and not upgrade:
+        raise ValueError('before_packages_commit requires version_upgrade')
     if upgrade:
-        master_sha = fetch('/branches/master')['commit']['sha']
-        result = select(pr, filenames, version_upgrade=True, master_sha=master_sha,
-                        master_makefile=makefile_at(master_sha),
+        live_master_sha = fetch('/branches/master')['commit']['sha']
+        baseline_sha, before_source = choose_baseline(
+            live_master_sha, requested_before,
+            lambda older, current: fetch(f'/compare/{older}...{current}'))
+        result = select(pr, filenames, version_upgrade=True, master_sha=baseline_sha,
+                        before_source=before_source, live_master_sha=live_master_sha,
+                        master_makefile=makefile_at(baseline_sha),
                         candidate_makefile=makefile_at(pr['head']['sha']))
     else:
         result = select(pr, filenames)

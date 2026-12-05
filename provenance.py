@@ -17,7 +17,8 @@ def digest(path):
     return h.hexdigest()
 
 
-def record(work, output, base, release, arch, pr_commit, pr_number, resolve_commit, base_commit=''):
+def record(work, output, base, release, arch, pr_commit, pr_number, resolve_commit,
+           base_commit='', before_source='', live_master_sha=''):
     work, output = Path(work), Path(output)
     version = (work / 'version.buildinfo').read_text().strip()
     match = re.fullmatch(r'r[0-9]+-([a-f0-9]{7,40})', version)
@@ -69,7 +70,14 @@ def record(work, output, base, release, arch, pr_commit, pr_number, resolve_comm
         if not baked_path.is_file():
             raise ValueError('ImageBuilder-signed baseline APK unavailable')
         baked_hash = digest(baked_path)
-        result.update(base_commit=base_commit, base_package_version=base_version,
+        if before_source not in ('live_master', 'explicit') or not re.fullmatch(r'[a-f0-9]{40}', live_master_sha):
+            raise ValueError('invalid before-state source or live master SHA')
+        if before_source == 'live_master' and live_master_sha != base_commit:
+            raise ValueError('live master baseline does not match selected commit')
+        if before_source == 'explicit' and live_master_sha == base_commit:
+            raise ValueError('historical baseline must predate live master')
+        result.update(base_commit=base_commit, before_source=before_source,
+                      live_master_sha=live_master_sha, base_package_version=base_version,
                       base_package_release=base_release, baseline_apk_sha256=baseline_hash,
                       baked_baseline_apk_sha256=baked_hash,
                       upgrade_apk_sha256=candidate_hash)
@@ -104,7 +112,8 @@ if __name__ == '__main__':
         result = record(os.environ['BUILD_WORK'], os.environ['BUILD_OUTPUT'], os.environ['TARGET_URL'],
                         os.environ['OPENWRT_RELEASE'], os.environ['GUEST_ARCH'],
                         os.environ['PACKAGES_REF'], int(os.environ['PR_NUMBER']), resolve_commit,
-                        os.environ.get('VERSION_BASE_REF', ''))
+                        os.environ.get('VERSION_BASE_REF', ''),
+                        os.environ.get('BASELINE_SOURCE', ''), os.environ.get('LIVE_MASTER_REF', ''))
         destination = Path(os.environ['BUILD_OUTPUT']) / 'provenance.json'
         destination.write_text(json.dumps(result, indent=2) + '\n')
         print(f"Built {result['arch']}: {result['firmware_version']} ({result['firmware_commit']}); "

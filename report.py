@@ -32,6 +32,14 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
             base = (tuple(map(int, selection['base_version'].split('.'))), int(selection['base_release']))
             candidate = (tuple(map(int, provenance['netbird_package_version'].split('.'))), int(provenance['netbird_package_release']))
             upgrade_ok = (candidate[0] > base[0] and provenance['base_commit'] == selection['base_sha'] and
+                          selection.get('before_source') in ('live_master', 'explicit') and
+                          re.fullmatch(r'[a-f0-9]{40}', selection.get('live_master_sha', '')) is not None and
+                          provenance.get('before_source') == selection['before_source'] and
+                          provenance.get('live_master_sha') == selection['live_master_sha'] and
+                          (selection['before_source'] != 'live_master' or
+                           selection['base_sha'] == selection['live_master_sha']) and
+                          (selection['before_source'] != 'explicit' or
+                           selection['base_sha'] != selection['live_master_sha']) and
                           provenance['netbird_package_version'] == selection['candidate_version'] and
                           provenance['netbird_package_release'] == selection['candidate_release'] and
                           provenance['base_package_version'] == selection['base_version'] and
@@ -67,7 +75,12 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
     else:
         lines.append('- **Build provenance:** unavailable (build/download failed)')
     if upgrading:
-        lines.extend(['', '### Version upgrade (live master → PR head)',
+        source = selection.get('before_source', 'live_master')
+        heading = ('Explicit historical master commit → PR head' if source == 'explicit'
+                   else 'Live master → PR head')
+        lines.extend(['', f'### Version upgrade ({heading})',
+                      f"- **Before-state source:** `{source}`",
+                      f"- **Master at selection:** `{selection.get('live_master_sha', 'unavailable')}`",
                       f"- **Baseline commit:** `{selection.get('base_sha', 'unavailable')}`",
                       f"- **Baseline package:** `{selection.get('base_version', 'unavailable')}-r{selection.get('base_release', 'unavailable')}`",
                       f"- **Baseline SDK-built APK SHA-256:** `{provenance.get('baseline_apk_sha256', 'unavailable')}`",

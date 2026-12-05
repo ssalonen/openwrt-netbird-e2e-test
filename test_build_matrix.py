@@ -27,6 +27,17 @@ class BuildMatrixTests(unittest.TestCase):
         self.assertNotIn('packages_ref:', workflow)
 
 
+    def test_optional_before_commit_is_prepare_only_and_requires_version_mode(self):
+        workflow = WORKFLOW.read_text()
+        self.assertIn('before_packages_commit:', workflow)
+        self.assertIn('BEFORE_PACKAGES_COMMIT: ${{ inputs.before_packages_commit }}', workflow)
+        build = workflow.split('  build-image:', 1)[1].split('  e2e:', 1)[0]
+        self.assertNotIn('BEFORE_PACKAGES_COMMIT:', build)
+        self.assertIn('before_packages_commit requires version_upgrade', workflow)
+        self.assertIn('before_source: ${{ steps.pr.outputs.before_source }}', workflow)
+        self.assertIn('BASELINE_SOURCE: ${{ needs.prepare.outputs.before_source }}', build)
+        self.assertIn('LIVE_MASTER_REF: ${{ needs.prepare.outputs.live_master_sha }}', build)
+
     def test_github_runner_preflight_checks_both_architectures(self):
         workflow = (BUILD.parent / '.github/workflows/runner-preflight.yml').read_text()
         self.assertIn('runner: ubuntu-24.04', workflow)

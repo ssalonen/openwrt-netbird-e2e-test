@@ -17,6 +17,31 @@ def pr(base, sha='a' * 40, number=30895):
 
 
 class ResolvePRTests(unittest.TestCase):
+    def test_explicit_baseline_requires_ancestor_of_live_master(self):
+        live, before = 'c' * 40, 'b' * 40
+        selected = resolver.choose_baseline(live, before,
+            lambda older, current: {'status': 'ahead', 'merge_base_commit': {'sha': older}})
+        self.assertEqual(selected, (before, 'explicit'))
+        self.assertEqual(resolver.choose_baseline(live, '', lambda a, b: None), (live, 'live_master'))
+        with self.assertRaisesRegex(ValueError, '40-character'):
+            resolver.choose_baseline(live, 'b' * 10, lambda a, b: None)
+        with self.assertRaisesRegex(ValueError, 'ancestor'):
+            resolver.choose_baseline(live, before,
+                lambda a, b: {'status': 'diverged', 'merge_base_commit': {'sha': 'd' * 40}})
+        with self.assertRaisesRegex(ValueError, 'strict ancestor'):
+            resolver.choose_baseline(live, live,
+                lambda a, b: {'status': 'identical', 'merge_base_commit': {'sha': a}})
+
+    def test_explicit_baseline_source_is_attested_separately_from_live_master(self):
+        result = resolver.select(pr('master'), ['net/netbird/Makefile'],
+            version_upgrade=True, master_sha='b' * 40, before_source='explicit',
+            live_master_sha='c' * 40,
+            master_makefile='PKG_VERSION:=0.82.0\nPKG_RELEASE:=1\n',
+            candidate_makefile='PKG_VERSION:=0.84.0\nPKG_RELEASE:=1\n')
+        self.assertEqual(result['base_sha'], 'b' * 40)
+        self.assertEqual(result['before_source'], 'explicit')
+        self.assertEqual(result['live_master_sha'], 'c' * 40)
+
     def test_stable_pr_selects_latest_matching_release(self):
         result = resolver.select(pr('openwrt-25.12'), ['net/netbird/Makefile'],
                                  lambda series: '25.12.6')

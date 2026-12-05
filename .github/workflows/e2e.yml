@@ -14,10 +14,15 @@ name: NetBird E2E
         default: false
         type: boolean
       version_upgrade:
-        description: In-place upgrade from current packages master NetBird to this PR head
+        description: In-place upgrade from the selected packages master baseline to this PR head
         required: false
         default: false
         type: boolean
+      before_packages_commit:
+        description: Optional full master commit SHA for the version-upgrade before-state (default is live master)
+        required: false
+        default: ''
+        type: string
 permissions:
   contents: read
 jobs:
@@ -32,6 +37,8 @@ jobs:
       release: ${{ steps.pr.outputs.release }}
       base_version: ${{ steps.pr.outputs.base_version }}
       base_release: ${{ steps.pr.outputs.base_release }}
+      before_source: ${{ steps.pr.outputs.before_source }}
+      live_master_sha: ${{ steps.pr.outputs.live_master_sha }}
       candidate_version: ${{ steps.pr.outputs.candidate_version }}
       candidate_release: ${{ steps.pr.outputs.candidate_release }}
     steps:
@@ -42,9 +49,14 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr_number }}
           VERSION_UPGRADE: ${{ inputs.version_upgrade }}
+          BEFORE_PACKAGES_COMMIT: ${{ inputs.before_packages_commit }}
         run: |
           if [[ '${{ inputs.version_upgrade && inputs.conffile_upgrade }}' == 'true' ]]; then
             echo 'version_upgrade and conffile_upgrade are mutually exclusive' >&2
+            exit 2
+          fi
+          if [[ -n "$BEFORE_PACKAGES_COMMIT" && "$VERSION_UPGRADE" != true ]]; then
+            echo 'before_packages_commit requires version_upgrade' >&2
             exit 2
           fi
           python3 resolve-pr.py "$PR_NUMBER" "$RUNNER_TEMP/selection.json"
@@ -79,6 +91,8 @@ jobs:
           BASE_PACKAGES_REF: ${{ inputs.conffile_upgrade && needs.prepare.outputs.base_sha || '' }}
           VERSION_UPGRADE: ${{ inputs.version_upgrade }}
           VERSION_BASE_REF: ${{ inputs.version_upgrade && needs.prepare.outputs.base_sha || '' }}
+          BASELINE_SOURCE: ${{ needs.prepare.outputs.before_source }}
+          LIVE_MASTER_REF: ${{ needs.prepare.outputs.live_master_sha }}
           BASE_PACKAGE_VERSION: ${{ needs.prepare.outputs.base_version }}
           BASE_PACKAGE_RELEASE: ${{ needs.prepare.outputs.base_release }}
           CANDIDATE_PACKAGE_VERSION: ${{ needs.prepare.outputs.candidate_version }}

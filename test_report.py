@@ -62,9 +62,11 @@ class ReportTests(unittest.TestCase):
 
     def test_version_upgrade_requires_distinct_evidence_and_newer_build(self):
         self.selection.update(mode='version_upgrade', base_sha='b' * 40,
+                              before_source='live_master', live_master_sha='b' * 40,
                               base_version='0.80.0', base_release='1',
                               candidate_version='0.81.4', candidate_release='1')
-        self.provenance.update(base_commit='b' * 40, base_package_version='0.80.0',
+        self.provenance.update(base_commit='b' * 40, before_source='live_master', live_master_sha='b' * 40,
+                               base_package_version='0.80.0',
                                base_package_release='1', netbird_package_release='1',
                                upgrade_apk_sha256='1' * 64, baseline_apk_sha256='2' * 64,
                                netbird_apk_sha256='1' * 64, baked_baseline_apk_sha256='3' * 64)
@@ -84,6 +86,18 @@ class ReportTests(unittest.TestCase):
         self.assertIn('Baseline SDK-built APK SHA-256', text)
         self.assertIn('Baseline ImageBuilder-signed APK SHA-256', text)
         self.assertIn('Candidate PR-head APK SHA-256', text)
+        self.selection.update(before_source='explicit', live_master_sha='c' * 40)
+        self.provenance.update(before_source='explicit', live_master_sha='c' * 40)
+        text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                          'x86_64', 'success', 'success')
+        self.assertTrue(passed)
+        self.assertIn('Explicit historical master commit', text)
+        self.assertIn('c' * 40, text)
+        self.provenance['live_master_sha'] = 'd' * 40
+        _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                       'x86_64', 'success', 'success')
+        self.assertFalse(passed)
+        self.provenance['live_master_sha'] = 'c' * 40
         self.provenance['base_package_version'] = '0.81.4'
         _, passed = report.render_arch(self.selection, self.provenance, self.result,
                                        'x86_64', 'success', 'success')
@@ -98,9 +112,11 @@ class ReportTests(unittest.TestCase):
 
     def test_version_upgrade_rejects_candidate_mismatch_or_missing_gate(self):
         self.selection.update(mode='version_upgrade', base_sha='b' * 40,
+                              before_source='live_master', live_master_sha='b' * 40,
                               base_version='0.80.0', base_release='1',
                               candidate_version='0.82.0', candidate_release='1')
-        self.provenance.update(base_commit='b' * 40, base_package_version='0.80.0',
+        self.provenance.update(base_commit='b' * 40, before_source='live_master', live_master_sha='b' * 40,
+                               base_package_version='0.80.0',
                                base_package_release='1', netbird_package_release='1',
                                upgrade_apk_sha256='1' * 64, baseline_apk_sha256='2' * 64,
                                netbird_apk_sha256='1' * 64, baked_baseline_apk_sha256='3' * 64)

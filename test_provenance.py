@@ -78,8 +78,11 @@ class ProvenanceTests(unittest.TestCase):
             result = provenance.record(root, root, 'https://downloads.openwrt.org/snapshots/targets/x86/64',
                                        'snapshot', 'x86_64', 'a' * 40, 31525,
                                        lambda short: '2777161847' + 'd' * 30,
-                                       base_commit='b' * 40)
+                                       base_commit='b' * 40, before_source='explicit',
+                                       live_master_sha='c' * 40)
             self.assertEqual(result['base_commit'], 'b' * 40)
+            self.assertEqual(result['before_source'], 'explicit')
+            self.assertEqual(result['live_master_sha'], 'c' * 40)
             self.assertEqual(result['base_package_version'], '0.82.0')
             self.assertEqual(result['netbird_package_release'], '1')
             self.assertEqual(result['upgrade_apk_sha256'], provenance.digest(root / 'upgrade-netbird.apk'))

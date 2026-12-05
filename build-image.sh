@@ -12,7 +12,11 @@ version_base_ref=${VERSION_BASE_REF:-}
 [[ "$version_upgrade" == true || "$version_upgrade" == false ]] || exit 2
 [[ "$version_upgrade" != true || -z "$base_packages_ref" ]] || { echo 'upgrade modes are mutually exclusive' >&2; exit 2; }
 if [[ "$version_upgrade" == true ]]; then
-  [[ "$release" == snapshot && "$version_base_ref" =~ ^[a-f0-9]{40}$ ]] || { echo 'version upgrade needs pinned master snapshot' >&2; exit 2; }
+  [[ "$release" == snapshot && "$version_base_ref" =~ ^[a-f0-9]{40}$ &&
+     "${LIVE_MASTER_REF:-}" =~ ^[a-f0-9]{40}$ &&
+     "${BASELINE_SOURCE:-}" =~ ^(live_master|explicit)$ ]] || {
+    echo 'version upgrade needs pinned master snapshot and baseline provenance' >&2; exit 2;
+  }
 fi
 [[ "$pr_number" =~ ^[1-9][0-9]{0,7}$ ]] || { echo 'invalid PR number' >&2; exit 2; }
 [[ "$packages_ref" =~ ^[a-f0-9]{40}$ ]] || { echo 'PACKAGES_REF must be a full commit SHA' >&2; exit 2; }
