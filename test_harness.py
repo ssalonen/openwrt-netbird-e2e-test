@@ -158,6 +158,14 @@ def test_peer_identity_uses_authenticated_fixture_api_not_private_key():
     assert 'PrivateKey' not in identity
 
 
+def test_baseline_version_result_comes_from_live_guest_marker():
+    guest = HARNESS.with_name('guest-version-upgrade.sh').read_text()
+    runtime = HARNESS.read_text()
+    assert 'E2E-BASELINE-VERSION: $baseline_measured' in guest
+    assert 'baseline_version=$(sed -nE' in runtime
+    assert '"$guest_version" "$REFERENCE_NETBIRD_VERSION" "$baseline_version"' in runtime
+
+
 if __name__ == '__main__':
     test_harness_has_separate_image_build_and_tap_only_run_modes()
     test_image_build_indexes_pr_package_before_imagebuilder_runs()
@@ -177,4 +185,5 @@ if __name__ == '__main__':
     test_guest_checks_certificate_files_survive_the_package_upgrade()
     test_version_upgrade_has_separate_baseline_enrollment_and_reboot_path()
     test_peer_identity_uses_authenticated_fixture_api_not_private_key()
+    test_baseline_version_result_comes_from_live_guest_marker()
     print('PASS: QEMU NetBird harness contract')

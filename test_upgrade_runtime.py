@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Behavioral upgrade proof tests; all inputs are synthetic and non-secret."""
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).parent
+SPEC = importlib.util.spec_from_file_location('identity', ROOT / 'peer-identity.py')
+identity = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(identity)
+
+
+def status(target='P2P', other='Relayed', daemon='0.84.0', cli='0.84.0'):
+    return (f'Peers detail:\n other.example.invalid:\n  NetBird IP: 100.99.1.4\n'
+            f'  Status: Connected -- detail --\n  Connection type: {other}\n'
+            f' reference.example.invalid:\n  NetBird IP: 100.99.1.3\n'
+            f'  Status: Connected -- detail --\n  Connection type: {target}\n'
+            f'OS: linux/amd64\nDaemon version: {daemon}\nCLI version: {cli}\n'
+            'Management: Connected to http://192.0.2.1\nSignal: Connected to http://192.0.2.1\n')
+
+
+def script(name, *args, input_text=None, env=None):
+    return subprocess.run(['sh', str(ROOT / name), *args], input=input_text, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=15)
+
+
+class StatusParserTests(unittest.TestCase):
+    def test_only_target_peer_transport_counts(self):
+        self.assertEqual(script('guest-status.sh', 'transport', '100.99.1.3', 'P2P',
+                                input_text=status()).returncode, 0)
+        self.assertNotEqual(script('guest-status.sh', 'transport', '100.99.1.3', 'Relayed',
+                                   input_text=status()).returncode, 0)
+        self.assertNotEqual(script('guest-status.sh', 'transport', '100.99.1.5', 'P2P',
+                                   input_text=status()).returncode, 0)
+        self.assertNotEqual(script('guest-status.sh', 'transport', '100.99.1.3', 'P2P',
+                                   input_text=status().replace('Signal: Connected', 'Signal: Disconnected')).returncode, 0)
+        duplicate = status().replace('OS: linux/amd64',
+            ' duplicate.example.invalid:\n  NetBird IP: 100.99.1.3\n'
+            '  Status: Connected -- detail --\n  Connection type: P2P\nOS: linux/amd64')
+        self.assertNotEqual(script('guest-status.sh', 'transport', '100.99.1.3', 'P2P',
+                                   input_text=duplicate).returncode, 0)
+
+    def test_strict_version_parser_rejects_substrings_wildcards_duplicates(self):
+        good = script('guest-status.sh', 'versions', input_text=status())
+        self.assertEqual((good.returncode, good.stdout.strip()), (0, '0.84.0 0.84.0'))
+        for bad in (status(daemon='0x84x0'), status(cli='release-0.84.0-test'),
+                    status(daemon='0.84.0\nDaemon version: 0.82.0')):
+            with self.subTest(bad=bad):
+                self.assertNotEqual(script('guest-status.sh', 'versions', input_text=bad).returncode, 0)
+
+    def test_fetch_requires_target_transport_on_both_sides_of_nonce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'upgrade-p2p-nonce').write_text('fresh-test-payload\n')
+            shutil.copyfile(ROOT / 'guest-status.sh', root / 'guest-status.sh')
+            mock = root / 'bin'
+            mock.mkdir()
+            (mock / 'netbird').write_text('#!/bin/sh\ncat "$MOCK_STATUS"\n')
+            (mock / 'wget').write_text('#!/bin/sh\ntouch "$WGET_MARKER"\n'
+                                         'printf "fresh-test-payload\\n"\ncp "$NEXT_STATUS" "$MOCK_STATUS"\n')
+            for name in ('netbird', 'wget'):
+                (mock / name).chmod(0o755)
+            now, after = root / 'now', root / 'after'
+            marker = root / 'wget-called'
+            env = dict(os.environ, PATH=f'{mock}:{os.environ["PATH"]}',
+                       E2E_CONFIG_DIR=str(root), MOCK_STATUS=str(now), NEXT_STATUS=str(after),
+                       WGET_MARKER=str(marker), E2E_ATTEMPTS='1')
+            def run(before_kind, after_kind, required='P2P'):
+                now.write_text(status(target=before_kind))
+                after.write_text(status(target=after_kind))
+                marker.unlink(missing_ok=True)
+                return script('guest-fetch.sh', '100.99.1.3', '18080', 'upgrade-p2p-nonce',
+                              required, env=env)
+            self.assertNotEqual(run('Relayed', 'P2P').returncode, 0)
+            self.assertFalse(marker.exists(), 'must not fetch before target is P2P')
+            self.assertNotEqual(run('P2P', 'Relayed').returncode, 0)
+            self.assertTrue(marker.exists(), 'must reject the delivered nonce after transport changes')
+            self.assertEqual(run('P2P', 'P2P').returncode, 0)
+            self.assertNotEqual(run('P2P', 'Relayed', 'Relayed').returncode, 0)
+            self.assertFalse(marker.exists(), 'must not fetch before target is relayed')
+            self.assertNotEqual(run('Relayed', 'P2P', 'Relayed').returncode, 0)
+            self.assertTrue(marker.exists(), 'must reject relayed nonce after P2P transition')
+            self.assertEqual(run('Relayed', 'Relayed', 'Relayed').returncode, 0)
+
+
+class FixtureIdentityTests(unittest.TestCase):
+    def test_authenticated_peer_id_requires_one_matching_target(self):
+        def read(peers):
+            with patch.object(identity.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(peers).encode())) as opener:
+                result = identity.peer_id('http://192.0.2.1', 'synthetic-token', '100.99.1.2')
+                self.assertEqual(opener.call_args.args[0].get_header('Authorization'), 'Token synthetic-token')
+                return result
+        self.assertEqual(read([{'ip': '100.99.1.2/16', 'id': 'peer-a'},
+                               {'ip': '100.99.1.4', 'id': 'peer-b'}]), 'peer-a')
+        for peers in ([], [{'ip': '100.99.1.2', 'id': 'a'}, {'ip': '100.99.1.2', 'id': 'b'}],
+                      [{'ip': None, 'id': 'a'}], [{'ip': '100.99.1.2', 'id': ''}]):
+            with self.subTest(peers=peers):
+                with patch.object(identity.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(peers).encode())):
+                    with self.assertRaises(ValueError):
+                        identity.peer_id('http://192.0.2.1', 'synthetic-token', '100.99.1.2')
+
+
+class StateContinuityTests(unittest.TestCase):
+    def test_profile_and_private_state_survive_legitimate_json_rewrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            state.mkdir()
+            (state / 'profiles.v1').mkdir()
+            checkpoint = root / 'checkpoint'
+            config = {'PrivateKey': 'syntheticPrivateKeyNotReal1234=',
+                      'ManagementURL': {'Scheme': 'http', 'Host': '192.0.2.1'}}
+            (state / 'default.json').write_text(json.dumps(config))
+            mock = root / 'bin'
+            mock.mkdir()
+            (mock / 'jsonfilter').write_text(
+                '#!/usr/bin/env python3\nimport json,sys\n'
+                'p=json.load(open(sys.argv[sys.argv.index("-i")+1]))\n'
+                'e=sys.argv[sys.argv.index("-e")+1]\n'
+                'for k in e[2:].split(".") if e != "@" else []: p=p[k]\n'
+                'print(p)\n')
+            (mock / 'jsonfilter').chmod(0o755)
+            env = dict(os.environ, PATH=f'{mock}:{os.environ["PATH"]}', E2E_STATE_DIR=str(state))
+            def verify(phase):
+                result = script('guest-state.sh', phase, str(checkpoint), env=env)
+                self.assertNotIn(config['PrivateKey'], result.stdout + result.stderr)
+                return result
+            self.assertEqual(verify('snapshot').returncode, 0)
+            config['ExtraMigrationField'] = True
+            (state / 'default.json').write_text(json.dumps(config))
+            self.assertEqual(verify('verify').returncode, 0)
+            config['PrivateKey'] = 'anotherSyntheticKeyNotReal5678='
+            (state / 'default.json').write_text(json.dumps(config))
+            self.assertNotEqual(verify('verify').returncode, 0)
+            config['PrivateKey'] = 'syntheticPrivateKeyNotReal1234='
+            (state / 'default.json').write_text(json.dumps(config))
+            (state / 'profiles.v1' / 'broken.json').write_text('{not valid')
+            self.assertNotEqual(verify('verify').returncode, 0)
+
+
+class ApkDiagnosticsTests(unittest.TestCase):
+    def test_bounded_error_excerpt_retains_dependency_cause_but_not_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'apk.log'
+            path.write_text('download progress\nERROR: unable to select packages:\n'
+                            '  netbird: missing dependency libexample\n'
+                            'ERROR: Token nbp_SyntheticDoNotShow\n' +
+                            ('ERROR: repeated failure\n' * 40))
+            result = script('guest-apk-error.sh', str(path))
+            self.assertEqual(result.returncode, 0)
+            self.assertIn('unable to select packages', result.stdout)
+            self.assertNotIn('nbp_SyntheticDoNotShow', result.stdout + result.stderr)
+            self.assertLessEqual(len(result.stdout.splitlines()), 8)
+            self.assertTrue(all(len(line) <= 160 for line in result.stdout.splitlines()))
+
+
+class GuestWiringTests(unittest.TestCase):
+    def test_upgrade_uses_measured_final_version_and_ordered_target_checks(self):
+        guest = (ROOT / 'guest-version-upgrade.sh').read_text()
+        self.assertIn('guest-fetch.sh', guest)
+        self.assertIn('guest-state.sh', guest)
+        self.assertIn('guest-apk-error.sh', guest)
+        self.assertIn('guest-status.sh" daemon', guest)
+        self.assertNotIn('echo \'E2E-GUEST-VERSION: \'"$candidate"', guest)
+
+
+if __name__ == '__main__':
+    unittest.main()

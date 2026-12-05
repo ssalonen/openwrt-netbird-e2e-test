@@ -65,8 +65,15 @@ class ProvenanceTests(unittest.TestCase):
             (root / 'baseline-release').write_text('1\n')
             for kind in ('sdk', 'imagebuilder'):
                 (root / f'{kind}.metadata').write_text('a.tar.zst ' + 'a' * 64 + '\n')
-            (root / 'netbird.apk.sha256').write_text('c' * 64 + '  apk\n')
-            (root / 'upgrade-netbird.apk').write_bytes(b'candidate')
+            baseline = root / 'netbird-0.82.0-r1.apk'
+            candidate = root / 'upgrade-netbird.apk'
+            baseline.write_bytes(b'baseline')
+            candidate.write_bytes(b'candidate')
+            baked = root / 'imagebuilder-signed.apk'
+            baked.write_bytes(b'signed-baseline')
+            (root / 'baked-baseline-apk.path').write_text(str(baked) + '\n')
+            (root / 'baseline-netbird.apk.sha256').write_text(provenance.digest(baseline) + '  ' + str(baseline) + '\n')
+            (root / 'netbird.apk.sha256').write_text(provenance.digest(candidate) + '  ' + str(candidate) + '\n')
             (root / 'guest.img.gz').write_bytes(b'image')
             result = provenance.record(root, root, 'https://downloads.openwrt.org/snapshots/targets/x86/64',
                                        'snapshot', 'x86_64', 'a' * 40, 31525,
@@ -76,6 +83,26 @@ class ProvenanceTests(unittest.TestCase):
             self.assertEqual(result['base_package_version'], '0.82.0')
             self.assertEqual(result['netbird_package_release'], '1')
             self.assertEqual(result['upgrade_apk_sha256'], provenance.digest(root / 'upgrade-netbird.apk'))
+            self.assertEqual(result['baseline_apk_sha256'], provenance.digest(baseline))
+            self.assertEqual(result['baked_baseline_apk_sha256'], provenance.digest(baked))
+            self.assertEqual(result['netbird_apk_sha256'], provenance.digest(candidate))
+            baseline.write_bytes(b'tampered')
+            with self.assertRaisesRegex(ValueError, 'baseline APK checksum'):
+                provenance.record(root, root, 'https://downloads.openwrt.org/snapshots/targets/x86/64',
+                                  'snapshot', 'x86_64', 'a' * 40, 31525,
+                                  lambda short: '2777161847' + 'd' * 30, base_commit='b' * 40)
+            baseline.write_bytes(b'baseline')
+            candidate.write_bytes(b'tampered')
+            with self.assertRaisesRegex(ValueError, 'candidate APK checksum'):
+                provenance.record(root, root, 'https://downloads.openwrt.org/snapshots/targets/x86/64',
+                                  'snapshot', 'x86_64', 'a' * 40, 31525,
+                                  lambda short: '2777161847' + 'd' * 30, base_commit='b' * 40)
+            candidate.write_bytes(b'candidate')
+            baked.unlink()
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                provenance.record(root, root, 'https://downloads.openwrt.org/snapshots/targets/x86/64',
+                                  'snapshot', 'x86_64', 'a' * 40, 31525,
+                                  lambda short: '2777161847' + 'd' * 30, base_commit='b' * 40)
 
 if __name__ == '__main__':
     unittest.main()

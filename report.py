@@ -36,7 +36,10 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
                           provenance['netbird_package_release'] == selection['candidate_release'] and
                           provenance['base_package_version'] == selection['base_version'] and
                           provenance['base_package_release'] == selection['base_release'] and
+                          re.fullmatch(r'[a-f0-9]{64}', provenance['baseline_apk_sha256']) is not None and
+                          re.fullmatch(r'[a-f0-9]{64}', provenance['baked_baseline_apk_sha256']) is not None and
                           re.fullmatch(r'[a-f0-9]{64}', provenance['upgrade_apk_sha256']) is not None and
+                          provenance['upgrade_apk_sha256'] == provenance['netbird_apk_sha256'] and
                           result.get('baseline_version') == selection['base_version'] and
                           result.get('version_upgrade') is True and
                           all(result.get(key) is True for key, _ in UPGRADE_GATES))
@@ -57,17 +60,20 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
             tool = provenance[key]
             lines.extend([f"- **{label}:** [{tool['filename']}]({tool['url']})",
                           f"- **{label} SHA-256:** `{tool['sha256']}`"])
-        lines.extend([f"- **NetBird APK version:** `{provenance.get('netbird_package_version', 'unavailable')}`",
-                      f"- **NetBird APK SHA-256:** `{provenance['netbird_apk_sha256']}`",
-                      f"- **Baked guest image SHA-256:** `{provenance['guest_image']['sha256']}`"])
+        if not upgrading:
+            lines.extend([f"- **NetBird APK version:** `{provenance.get('netbird_package_version', 'unavailable')}`",
+                          f"- **NetBird APK SHA-256:** `{provenance['netbird_apk_sha256']}`"])
+        lines.append(f"- **Baked guest image SHA-256:** `{provenance['guest_image']['sha256']}`")
     else:
         lines.append('- **Build provenance:** unavailable (build/download failed)')
     if upgrading:
         lines.extend(['', '### Version upgrade (live master → PR head)',
                       f"- **Baseline commit:** `{selection.get('base_sha', 'unavailable')}`",
                       f"- **Baseline package:** `{selection.get('base_version', 'unavailable')}-r{selection.get('base_release', 'unavailable')}`",
+                      f"- **Baseline SDK-built APK SHA-256:** `{provenance.get('baseline_apk_sha256', 'unavailable')}`",
+                      f"- **Baseline ImageBuilder-signed APK SHA-256:** `{provenance.get('baked_baseline_apk_sha256', 'unavailable')}`",
                       f"- **Candidate package:** `{provenance.get('netbird_package_version', 'unavailable')}-r{provenance.get('netbird_package_release', 'unavailable')}`",
-                      f"- **Candidate APK SHA-256:** `{provenance.get('upgrade_apk_sha256', 'unavailable')}`"])
+                      f"- **Candidate PR-head APK SHA-256:** `{provenance.get('upgrade_apk_sha256', 'unavailable')}`"])
         for key, label in UPGRADE_GATES:
             lines.append(f'- {label}: {"PASS" if runtime == "success" and upgrade_ok and result.get(key) is True else "FAIL"}')
     lines.extend([f"- **OpenWrt guest NetBird:** `{versions['guest_version'] or 'unavailable'}`",

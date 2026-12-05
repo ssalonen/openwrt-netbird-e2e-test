@@ -122,6 +122,9 @@ run)
     cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/guest-e2e.sh" "$state/config/guest-e2e.sh"
     if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
         cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/guest-version-upgrade.sh" "$state/config/guest-version-upgrade.sh"
+        for helper in guest-status.sh guest-fetch.sh guest-state.sh guest-apk-error.sh; do
+            cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$helper" "$state/config/$helper"
+        done
         cp "$VERSION_UPGRADE_APK" "$state/config/upgrade-netbird.apk"
         touch "$state/config/version-upgrade"
         printf '%s\n' "$BASELINE_VERSION" > "$state/config/baseline-version"
@@ -225,8 +228,10 @@ run)
         [[ "${REFERENCE_NETBIRD_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'reference NetBird version missing' >&2; exit 1; }
         mkdir -p "$E2E_RESULT_DIR"
         if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
+            baseline_version=$(sed -nE 's/^E2E-BASELINE-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized" | sed -n '1p')
+            [[ "$baseline_version" == "$BASELINE_VERSION" ]] || { echo 'guest baseline daemon version marker mismatch' >&2; exit 1; }
             (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s","version_upgrade":true,"baseline_enrolled":true,"in_place_apk":true,"state_preserved":true,"identity_preserved":true,"ip_preserved":true,"keyless_reconnect":true,"reboot_reconnect":true,"upgrade_p2p_payload":true,"upgrade_relay_payload":true,"baseline_version":"%s"}\n' \
-                "$guest_version" "$REFERENCE_NETBIRD_VERSION" "$BASELINE_VERSION" > "$E2E_RESULT_DIR/e2e-result.json")
+                "$guest_version" "$REFERENCE_NETBIRD_VERSION" "$baseline_version" > "$E2E_RESULT_DIR/e2e-result.json")
         else
             (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s"}\n' \
                 "$guest_version" "$REFERENCE_NETBIRD_VERSION" > "$E2E_RESULT_DIR/e2e-result.json")

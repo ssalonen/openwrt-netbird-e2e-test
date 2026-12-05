@@ -105,6 +105,11 @@ class BuildMatrixTests(unittest.TestCase):
         self.assertNotIn('GITHUB_TOKEN:', workflow)
         self.assertIn('persist-credentials: false', workflow)
 
+    def test_jsonfilter_is_added_only_for_version_state_probe(self):
+        build = BUILD.read_text()
+        self.assertIn('image_packages+=\' jsonfilter\'', build)
+        self.assertIn('"PACKAGES=$image_packages"', build)
+
 
 if __name__ == '__main__':
     unittest.main()

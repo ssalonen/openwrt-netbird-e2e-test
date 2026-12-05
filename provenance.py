@@ -58,9 +58,21 @@ def record(work, output, base, release, arch, pr_commit, pr_number, resolve_comm
         base_release = (work / 'baseline-release').read_text().strip()
         if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', base_version) or not re.fullmatch(r'[0-9]+', base_release):
             raise ValueError('invalid baseline version/release')
+        baseline_apk = output / f'netbird-{base_version}-r{base_release}.apk'
+        baseline_hash = (output / 'baseline-netbird.apk.sha256').read_text().split()[0]
+        if not re.fullmatch(r'[a-f0-9]{64}', baseline_hash) or baseline_hash != digest(baseline_apk):
+            raise ValueError('baseline APK checksum does not match built package')
+        candidate_hash = digest(output / 'upgrade-netbird.apk')
+        if apk_hash != candidate_hash:
+            raise ValueError('candidate APK checksum does not match built package')
+        baked_path = Path((work / 'baked-baseline-apk.path').read_text().strip())
+        if not baked_path.is_file():
+            raise ValueError('ImageBuilder-signed baseline APK unavailable')
+        baked_hash = digest(baked_path)
         result.update(base_commit=base_commit, base_package_version=base_version,
-                      base_package_release=base_release,
-                      upgrade_apk_sha256=digest(output / 'upgrade-netbird.apk'))
+                      base_package_release=base_release, baseline_apk_sha256=baseline_hash,
+                      baked_baseline_apk_sha256=baked_hash,
+                      upgrade_apk_sha256=candidate_hash)
     return result
 
 

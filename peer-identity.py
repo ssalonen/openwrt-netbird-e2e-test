@@ -16,7 +16,8 @@ def peer_id(url, pat, ip):
         peers = json.load(response)
     if not isinstance(peers, list):
         raise ValueError('unexpected fixture peer list')
-    ids = [peer['id'] for peer in peers if peer.get('ip', '').split('/')[0] == ip]
+    ids = [peer.get('id') for peer in peers if isinstance(peer, dict) and
+           isinstance(peer.get('ip'), str) and peer['ip'].split('/')[0] == ip]
     if len(ids) != 1 or not isinstance(ids[0], str) or not ids[0]:
         raise ValueError('guest peer ID missing or ambiguous')
     return ids[0]

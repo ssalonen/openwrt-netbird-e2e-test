@@ -66,7 +66,8 @@ class ReportTests(unittest.TestCase):
                               candidate_version='0.81.4', candidate_release='1')
         self.provenance.update(base_commit='b' * 40, base_package_version='0.80.0',
                                base_package_release='1', netbird_package_release='1',
-                               upgrade_apk_sha256='1' * 64)
+                               upgrade_apk_sha256='1' * 64, baseline_apk_sha256='2' * 64,
+                               netbird_apk_sha256='1' * 64, baked_baseline_apk_sha256='3' * 64)
         _, passed = report.render_arch(self.selection, self.provenance, self.result,
                                        'x86_64', 'success', 'success')
         self.assertFalse(passed)
@@ -80,6 +81,9 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(passed)
         self.assertIn('Version upgrade', text)
         self.assertIn('b' * 40, text)
+        self.assertIn('Baseline SDK-built APK SHA-256', text)
+        self.assertIn('Baseline ImageBuilder-signed APK SHA-256', text)
+        self.assertIn('Candidate PR-head APK SHA-256', text)
         self.provenance['base_package_version'] = '0.81.4'
         _, passed = report.render_arch(self.selection, self.provenance, self.result,
                                        'x86_64', 'success', 'success')
@@ -98,7 +102,8 @@ class ReportTests(unittest.TestCase):
                               candidate_version='0.82.0', candidate_release='1')
         self.provenance.update(base_commit='b' * 40, base_package_version='0.80.0',
                                base_package_release='1', netbird_package_release='1',
-                               upgrade_apk_sha256='1' * 64)
+                               upgrade_apk_sha256='1' * 64, baseline_apk_sha256='2' * 64,
+                               netbird_apk_sha256='1' * 64, baked_baseline_apk_sha256='3' * 64)
         self.result.update(version_upgrade=True, baseline_enrolled=True, in_place_apk=True,
                            state_preserved=True, identity_preserved=True, ip_preserved=True,
                            keyless_reconnect=True, reboot_reconnect=True,

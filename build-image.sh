@@ -106,7 +106,12 @@ if [[ -n "$base_packages_ref" || "$version_upgrade" == true ]]; then
   cp "$package" "$output/netbird-$base_version-r$base_release.apk"
   package="$output/netbird-$base_version-r$base_release.apk"
 fi
-sha256sum "$package" > "$output/netbird.apk.sha256"
+if [[ "$version_upgrade" == true ]]; then
+  sha256sum "$package" > "$output/baseline-netbird.apk.sha256"
+  sha256sum "$output/upgrade-netbird.apk" > "$output/netbird.apk.sha256"
+else
+  sha256sum "$package" > "$output/netbird.apk.sha256"
+fi
 # ImageBuilder has its own APK v3 signer and cannot consume the SDK signature
 # blindly. Copy only the verified package; the original remains untouched.
 repo_dir="$ib/local-repository"
@@ -122,13 +127,18 @@ restore() {
 trap restore EXIT
 apk="$ib/staging_dir/host/bin/apk"
 "$apk" adbsign --allow-untrusted --reset-signatures --sign-key "$sdk/private-key.pem" "$repo_dir"/netbird-*.apk
+if [[ "$version_upgrade" == true ]]; then
+  printf '%s\n' "$repo_dir/netbird-$base_version-r$base_release.apk" > "$work/baked-baseline-apk.path"
+fi
 "$apk" --keys-dir "$ib/keys" mkndx --sign-key "$sdk/private-key.pem" --output "$repo_dir/packages.adb" "$repo_dir"/netbird-*.apk
 cp "$ib/repositories" "$ib/repositories.upstream"
 { printf 'file://%s/packages.adb\n' "$repo_dir"; cat "$ib/repositories.upstream"; } > "$ib/repositories"
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+image_packages='netbird wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio'
+if [[ "$version_upgrade" == true ]]; then image_packages+=' jsonfilter'; fi
 image_args=(
   image
-  'PACKAGES=netbird wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio'
+  "PACKAGES=$image_packages"
   "FILES=$root/image-overlay"
 )
 # The upgrade case stages r2 alongside the installed r1 package.  The default
