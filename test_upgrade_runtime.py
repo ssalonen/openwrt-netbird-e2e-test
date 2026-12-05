@@ -79,7 +79,9 @@ class StatusParserTests(unittest.TestCase):
                 marker.unlink(missing_ok=True)
                 return script('guest-fetch.sh', '100.99.1.3', '18080', 'upgrade-p2p-nonce',
                               required, env=env)
-            self.assertNotEqual(run('Relayed', 'P2P').returncode, 0)
+            wrong_transport = run('Relayed', 'P2P')
+            self.assertNotEqual(wrong_transport.returncode, 0)
+            self.assertIn('E2E-FETCH-DIAG: required-transport-not-in-status', wrong_transport.stderr)
             self.assertFalse(marker.exists(), 'must not fetch before target is P2P')
             self.assertNotEqual(run('P2P', 'Relayed').returncode, 0)
             self.assertTrue(marker.exists(), 'must reject the delivered nonce after transport changes')
@@ -247,16 +249,23 @@ class GuestFailureDiagnosticsTests(unittest.TestCase):
             log = Path(tmp) / 'console.log'
             log.write_text('secret=never-show\nUPGRADE-KEYLESS-PASS\n'
                            'E2E-CANDIDATE-ACTUAL: 0.82.0 0.84.0\n'
+                           'E2E-FETCH-DIAG: required-transport-not-in-status\n'
                            'FAIL: P2P target-peer transport or upgrade-p2p-nonce payload mismatch\n')
             result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0)
             self.assertIn('E2E-CANDIDATE-ACTUAL: 0.82.0 0.84.0', result.stdout)
+            self.assertIn('E2E-FETCH-DIAG: required-transport-not-in-status', result.stdout)
             self.assertIn('FAIL: P2P target-peer transport or upgrade-p2p-nonce payload mismatch', result.stdout)
             self.assertNotIn('never-show', result.stdout + result.stderr)
 
 
 class GuestWiringTests(unittest.TestCase):
+    def test_upgrade_console_failure_uses_safe_filter(self):
+        harness = (ROOT / 'harness.sh').read_text()
+        failed = harness.split('if (( serial_rc != 0 ))', 1)[1].split("grep -F 'Connection type: P2P'", 1)[0]
+        self.assertIn('python3 "$root/guest-failure.py" "$state/console.normalized"', failed)
+
     def test_upgrade_uses_measured_final_version_and_ordered_target_checks(self):
         guest = (ROOT / 'guest-version-upgrade.sh').read_text()
         self.assertIn('guest-fetch.sh', guest)

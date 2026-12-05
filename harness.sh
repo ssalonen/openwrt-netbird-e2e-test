@@ -212,7 +212,11 @@ run)
     fi
     tr -d '\r' < "$state/console.log" > "$state/console.normalized"
     if (( serial_rc != 0 )) || ! grep -Fxq 'RELAY-OVERLAY-PASS' "$state/console.normalized"; then
-        tail -100 "$state/console.normalized" >&2
+        if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
+            python3 "$root/guest-failure.py" "$state/console.normalized" >&2
+        else
+            tail -100 "$state/console.normalized" >&2
+        fi
         exit 1
     fi
     grep -F 'Connection type: P2P' "$state/console.normalized"

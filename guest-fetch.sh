@@ -26,5 +26,20 @@ while [ "$n" -lt "$attempts" ]; do
   fi
   sleep 2
 done
+final_status=$(netbird status -d 2>/dev/null || true)
+if ! printf '%s\n' "$final_status" | grep -Fq 'Management: Connected'; then
+  reason=management-not-connected
+elif ! printf '%s\n' "$final_status" | grep -Fq 'Signal: Connected'; then
+  reason=signal-not-connected
+elif ! printf '%s\n' "$final_status" | grep -Fq "NetBird IP: $ip"; then
+  reason=target-ip-not-in-status
+elif ! printf '%s\n' "$final_status" | grep -Fq "Connection type: $kind"; then
+  reason=required-transport-not-in-status
+elif ! check_transport; then
+  reason=target-transport-parser-rejected
+else
+  reason=payload-unavailable-or-transport-changed
+fi
+printf 'E2E-FETCH-DIAG: %s\n' "$reason" >&2
 echo "FAIL: $kind target-peer transport or $path payload mismatch" >&2
 exit 1
