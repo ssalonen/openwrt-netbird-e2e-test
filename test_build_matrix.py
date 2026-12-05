@@ -27,6 +27,17 @@ class BuildMatrixTests(unittest.TestCase):
         self.assertNotIn('packages_ref:', workflow)
 
 
+    def test_optional_before_commit_is_prepare_only_and_requires_version_mode(self):
+        workflow = WORKFLOW.read_text()
+        self.assertIn('before_packages_commit:', workflow)
+        self.assertIn('BEFORE_PACKAGES_COMMIT: ${{ inputs.before_packages_commit }}', workflow)
+        build = workflow.split('  build-image:', 1)[1].split('  e2e:', 1)[0]
+        self.assertNotIn('BEFORE_PACKAGES_COMMIT:', build)
+        self.assertIn('before_packages_commit requires version_upgrade', workflow)
+        self.assertIn('before_source: ${{ steps.pr.outputs.before_source }}', workflow)
+        self.assertIn('BASELINE_SOURCE: ${{ needs.prepare.outputs.before_source }}', build)
+        self.assertIn('LIVE_MASTER_REF: ${{ needs.prepare.outputs.live_master_sha }}', build)
+
     def test_github_runner_preflight_checks_both_architectures(self):
         workflow = (BUILD.parent / '.github/workflows/runner-preflight.yml').read_text()
         self.assertIn('runner: ubuntu-24.04', workflow)
@@ -86,6 +97,29 @@ class BuildMatrixTests(unittest.TestCase):
         self.assertIn('netbirdio/netbird:"$version"', launcher)
         self.assertIn('NETBIRD_TEST_VERSION=', workflow)
         self.assertIn('NETBIRD_SERVER_VERSION', fixture)
+
+    def test_version_mode_is_exclusive_and_pinned_to_live_master(self):
+        workflow = WORKFLOW.read_text()
+        build = BUILD.read_text()
+        self.assertIn('version_upgrade:', workflow)
+        self.assertIn('inputs.version_upgrade && inputs.conffile_upgrade', workflow)
+        self.assertIn('VERSION_UPGRADE: ${{ inputs.version_upgrade }}', workflow)
+        self.assertIn('base_version:', workflow)
+        self.assertIn('VERSION_UPGRADE_APK:', workflow)
+        self.assertIn('VERSION_UPGRADE', build)
+        self.assertIn('BASE_PACKAGE_VERSION', build)
+        self.assertIn('ROOTFS_PARTSIZE=512', build)
+        self.assertIn('PR head changed since resolution', build)
+
+    def test_upgrade_build_never_receives_github_token(self):
+        workflow = WORKFLOW.read_text().split('  build-image:', 1)[1].split('  e2e:', 1)[0]
+        self.assertNotIn('GITHUB_TOKEN:', workflow)
+        self.assertIn('persist-credentials: false', workflow)
+
+    def test_jsonfilter_is_added_only_for_version_state_probe(self):
+        build = BUILD.read_text()
+        self.assertIn('image_packages+=\' jsonfilter\'', build)
+        self.assertIn('"PACKAGES=$image_packages"', build)
 
 
 if __name__ == '__main__':

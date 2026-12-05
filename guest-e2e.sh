@@ -3,16 +3,36 @@
 set -eu
 fw=/mnt/e2e
 read_cfg() { cat "$fw/$1"; }
-setup_key=$(cat /mnt/e2e/setup-key)
 url=$(read_cfg management-url)
 peer_ip=$(read_cfg peer-ip)
 port=$(read_cfg payload-port)
-p2p_nonce=$(read_cfg p2p-nonce)
-relay_nonce=$(read_cfg relay-nonce)
 ip addr flush dev br-lan
 ip addr add 192.0.2.10/24 dev br-lan
 ip link set br-lan up
 ip route replace default via 192.0.2.1
+if [ -f "$fw/version-upgrade" ]; then
+  sh "$fw/guest-version-upgrade.sh"
+  exit $?
+fi
+setup_key=$(cat /mnt/e2e/setup-key)
+p2p_nonce=$(read_cfg p2p-nonce)
+relay_nonce=$(read_cfg relay-nonce)
+if [ -f /mnt/e2e/upgrade-netbird.apk ]; then
+  mkdir -p /etc/netbird/certs
+  printf 'certificate-sentinel\n' > /etc/netbird/certs/device.pem
+  printf 'key-sentinel\n' > /etc/netbird/certs/device.key
+  chmod 700 /etc/netbird/certs
+  chmod 600 /etc/netbird/certs/device.key
+  before=$(sha256sum /etc/netbird/certs/device.pem /etc/netbird/certs/device.key)
+  apk add --allow-untrusted /mnt/e2e/upgrade-netbird.apk
+  after=$(sha256sum /etc/netbird/certs/device.pem /etc/netbird/certs/device.key)
+  [ "$before" = "$after" ]
+  # shellcheck disable=SC2012 # Literal paths; this BusyBox image has no stat applet.
+  [ "$(ls -ld /etc/netbird/certs | awk '{print $1}')" = drwx------ ]
+  # shellcheck disable=SC2012 # Literal paths; this BusyBox image has no stat applet.
+  [ "$(ls -ld /etc/netbird/certs/device.key | awk '{print $1}')" = -rw------- ]
+  echo CONFFILE-UPGRADE-PASS
+fi
 # The test guest has exactly one physical NIC. Never configure a second WAN NIC.
 /etc/init.d/netbird start
 netbird up --setup-key "$setup_key" --management-url "$url"

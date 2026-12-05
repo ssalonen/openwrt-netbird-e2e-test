@@ -8,6 +8,12 @@ from pathlib import Path
 
 GATES = [('p2p_connection', 'P2P connection'), ('p2p_payload', 'P2P overlay payload'),
          ('relay_connection', 'Relayed connection'), ('relay_payload', 'Relayed overlay payload')]
+UPGRADE_GATES = [('baseline_enrolled', 'Baseline enrollment'), ('in_place_apk', 'In-place APK upgrade'),
+                 ('state_preserved', 'State files preserved'), ('identity_preserved', 'Peer identity preserved'),
+                 ('ip_preserved', 'NetBird IP preserved'), ('keyless_reconnect', 'Keyless reconnect'),
+                 ('reboot_reconnect', 'Same-disk reboot/reconnect'),
+                 ('upgrade_p2p_payload', 'Post-upgrade P2P payload'),
+                 ('upgrade_relay_payload', 'Post-upgrade relay payload')]
 
 
 def render_arch(selection, provenance, result, arch, runtime, cleanup):
@@ -19,7 +25,35 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
     for key in ('guest_version', 'reference_version'):
         value = result.get(key, '')
         versions[key] = value if isinstance(value, str) and re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value) else None
-    passed = bool(provenance and runtime == 'success' and cleanup == 'success' and
+    upgrading = selection.get('mode') == 'version_upgrade'
+    upgrade_ok = True
+    if upgrading:
+        try:
+            base = (tuple(map(int, selection['base_version'].split('.'))), int(selection['base_release']))
+            candidate = (tuple(map(int, provenance['netbird_package_version'].split('.'))), int(provenance['netbird_package_release']))
+            upgrade_ok = (candidate[0] > base[0] and provenance['base_commit'] == selection['base_sha'] and
+                          selection.get('before_source') in ('live_master', 'explicit') and
+                          re.fullmatch(r'[a-f0-9]{40}', selection.get('live_master_sha', '')) is not None and
+                          provenance.get('before_source') == selection['before_source'] and
+                          provenance.get('live_master_sha') == selection['live_master_sha'] and
+                          (selection['before_source'] != 'live_master' or
+                           selection['base_sha'] == selection['live_master_sha']) and
+                          (selection['before_source'] != 'explicit' or
+                           selection['base_sha'] != selection['live_master_sha']) and
+                          provenance['netbird_package_version'] == selection['candidate_version'] and
+                          provenance['netbird_package_release'] == selection['candidate_release'] and
+                          provenance['base_package_version'] == selection['base_version'] and
+                          provenance['base_package_release'] == selection['base_release'] and
+                          re.fullmatch(r'[a-f0-9]{64}', provenance['baseline_apk_sha256']) is not None and
+                          re.fullmatch(r'[a-f0-9]{64}', provenance['baked_baseline_apk_sha256']) is not None and
+                          re.fullmatch(r'[a-f0-9]{64}', provenance['upgrade_apk_sha256']) is not None and
+                          provenance['upgrade_apk_sha256'] == provenance['netbird_apk_sha256'] and
+                          result.get('baseline_version') == selection['base_version'] and
+                          result.get('version_upgrade') is True and
+                          all(result.get(key) is True for key, _ in UPGRADE_GATES))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            upgrade_ok = False
+    passed = bool(provenance and runtime == 'success' and cleanup == 'success' and upgrade_ok and
                   all(result.get(key) is True for key, _ in GATES) and all(versions.values()) and
                   versions['guest_version'] == provenance.get('netbird_package_version'))
     lines = [f'## {arch} — NetBird package E2E',
@@ -34,11 +68,27 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
             tool = provenance[key]
             lines.extend([f"- **{label}:** [{tool['filename']}]({tool['url']})",
                           f"- **{label} SHA-256:** `{tool['sha256']}`"])
-        lines.extend([f"- **NetBird APK version:** `{provenance.get('netbird_package_version', 'unavailable')}`",
-                      f"- **NetBird APK SHA-256:** `{provenance['netbird_apk_sha256']}`",
-                      f"- **Baked guest image SHA-256:** `{provenance['guest_image']['sha256']}`"])
+        if not upgrading:
+            lines.extend([f"- **NetBird APK version:** `{provenance.get('netbird_package_version', 'unavailable')}`",
+                          f"- **NetBird APK SHA-256:** `{provenance['netbird_apk_sha256']}`"])
+        lines.append(f"- **Baked guest image SHA-256:** `{provenance['guest_image']['sha256']}`")
     else:
         lines.append('- **Build provenance:** unavailable (build/download failed)')
+    if upgrading:
+        source = selection.get('before_source', 'live_master')
+        heading = ('Explicit historical master commit → PR head' if source == 'explicit'
+                   else 'Live master → PR head')
+        lines.extend(['', f'### Version upgrade ({heading})',
+                      f"- **Before-state source:** `{source}`",
+                      f"- **Master at selection:** `{selection.get('live_master_sha', 'unavailable')}`",
+                      f"- **Baseline commit:** `{selection.get('base_sha', 'unavailable')}`",
+                      f"- **Baseline package:** `{selection.get('base_version', 'unavailable')}-r{selection.get('base_release', 'unavailable')}`",
+                      f"- **Baseline SDK-built APK SHA-256:** `{provenance.get('baseline_apk_sha256', 'unavailable')}`",
+                      f"- **Baseline ImageBuilder-signed APK SHA-256:** `{provenance.get('baked_baseline_apk_sha256', 'unavailable')}`",
+                      f"- **Candidate package:** `{provenance.get('netbird_package_version', 'unavailable')}-r{provenance.get('netbird_package_release', 'unavailable')}`",
+                      f"- **Candidate PR-head APK SHA-256:** `{provenance.get('upgrade_apk_sha256', 'unavailable')}`"])
+        for key, label in UPGRADE_GATES:
+            lines.append(f'- {label}: {"PASS" if runtime == "success" and upgrade_ok and result.get(key) is True else "FAIL"}')
     lines.extend([f"- **OpenWrt guest NetBird:** `{versions['guest_version'] or 'unavailable'}`",
                   f"- **Docker reference NetBird:** `{versions['reference_version'] or 'unavailable'}`",
                   '', '### Assertions'])
@@ -69,6 +119,8 @@ def arch_report(args):
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(text)
     destination.with_suffix('.json').write_text(json.dumps({'arch': arch, 'pr_commit': selection['head_sha'],
+                                                            'mode': selection.get('mode', 'fresh_install'),
+                                                            'base_commit': selection.get('base_sha') if selection.get('mode') == 'version_upgrade' else None,
                                                             'passed': passed}, indent=2) + '\n')
     if os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as summary:
@@ -103,6 +155,8 @@ def aggregate(args):
             sections.append('\n'.join(lines) + '\n')
     passed = (len(verdicts) == 2 and all(v['passed'] for v in verdicts) and
               len({v['pr_commit'] for v in verdicts}) == 1 and
+              len({v.get('mode', 'fresh_install') for v in verdicts}) == 1 and
+              len({v.get('base_commit') for v in verdicts}) == 1 and
               {v['arch'] for v in verdicts} == {'x86_64', 'arm64'})
     sections.append(f'**Both architectures: {"PASS" if passed else "FAIL"}**\n')
     text = '\n'.join(sections)

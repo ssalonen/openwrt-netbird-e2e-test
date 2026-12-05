@@ -6,8 +6,21 @@ output=${2:?output directory required}
 release=${OPENWRT_RELEASE:?set OPENWRT_RELEASE to snapshot or a discovered stable X.Y.Z}
 pr_number=${PR_NUMBER:?set PR_NUMBER to the resolved PR number}
 packages_ref=${PACKAGES_REF:?set PACKAGES_REF to the resolved PR head SHA}
+base_packages_ref=${BASE_PACKAGES_REF:-}
+version_upgrade=${VERSION_UPGRADE:-false}
+version_base_ref=${VERSION_BASE_REF:-}
+[[ "$version_upgrade" == true || "$version_upgrade" == false ]] || exit 2
+[[ "$version_upgrade" != true || -z "$base_packages_ref" ]] || { echo 'upgrade modes are mutually exclusive' >&2; exit 2; }
+if [[ "$version_upgrade" == true ]]; then
+  [[ "$release" == snapshot && "$version_base_ref" =~ ^[a-f0-9]{40}$ &&
+     "${LIVE_MASTER_REF:-}" =~ ^[a-f0-9]{40}$ &&
+     "${BASELINE_SOURCE:-}" =~ ^(live_master|explicit)$ ]] || {
+    echo 'version upgrade needs pinned master snapshot and baseline provenance' >&2; exit 2;
+  }
+fi
 [[ "$pr_number" =~ ^[1-9][0-9]{0,7}$ ]] || { echo 'invalid PR number' >&2; exit 2; }
 [[ "$packages_ref" =~ ^[a-f0-9]{40}$ ]] || { echo 'PACKAGES_REF must be a full commit SHA' >&2; exit 2; }
+[[ -z "$base_packages_ref" || "$base_packages_ref" =~ ^[a-f0-9]{40}$ ]] || { echo 'BASE_PACKAGES_REF must be a full commit SHA' >&2; exit 2; }
 [[ "$release" == snapshot || "$release" =~ ^[0-9]{2,3}[.][0-9]{1,2}[.][0-9]{1,3}$ ]] || { echo 'unsupported OpenWrt release' >&2; exit 2; }
 case "$arch" in
   x86_64) target=x86/64; sdk_target=x86-64; pattern='*ext4-combined.img.gz' ;;
@@ -32,6 +45,10 @@ pkg_release=$(sed -nE 's/^PKG_RELEASE:=([0-9]+)$/\1/p' "$repo/net/netbird/Makefi
   echo 'NetBird package version/release is not a single numeric value' >&2; exit 1;
 }
 printf '%s\n' "$pkg_version" > "$work/netbird-version"
+printf '%s\n' "$pkg_release" > "$work/netbird-release"
+if [[ "$version_upgrade" == true ]]; then
+  [[ "$pkg_version" == "$CANDIDATE_PACKAGE_VERSION" && "$pkg_release" == "$CANDIDATE_PACKAGE_RELEASE" ]] || { echo 'candidate package changed after selection' >&2; exit 1; }
+fi
 if [[ "$release" == snapshot ]]; then
   base="https://downloads.openwrt.org/snapshots/targets/$target"
   prefix_release=''
@@ -65,7 +82,40 @@ printf 'src-link packages %s\n' "$repo" > "$sdk/feeds.conf"
 )
 package=$(find "$sdk/bin/packages" -type f -name "netbird-$pkg_version-r$pkg_release.apk" -print -quit)
 test -s "$package"
-sha256sum "$package" > "$output/netbird.apk.sha256"
+if [[ -n "$base_packages_ref" || "$version_upgrade" == true ]]; then
+  cp "$package" "$output/upgrade-netbird.apk"
+  if [[ "$version_upgrade" == true ]]; then base_packages_ref=$version_base_ref; fi
+  git -C "$repo" fetch -q --no-tags origin "$base_packages_ref"
+  [[ $(git -C "$repo" rev-parse FETCH_HEAD) == "$base_packages_ref" ]] || { echo 'baseline SHA mismatch' >&2; exit 1; }
+  git -C "$repo" checkout -q --detach "$base_packages_ref"
+  base_version=$(sed -nE 's/^PKG_VERSION:=([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$repo/net/netbird/Makefile")
+  base_release=$(sed -nE 's/^PKG_RELEASE:=([0-9]+)$/\1/p' "$repo/net/netbird/Makefile")
+  if [[ "$version_upgrade" == true ]]; then
+    [[ "$base_version" == "$BASE_PACKAGE_VERSION" && "$base_release" == "$BASE_PACKAGE_RELEASE" ]] || { echo 'baseline changed after selection' >&2; exit 1; }
+    [[ "$(printf '%s\n' "$base_version" "$pkg_version" | sort -V | sed -n '1p')" == "$base_version" && "$base_version" != "$pkg_version" ]] || { echo 'candidate version is not newer' >&2; exit 1; }
+    printf '%s\n' "$base_version" > "$work/baseline-version"
+    printf '%s\n' "$base_release" > "$work/baseline-release"
+  else
+    [[ "$base_version" == "$pkg_version" && $((base_release + 1)) -eq "$pkg_release" ]] || {
+      echo 'conffile upgrade requires the same version and a one-step package release bump' >&2; exit 1;
+    }
+  fi
+  (
+    cd "$sdk"
+    make package/feeds/packages/netbird/clean
+    make -j2 package/feeds/packages/netbird/compile V=sc
+  )
+  package=$(find "$sdk/bin/packages" -type f -name "netbird-$base_version-r$base_release.apk" -print -quit)
+  test -s "$package"
+  cp "$package" "$output/netbird-$base_version-r$base_release.apk"
+  package="$output/netbird-$base_version-r$base_release.apk"
+fi
+if [[ "$version_upgrade" == true ]]; then
+  sha256sum "$package" > "$output/baseline-netbird.apk.sha256"
+  sha256sum "$output/upgrade-netbird.apk" > "$output/netbird.apk.sha256"
+else
+  sha256sum "$package" > "$output/netbird.apk.sha256"
+fi
 # ImageBuilder has its own APK v3 signer and cannot consume the SDK signature
 # blindly. Copy only the verified package; the original remains untouched.
 repo_dir="$ib/local-repository"
@@ -81,15 +131,30 @@ restore() {
 trap restore EXIT
 apk="$ib/staging_dir/host/bin/apk"
 "$apk" adbsign --allow-untrusted --reset-signatures --sign-key "$sdk/private-key.pem" "$repo_dir"/netbird-*.apk
+if [[ "$version_upgrade" == true ]]; then
+  printf '%s\n' "$repo_dir/netbird-$base_version-r$base_release.apk" > "$work/baked-baseline-apk.path"
+fi
 "$apk" --keys-dir "$ib/keys" mkndx --sign-key "$sdk/private-key.pem" --output "$repo_dir/packages.adb" "$repo_dir"/netbird-*.apk
 cp "$ib/repositories" "$ib/repositories.upstream"
 { printf 'file://%s/packages.adb\n' "$repo_dir"; cat "$ib/repositories.upstream"; } > "$ib/repositories"
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-make -C "$ib" image PACKAGES='netbird wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio' FILES="$root/image-overlay"
+image_packages='netbird wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio'
+if [[ "$version_upgrade" == true ]]; then image_packages+=' jsonfilter'; fi
+image_args=(
+  image
+  "PACKAGES=$image_packages"
+  "FILES=$root/image-overlay"
+)
+# The upgrade case stages r2 alongside the installed r1 package.  The default
+# x86 image is too small for that transaction, so enlarge only this test image.
+if [[ "$version_upgrade" == true ]]; then image_args+=(ROOTFS_PARTSIZE=512)
+elif [[ -n "$base_packages_ref" ]]; then image_args+=(ROOTFS_PARTSIZE=256); fi
+make -C "$ib" "${image_args[@]}"
 image=$(find "$ib/bin/targets" -type f -name "$pattern" -print -quit)
 test -s "$image"
 cp "$image" "$output/guest.img.gz"
 sha256sum "$output/guest.img.gz" > "$output/guest.img.gz.sha256"
 BUILD_WORK="$work" BUILD_OUTPUT="$output" TARGET_URL="$base" GUEST_ARCH="$arch" \
+  VERSION_BASE_REF="$version_base_ref" \
   python3 "$root/provenance.py"
 printf 'BUILT target=%s packages_ref=%s image=%s\n' "$target" "$packages_ref" "$output/guest.img.gz"

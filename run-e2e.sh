@@ -4,6 +4,20 @@ set -euo pipefail
 arch=${1:?usage: run-e2e.sh x86_64|arm64 IMAGE}
 image=${2:?guest image required}
 version=${NETBIRD_TEST_VERSION:?set NETBIRD_TEST_VERSION from the verified PR package provenance}
+if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
+  [[ -z ${CONFFILE_UPGRADE_APK:-} ]] || { echo 'upgrade modes are mutually exclusive' >&2; exit 2; }
+  provenance="$(dirname "$image")/provenance.json"
+  test -s "$provenance"
+  read -r base_commit base_version base_release candidate_version candidate_release candidate_hash < <(
+    python3 - "$provenance" <<'PY'
+import json,sys
+p=json.load(open(sys.argv[1]))
+print(*(p[k] for k in ('base_commit','base_package_version','base_package_release','netbird_package_version','netbird_package_release','upgrade_apk_sha256')))
+PY
+  )
+  [[ "$base_commit" =~ ^[a-f0-9]{40}$ ]] || { echo 'invalid pinned baseline commit' >&2; exit 1; }
+  [[ "$candidate_version" == "$version" && "$base_version" != "$candidate_version" ]] || { echo 'invalid upgrade provenance' >&2; exit 1; }
+fi
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'invalid NetBird test version' >&2; exit 2; }
 [[ "$arch" == x86_64 || "$arch" == arm64 ]] || exit 2
 [[ $(uname -m) == "${arch/arm64/aarch64}" ]] || { echo "runner architecture mismatch" >&2; exit 2; }
@@ -67,6 +81,12 @@ IMAGE="$image" NB_SETUP_KEY="$(<"$work/state/setup-key")" \
   NB_MANAGEMENT_URL="http://$server_ip" \
   PEER_CONTAINER="$peer" PEER_OVERLAY_IP="$peer_ip" \
   REFERENCE_NETBIRD_VERSION="$reference_version" \
+  UPGRADE_APK="${CONFFILE_UPGRADE_APK:-}" \
+  VERSION_UPGRADE_APK="${VERSION_UPGRADE_APK:-}" \
+  BASELINE_VERSION="${base_version:-}" CANDIDATE_VERSION="${candidate_version:-}" \
+  BASELINE_RELEASE="${base_release:-}" \
+  CANDIDATE_RELEASE="${candidate_release:-}" EXPECTED_UPGRADE_SHA256="${candidate_hash:-}" \
+  FIXTURE_PAT="$work/state/pat" \
   RUN_ID="$run_id" STATE_ROOT="${RUNNER_TEMP:-/tmp}" GUEST_ARCH="$arch" ./harness.sh run || result=$?
 [[ "$(sysctl -n net.ipv4.ip_forward)" == "$before_forwarding" ]] || {
   echo 'LEAK: IPv4 forwarding was not restored' >&2

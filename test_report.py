@@ -60,6 +60,80 @@ class ReportTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn('NetBird APK version', text)
 
+    def test_version_upgrade_requires_distinct_evidence_and_newer_build(self):
+        self.selection.update(mode='version_upgrade', base_sha='b' * 40,
+                              before_source='live_master', live_master_sha='b' * 40,
+                              base_version='0.80.0', base_release='1',
+                              candidate_version='0.81.4', candidate_release='1')
+        self.provenance.update(base_commit='b' * 40, before_source='live_master', live_master_sha='b' * 40,
+                               base_package_version='0.80.0',
+                               base_package_release='1', netbird_package_release='1',
+                               upgrade_apk_sha256='1' * 64, baseline_apk_sha256='2' * 64,
+                               netbird_apk_sha256='1' * 64, baked_baseline_apk_sha256='3' * 64)
+        _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                       'x86_64', 'success', 'success')
+        self.assertFalse(passed)
+        self.result.update(version_upgrade=True, baseline_enrolled=True, in_place_apk=True,
+                           state_preserved=True, identity_preserved=True, ip_preserved=True,
+                           keyless_reconnect=True, reboot_reconnect=True,
+                           upgrade_p2p_payload=True, upgrade_relay_payload=True,
+                           baseline_version='0.80.0')
+        text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                           'x86_64', 'success', 'success')
+        self.assertTrue(passed)
+        self.assertIn('Version upgrade', text)
+        self.assertIn('b' * 40, text)
+        self.assertIn('Baseline SDK-built APK SHA-256', text)
+        self.assertIn('Baseline ImageBuilder-signed APK SHA-256', text)
+        self.assertIn('Candidate PR-head APK SHA-256', text)
+        self.selection.update(before_source='explicit', live_master_sha='c' * 40)
+        self.provenance.update(before_source='explicit', live_master_sha='c' * 40)
+        text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                          'x86_64', 'success', 'success')
+        self.assertTrue(passed)
+        self.assertIn('Explicit historical master commit', text)
+        self.assertIn('c' * 40, text)
+        self.provenance['live_master_sha'] = 'd' * 40
+        _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                       'x86_64', 'success', 'success')
+        self.assertFalse(passed)
+        self.provenance['live_master_sha'] = 'c' * 40
+        self.provenance['base_package_version'] = '0.81.4'
+        _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                       'x86_64', 'success', 'success')
+        self.assertFalse(passed)
+        self.selection['base_version'] = '0.81.4'
+        self.result['baseline_version'] = '0.81.4'
+        self.provenance['base_package_version'] = '0.81.4'
+        self.provenance['netbird_package_release'] = '2'
+        _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                       'x86_64', 'success', 'success')
+        self.assertFalse(passed)
+
+    def test_version_upgrade_rejects_candidate_mismatch_or_missing_gate(self):
+        self.selection.update(mode='version_upgrade', base_sha='b' * 40,
+                              before_source='live_master', live_master_sha='b' * 40,
+                              base_version='0.80.0', base_release='1',
+                              candidate_version='0.82.0', candidate_release='1')
+        self.provenance.update(base_commit='b' * 40, before_source='live_master', live_master_sha='b' * 40,
+                               base_package_version='0.80.0',
+                               base_package_release='1', netbird_package_release='1',
+                               upgrade_apk_sha256='1' * 64, baseline_apk_sha256='2' * 64,
+                               netbird_apk_sha256='1' * 64, baked_baseline_apk_sha256='3' * 64)
+        self.result.update(version_upgrade=True, baseline_enrolled=True, in_place_apk=True,
+                           state_preserved=True, identity_preserved=True, ip_preserved=True,
+                           keyless_reconnect=True, reboot_reconnect=True,
+                           upgrade_p2p_payload=True, upgrade_relay_payload=True,
+                           baseline_version='0.80.0')
+        _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                       'x86_64', 'success', 'success')
+        self.assertFalse(passed)
+        self.selection['candidate_version'] = '0.81.4'
+        self.result.pop('reboot_reconnect')
+        _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                       'x86_64', 'success', 'success')
+        self.assertFalse(passed)
+
     def test_cannot_report_pass_when_runtime_or_cleanup_failed(self):
         text, verdict = report.render_arch(self.selection, self.provenance, self.result,
                                            'x86_64', 'success', 'failure')
@@ -92,6 +166,18 @@ class ReportTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 report.aggregate((source, destination))
             self.assertIn('Both architectures: FAIL', destination.read_text())
+
+    def test_combined_upgrade_rejects_mixed_mode_architectures(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            for arch, mode in (('x86_64', 'version_upgrade'), ('arm64', 'fresh_install')):
+                (source / f'test-report-{arch}.md').write_text('Overall: PASS\n')
+                (source / f'test-report-{arch}.json').write_text(
+                    '{"arch":"' + arch + '","passed":true,"pr_commit":"' + 'a' * 40 +
+                    '","mode":"' + mode + '"}')
+            with self.assertRaises(SystemExit):
+                report.aggregate((source, source / 'combined.md'))
 
 
     def test_failed_build_is_explained_in_combined_report(self):
