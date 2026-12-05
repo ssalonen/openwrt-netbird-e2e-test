@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Passively capture a disposable OpenWrt guest's serial E2E result."""
 import socket
+import os
 import sys
 import time
 from pathlib import Path
@@ -10,7 +11,10 @@ LOG = Path(sys.argv[2])
 
 
 def main():
-    deadline = time.monotonic() + 480
+    timeout = int(os.environ.get('SERIAL_TIMEOUT', '480'))
+    if not 1 <= timeout <= 1800:
+        raise ValueError('invalid passive serial deadline')
+    deadline = time.monotonic() + timeout
     buffer = b""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock, LOG.open("wb") as log:
         sock.settimeout(1)

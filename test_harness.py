@@ -139,6 +139,25 @@ def test_guest_checks_certificate_files_survive_the_package_upgrade():
     assert 'apk add --allow-untrusted /mnt/e2e/upgrade-netbird.apk' in guest
 
 
+def test_version_upgrade_has_separate_baseline_enrollment_and_reboot_path():
+    guest = HARNESS.with_name('guest-version-upgrade.sh').read_text()
+    runtime = HARNESS.read_text()
+    assert 'version-upgrade' in HARNESS.with_name('guest-e2e.sh').read_text()
+    assert 'VERSION_UPGRADE_APK' in runtime
+    assert 'UPGRADE-BASELINE-READY' in guest
+    assert 'VERSION-UPGRADE-PASS' in guest
+    assert 'reboot' in guest
+    assert 'upgrade-netbird.apk' in runtime
+    assert 'peer-identity.py' in runtime
+
+
+def test_peer_identity_uses_authenticated_fixture_api_not_private_key():
+    identity = HARNESS.with_name('peer-identity.py').read_text()
+    assert '/api/peers' in identity
+    assert 'Authorization' in identity
+    assert 'PrivateKey' not in identity
+
+
 if __name__ == '__main__':
     test_harness_has_separate_image_build_and_tap_only_run_modes()
     test_image_build_indexes_pr_package_before_imagebuilder_runs()
@@ -156,4 +175,6 @@ if __name__ == '__main__':
     test_conffile_upgrade_checks_modes_without_a_stat_applet()
     test_runtime_mounts_candidate_package_only_for_conffile_upgrade()
     test_guest_checks_certificate_files_survive_the_package_upgrade()
+    test_version_upgrade_has_separate_baseline_enrollment_and_reboot_path()
+    test_peer_identity_uses_authenticated_fixture_api_not_private_key()
     print('PASS: QEMU NetBird harness contract')

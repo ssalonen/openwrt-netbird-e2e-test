@@ -33,6 +33,13 @@ def test_guest_results_are_captured_without_writing_to_serial():
             assert b"RELAY-OVERLAY-PASS" in log_path.read_bytes()
 
 
+def test_version_upgrade_can_extend_passive_serial_deadline():
+    script = (HERE / 'serial-console.py').read_text()
+    assert 'SERIAL_TIMEOUT' in script
+    assert 'SERIAL_TIMEOUT=1200' in (HERE / 'harness.sh').read_text()
+
+
 if __name__ == "__main__":
     test_guest_results_are_captured_without_writing_to_serial()
+    test_version_upgrade_can_extend_passive_serial_deadline()
     print("PASS: passive serial capture")

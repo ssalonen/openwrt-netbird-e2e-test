@@ -87,6 +87,24 @@ class BuildMatrixTests(unittest.TestCase):
         self.assertIn('NETBIRD_TEST_VERSION=', workflow)
         self.assertIn('NETBIRD_SERVER_VERSION', fixture)
 
+    def test_version_mode_is_exclusive_and_pinned_to_live_master(self):
+        workflow = WORKFLOW.read_text()
+        build = BUILD.read_text()
+        self.assertIn('version_upgrade:', workflow)
+        self.assertIn('inputs.version_upgrade && inputs.conffile_upgrade', workflow)
+        self.assertIn('VERSION_UPGRADE: ${{ inputs.version_upgrade }}', workflow)
+        self.assertIn('base_version:', workflow)
+        self.assertIn('VERSION_UPGRADE_APK:', workflow)
+        self.assertIn('VERSION_UPGRADE', build)
+        self.assertIn('BASE_PACKAGE_VERSION', build)
+        self.assertIn('ROOTFS_PARTSIZE=512', build)
+        self.assertIn('PR head changed since resolution', build)
+
+    def test_upgrade_build_never_receives_github_token(self):
+        workflow = WORKFLOW.read_text().split('  build-image:', 1)[1].split('  e2e:', 1)[0]
+        self.assertNotIn('GITHUB_TOKEN:', workflow)
+        self.assertIn('persist-credentials: false', workflow)
+
 
 if __name__ == '__main__':
     unittest.main()

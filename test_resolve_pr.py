@@ -33,6 +33,37 @@ class ResolvePRTests(unittest.TestCase):
         result = resolver.select(pr('master', number=30896), ['net/netbird/Makefile'])
         self.assertEqual(result['release'], 'snapshot')
 
+    def test_version_upgrade_pins_live_master_not_pr_merge_base(self):
+        candidate = pr('master', number=31525)
+        candidate['base']['sha'] = 'b' * 40
+        result = resolver.select(candidate, ['net/netbird/Makefile'],
+                                 version_upgrade=True, master_sha='c' * 40,
+                                 master_makefile='PKG_VERSION:=0.82.0\nPKG_RELEASE:=1\n',
+                                 candidate_makefile='PKG_VERSION:=0.84.0\nPKG_RELEASE:=1\n')
+        self.assertEqual(result['base_sha'], 'c' * 40)
+        self.assertEqual(result['base_version'], '0.82.0')
+        self.assertEqual(result['base_release'], '1')
+        self.assertEqual(result['mode'], 'version_upgrade')
+
+    def test_version_upgrade_rejects_non_upgrade_and_stable_branch(self):
+        args = dict(version_upgrade=True, master_sha='c' * 40,
+                    master_makefile='PKG_VERSION:=0.84.0\nPKG_RELEASE:=1\n',
+                    candidate_makefile='PKG_VERSION:=0.84.0\nPKG_RELEASE:=1\n')
+        with self.assertRaisesRegex(ValueError, 'not newer'):
+            resolver.select(pr('master'), ['net/netbird/Makefile'], **args)
+        with self.assertRaisesRegex(ValueError, 'master'):
+            resolver.select(pr('openwrt-25.12'), ['net/netbird/Makefile'], **args)
+        args['candidate_makefile'] = 'PKG_VERSION:=0.84.0\nPKG_RELEASE:=2\n'
+        with self.assertRaisesRegex(ValueError, 'not newer'):
+            resolver.select(pr('master'), ['net/netbird/Makefile'], **args)
+
+    def test_version_upgrade_rejects_malformed_version_or_ref(self):
+        args = dict(version_upgrade=True, master_sha='invalid',
+                    master_makefile='PKG_VERSION:=0.82.0\nPKG_RELEASE:=1\n',
+                    candidate_makefile='PKG_VERSION:=0.84.0\nPKG_RELEASE:=1\n')
+        with self.assertRaises(ValueError):
+            resolver.select(pr('master'), ['net/netbird/Makefile'], **args)
+
     def test_rejects_wrong_target(self):
         with self.assertRaisesRegex(ValueError, 'unsupported PR base'):
             resolver.select(pr('openwrt-24.10-rc'), ['net/netbird/Makefile'])

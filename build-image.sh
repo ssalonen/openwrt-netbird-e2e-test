@@ -7,6 +7,13 @@ release=${OPENWRT_RELEASE:?set OPENWRT_RELEASE to snapshot or a discovered stabl
 pr_number=${PR_NUMBER:?set PR_NUMBER to the resolved PR number}
 packages_ref=${PACKAGES_REF:?set PACKAGES_REF to the resolved PR head SHA}
 base_packages_ref=${BASE_PACKAGES_REF:-}
+version_upgrade=${VERSION_UPGRADE:-false}
+version_base_ref=${VERSION_BASE_REF:-}
+[[ "$version_upgrade" == true || "$version_upgrade" == false ]] || exit 2
+[[ "$version_upgrade" != true || -z "$base_packages_ref" ]] || { echo 'upgrade modes are mutually exclusive' >&2; exit 2; }
+if [[ "$version_upgrade" == true ]]; then
+  [[ "$release" == snapshot && "$version_base_ref" =~ ^[a-f0-9]{40}$ ]] || { echo 'version upgrade needs pinned master snapshot' >&2; exit 2; }
+fi
 [[ "$pr_number" =~ ^[1-9][0-9]{0,7}$ ]] || { echo 'invalid PR number' >&2; exit 2; }
 [[ "$packages_ref" =~ ^[a-f0-9]{40}$ ]] || { echo 'PACKAGES_REF must be a full commit SHA' >&2; exit 2; }
 [[ -z "$base_packages_ref" || "$base_packages_ref" =~ ^[a-f0-9]{40}$ ]] || { echo 'BASE_PACKAGES_REF must be a full commit SHA' >&2; exit 2; }
@@ -34,6 +41,10 @@ pkg_release=$(sed -nE 's/^PKG_RELEASE:=([0-9]+)$/\1/p' "$repo/net/netbird/Makefi
   echo 'NetBird package version/release is not a single numeric value' >&2; exit 1;
 }
 printf '%s\n' "$pkg_version" > "$work/netbird-version"
+printf '%s\n' "$pkg_release" > "$work/netbird-release"
+if [[ "$version_upgrade" == true ]]; then
+  [[ "$pkg_version" == "$CANDIDATE_PACKAGE_VERSION" && "$pkg_release" == "$CANDIDATE_PACKAGE_RELEASE" ]] || { echo 'candidate package changed after selection' >&2; exit 1; }
+fi
 if [[ "$release" == snapshot ]]; then
   base="https://downloads.openwrt.org/snapshots/targets/$target"
   prefix_release=''
@@ -67,15 +78,24 @@ printf 'src-link packages %s\n' "$repo" > "$sdk/feeds.conf"
 )
 package=$(find "$sdk/bin/packages" -type f -name "netbird-$pkg_version-r$pkg_release.apk" -print -quit)
 test -s "$package"
-if [[ -n "$base_packages_ref" ]]; then
+if [[ -n "$base_packages_ref" || "$version_upgrade" == true ]]; then
   cp "$package" "$output/upgrade-netbird.apk"
+  if [[ "$version_upgrade" == true ]]; then base_packages_ref=$version_base_ref; fi
   git -C "$repo" fetch -q --no-tags origin "$base_packages_ref"
+  [[ $(git -C "$repo" rev-parse FETCH_HEAD) == "$base_packages_ref" ]] || { echo 'baseline SHA mismatch' >&2; exit 1; }
   git -C "$repo" checkout -q --detach "$base_packages_ref"
   base_version=$(sed -nE 's/^PKG_VERSION:=([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$repo/net/netbird/Makefile")
   base_release=$(sed -nE 's/^PKG_RELEASE:=([0-9]+)$/\1/p' "$repo/net/netbird/Makefile")
-  [[ "$base_version" == "$pkg_version" && $((base_release + 1)) -eq "$pkg_release" ]] || {
-    echo 'conffile upgrade requires the same version and a one-step package release bump' >&2; exit 1;
-  }
+  if [[ "$version_upgrade" == true ]]; then
+    [[ "$base_version" == "$BASE_PACKAGE_VERSION" && "$base_release" == "$BASE_PACKAGE_RELEASE" ]] || { echo 'baseline changed after selection' >&2; exit 1; }
+    [[ "$(printf '%s\n' "$base_version" "$pkg_version" | sort -V | sed -n '1p')" == "$base_version" && "$base_version" != "$pkg_version" ]] || { echo 'candidate version is not newer' >&2; exit 1; }
+    printf '%s\n' "$base_version" > "$work/baseline-version"
+    printf '%s\n' "$base_release" > "$work/baseline-release"
+  else
+    [[ "$base_version" == "$pkg_version" && $((base_release + 1)) -eq "$pkg_release" ]] || {
+      echo 'conffile upgrade requires the same version and a one-step package release bump' >&2; exit 1;
+    }
+  fi
   (
     cd "$sdk"
     make package/feeds/packages/netbird/clean
@@ -113,12 +133,14 @@ image_args=(
 )
 # The upgrade case stages r2 alongside the installed r1 package.  The default
 # x86 image is too small for that transaction, so enlarge only this test image.
-if [[ -n "$base_packages_ref" ]]; then image_args+=(ROOTFS_PARTSIZE=256); fi
+if [[ "$version_upgrade" == true ]]; then image_args+=(ROOTFS_PARTSIZE=512)
+elif [[ -n "$base_packages_ref" ]]; then image_args+=(ROOTFS_PARTSIZE=256); fi
 make -C "$ib" "${image_args[@]}"
 image=$(find "$ib/bin/targets" -type f -name "$pattern" -print -quit)
 test -s "$image"
 cp "$image" "$output/guest.img.gz"
 sha256sum "$output/guest.img.gz" > "$output/guest.img.gz.sha256"
 BUILD_WORK="$work" BUILD_OUTPUT="$output" TARGET_URL="$base" GUEST_ARCH="$arch" \
+  VERSION_BASE_REF="$version_base_ref" \
   python3 "$root/provenance.py"
 printf 'BUILT target=%s packages_ref=%s image=%s\n' "$target" "$packages_ref" "$output/guest.img.gz"

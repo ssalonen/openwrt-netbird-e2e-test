@@ -17,7 +17,7 @@ def digest(path):
     return h.hexdigest()
 
 
-def record(work, output, base, release, arch, pr_commit, pr_number, resolve_commit):
+def record(work, output, base, release, arch, pr_commit, pr_number, resolve_commit, base_commit=''):
     work, output = Path(work), Path(output)
     version = (work / 'version.buildinfo').read_text().strip()
     match = re.fullmatch(r'r[0-9]+-([a-f0-9]{7,40})', version)
@@ -39,12 +39,29 @@ def record(work, output, base, release, arch, pr_commit, pr_number, resolve_comm
     package_version = (work / 'netbird-version').read_text().strip()
     if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', package_version):
         raise ValueError('invalid NetBird package version')
-    return {'arch': arch, 'pr_number': pr_number, 'pr_commit': pr_commit,
+    result = {'arch': arch, 'pr_number': pr_number, 'pr_commit': pr_commit,
             'openwrt_release': release, 'firmware_version': version,
             'firmware_commit': commit, 'target_url': base,
             'sdk': tool('sdk'), 'imagebuilder': tool('imagebuilder'),
             'netbird_package_version': package_version, 'netbird_apk_sha256': apk_hash,
             'guest_image': {'filename': 'guest.img.gz', 'sha256': digest(output / 'guest.img.gz')}}
+    package_release_file = work / 'netbird-release'
+    if package_release_file.exists():
+        package_release = package_release_file.read_text().strip()
+        if not re.fullmatch(r'[0-9]+', package_release):
+            raise ValueError('invalid candidate package release')
+        result['netbird_package_release'] = package_release
+    if base_commit:
+        if not re.fullmatch(r'[a-f0-9]{40}', base_commit):
+            raise ValueError('invalid baseline commit')
+        base_version = (work / 'baseline-version').read_text().strip()
+        base_release = (work / 'baseline-release').read_text().strip()
+        if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', base_version) or not re.fullmatch(r'[0-9]+', base_release):
+            raise ValueError('invalid baseline version/release')
+        result.update(base_commit=base_commit, base_package_version=base_version,
+                      base_package_release=base_release,
+                      upgrade_apk_sha256=digest(output / 'upgrade-netbird.apk'))
+    return result
 
 
 def parse_patch_header(short, line):
@@ -74,7 +91,8 @@ if __name__ == '__main__':
     try:
         result = record(os.environ['BUILD_WORK'], os.environ['BUILD_OUTPUT'], os.environ['TARGET_URL'],
                         os.environ['OPENWRT_RELEASE'], os.environ['GUEST_ARCH'],
-                        os.environ['PACKAGES_REF'], int(os.environ['PR_NUMBER']), resolve_commit)
+                        os.environ['PACKAGES_REF'], int(os.environ['PR_NUMBER']), resolve_commit,
+                        os.environ.get('VERSION_BASE_REF', ''))
         destination = Path(os.environ['BUILD_OUTPUT']) / 'provenance.json'
         destination.write_text(json.dumps(result, indent=2) + '\n')
         print(f"Built {result['arch']}: {result['firmware_version']} ({result['firmware_commit']}); "

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Resolve one OpenWrt NetBird package PR to an exact, allowed head revision."""
 import json
+import base64
 import os
 import re
 import sys
@@ -62,7 +63,16 @@ def discover_latest(series, fetch_index=download_index):
     raise ValueError(f'no complete stable release SDK/ImageBuilder pair for {series}')
 
 
-def select(pr, filenames, resolve_release=discover_latest):
+def package_version(makefile):
+    versions = re.findall(r'^PKG_VERSION:=([0-9]+\.[0-9]+\.[0-9]+)$', makefile, re.M)
+    releases = re.findall(r'^PKG_RELEASE:=([0-9]+)$', makefile, re.M)
+    if len(versions) != 1 or len(releases) != 1:
+        raise ValueError('NetBird version/release must be unique numeric assignments')
+    return versions[0], releases[0]
+
+
+def select(pr, filenames, resolve_release=discover_latest, *, version_upgrade=False,
+           master_sha=None, master_makefile=None, candidate_makefile=None):
     if pr['base']['repo']['full_name'] != 'openwrt/packages':
         raise ValueError('PR must target openwrt/packages')
     branch = pr['base']['ref']
@@ -81,10 +91,23 @@ def select(pr, filenames, resolve_release=discover_latest):
     release = 'snapshot' if branch == 'master' else resolve_release(stable.group(1))
     if branch != 'master' and not re.fullmatch(rf'{re.escape(stable.group(1))}\.[0-9]+', release):
         raise ValueError('discovered release does not match PR base')
-    return {'pr_number': number, 'pr_url': pr['html_url'],
+    result = {'pr_number': number, 'pr_url': pr['html_url'],
             'base_branch': branch, 'head_sha': sha, 'base_sha': base_sha,
             'source_ref': f'refs/pull/{number}/head',
             'release': release}
+    if version_upgrade:
+        if branch != 'master':
+            raise ValueError('version upgrade requires master PR')
+        if not isinstance(master_sha, str) or not re.fullmatch(r'[a-f0-9]{40}', master_sha):
+            raise ValueError('invalid live master SHA')
+        base_version, base_release = package_version(master_makefile)
+        candidate_version, candidate_release = package_version(candidate_makefile)
+        if tuple(map(int, candidate_version.split('.'))) <= tuple(map(int, base_version.split('.'))):
+            raise ValueError('candidate is not newer than live master NetBird package')
+        result.update(mode='version_upgrade', base_sha=master_sha,
+                      base_version=base_version, base_release=base_release,
+                      candidate_version=candidate_version, candidate_release=candidate_release)
+    return result
 
 
 def fetch(path):
@@ -96,6 +119,13 @@ def fetch(path):
     })
     with urllib.request.urlopen(request, timeout=30) as response:
         return json.load(response)
+
+
+def makefile_at(sha):
+    content = fetch(f'/contents/net/netbird/Makefile?ref={sha}')
+    if content.get('encoding') != 'base64':
+        raise ValueError('unexpected Makefile encoding')
+    return base64.b64decode(content['content'], validate=False).decode('utf-8')
 
 
 def main():
@@ -115,7 +145,14 @@ def main():
         raise ValueError('PR has too many changed files to inspect')
     if len(filenames) != pr['changed_files']:
         raise ValueError('PR file list incomplete')
-    result = select(pr, filenames)
+    upgrade = os.environ.get('VERSION_UPGRADE', 'false') == 'true'
+    if upgrade:
+        master_sha = fetch('/branches/master')['commit']['sha']
+        result = select(pr, filenames, version_upgrade=True, master_sha=master_sha,
+                        master_makefile=makefile_at(master_sha),
+                        candidate_makefile=makefile_at(pr['head']['sha']))
+    else:
+        result = select(pr, filenames)
     Path(sys.argv[2]).write_text(json.dumps(result, indent=2) + '\n')
     if os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:

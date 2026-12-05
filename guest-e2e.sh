@@ -3,16 +3,20 @@
 set -eu
 fw=/mnt/e2e
 read_cfg() { cat "$fw/$1"; }
-setup_key=$(cat /mnt/e2e/setup-key)
 url=$(read_cfg management-url)
 peer_ip=$(read_cfg peer-ip)
 port=$(read_cfg payload-port)
-p2p_nonce=$(read_cfg p2p-nonce)
-relay_nonce=$(read_cfg relay-nonce)
 ip addr flush dev br-lan
 ip addr add 192.0.2.10/24 dev br-lan
 ip link set br-lan up
 ip route replace default via 192.0.2.1
+if [ -f "$fw/version-upgrade" ]; then
+  sh "$fw/guest-version-upgrade.sh"
+  exit $?
+fi
+setup_key=$(cat /mnt/e2e/setup-key)
+p2p_nonce=$(read_cfg p2p-nonce)
+relay_nonce=$(read_cfg relay-nonce)
 if [ -f /mnt/e2e/upgrade-netbird.apk ]; then
   mkdir -p /etc/netbird/certs
   printf 'certificate-sentinel\n' > /etc/netbird/certs/device.pem

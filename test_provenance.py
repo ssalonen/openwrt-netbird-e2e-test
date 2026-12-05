@@ -55,5 +55,27 @@ class ProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'firmware commit'):
             provenance.parse_patch_header('899e928421', b'<html>login required</html>\n')
 
+    def test_upgrade_provenance_attests_base_candidate_and_apk_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'version.buildinfo').write_text('r37901-2777161847\n')
+            (root / 'netbird-version').write_text('0.84.0\n')
+            (root / 'netbird-release').write_text('1\n')
+            (root / 'baseline-version').write_text('0.82.0\n')
+            (root / 'baseline-release').write_text('1\n')
+            for kind in ('sdk', 'imagebuilder'):
+                (root / f'{kind}.metadata').write_text('a.tar.zst ' + 'a' * 64 + '\n')
+            (root / 'netbird.apk.sha256').write_text('c' * 64 + '  apk\n')
+            (root / 'upgrade-netbird.apk').write_bytes(b'candidate')
+            (root / 'guest.img.gz').write_bytes(b'image')
+            result = provenance.record(root, root, 'https://downloads.openwrt.org/snapshots/targets/x86/64',
+                                       'snapshot', 'x86_64', 'a' * 40, 31525,
+                                       lambda short: '2777161847' + 'd' * 30,
+                                       base_commit='b' * 40)
+            self.assertEqual(result['base_commit'], 'b' * 40)
+            self.assertEqual(result['base_package_version'], '0.82.0')
+            self.assertEqual(result['netbird_package_release'], '1')
+            self.assertEqual(result['upgrade_apk_sha256'], provenance.digest(root / 'upgrade-netbird.apk'))
+
 if __name__ == '__main__':
     unittest.main()
