@@ -194,7 +194,12 @@ run)
             kill -0 "$serial_pid" 2>/dev/null || break
             sleep 2
         done
-        if (( ready == 0 )); then wait "$serial_pid" || true; echo 'baseline checkpoint missing' >&2; exit 1; fi
+        if (( ready == 0 )); then
+            wait "$serial_pid" || true
+            python3 "$root/guest-failure.py" "$state/console.log" >&2
+            echo 'baseline checkpoint missing' >&2
+            exit 1
+        fi
         baseline_ip=$(sed -nE 's/^E2E-BASELINE-IP: (100\.[0-9]+\.[0-9]+\.[0-9]+)\r?$/\1/p' "$state/console.log" | sed -n '1p')
         [[ "$baseline_ip" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'baseline IP missing' >&2; exit 1; }
         python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$baseline_ip" "$state/baseline-peer-id" baseline

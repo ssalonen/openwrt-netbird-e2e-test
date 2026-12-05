@@ -24,11 +24,15 @@ get_ip() {
 
 check_ip() { [ "$(get_ip)" = "$(cat "$checkpoint")" ] || fail 'NetBird IP changed'; }
 if [ ! -e "$checkpoint" ]; then
+  echo 'UPGRADE-STAGE: baseline-package'
   package_is "$base" "$(cat "$fw/baseline-release")" || fail 'baseline APK not installed'
+  echo 'UPGRADE-STAGE: baseline-service'
   /etc/init.d/netbird start
+  echo 'UPGRADE-STAGE: baseline-enrollment'
   setup_key=$(cat "$fw/setup-key")
   netbird up --setup-key "$setup_key" --management-url "$url"
   unset setup_key
+  echo 'UPGRADE-STAGE: baseline-state'
   n=0
   while ! state_exists && [ "$n" -lt 30 ]; do n=$((n + 1)); sleep 2; done
   state_exists || fail 'baseline NB_STATE_DIR lacks default.json or profiles.v1'

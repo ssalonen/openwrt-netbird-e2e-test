@@ -5,6 +5,7 @@ import io
 import json
 import os
 import shutil
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -159,6 +160,22 @@ class ApkDiagnosticsTests(unittest.TestCase):
             self.assertNotIn('nbp_SyntheticDoNotShow', result.stdout + result.stderr)
             self.assertLessEqual(len(result.stdout.splitlines()), 8)
             self.assertTrue(all(len(line) <= 160 for line in result.stdout.splitlines()))
+
+
+class GuestFailureDiagnosticsTests(unittest.TestCase):
+    def test_baseline_failure_excerpt_omits_untrusted_console_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            log.write_text('guest boot\r\nsetup-key=SyntheticNeverShow\r\n'
+                           'UPGRADE-STAGE: baseline-package\r\n'
+                           'FAIL: baseline APK not installed\r\n'
+                           'FAIL: Token SyntheticNeverShow\r\n')
+            result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn('FAIL: baseline APK not installed', result.stdout)
+            self.assertIn('UPGRADE-STAGE: baseline-package', result.stdout)
+            self.assertNotIn('SyntheticNeverShow', result.stdout + result.stderr)
 
 
 class GuestWiringTests(unittest.TestCase):
