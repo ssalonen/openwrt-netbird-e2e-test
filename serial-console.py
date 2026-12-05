@@ -31,7 +31,8 @@ def main():
             buffer = (buffer + chunk)[-16384:]
             if b"RELAY-OVERLAY-PASS" in buffer:
                 return
-            if b"FAIL: " in buffer:
+            failure = buffer.find(b"FAIL: ")
+            if failure >= 0 and b"\n" in buffer[failure:]:
                 raise RuntimeError("guest reported an E2E failure")
         raise TimeoutError("serial console timed out")
 
