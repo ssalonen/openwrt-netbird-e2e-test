@@ -7,7 +7,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 fail_phase() {
     local reason=$1
     # Only fixed codes leave this process; never expose compose or PAT output.
-    case "$reason" in client_phase_timeout|reference_before_invalid|guest_identity_changed|server_transition_failed|reference_after_changed) ;; *) reason=server_transition_failed ;; esac
+    case "$reason" in client_phase_timeout|reference_before_invalid|guest_identity_changed|server_transition_failed|reference_after_changed|resume_signal_failed) ;; *) reason=server_transition_failed ;; esac
     if [[ -n ${E2E_RESULT_DIR:-} ]]; then
         mkdir -p "$E2E_RESULT_DIR"
         (umask 022; printf '{"version_upgrade":true,"server_migration":false,"server_migration_reason":"%s"}\n' "$reason" > "$E2E_RESULT_DIR/e2e-result.json")
@@ -38,5 +38,7 @@ python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$guest_ip"
 reference_check || fail_phase reference_after_changed
 python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$PEER_OVERLAY_IP" "$state/reference-peer-id" compare >/dev/null 2>&1 || fail_phase reference_after_changed
 python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$guest_ip" "$state/baseline-peer-id" compare >/dev/null 2>&1 || fail_phase guest_identity_changed
-touch "$state/config/continue-server-upgrade"
+if ! touch "$state/config/continue-server-upgrade"; then
+    fail_phase resume_signal_failed
+fi
 echo 'Server migration and peer continuity verified'

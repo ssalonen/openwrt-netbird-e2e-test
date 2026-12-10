@@ -7,7 +7,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).with_name('server-phase.sh')
 
 
-def phase(tmp_path, *, marker=True, changed=False, upgrade_ok=True, status_fault=''):
+def phase(tmp_path, *, marker=True, changed=False, upgrade_ok=True, status_fault='', resume_failure=False):
     work = tmp_path / 'nbfixture-test'
     work.mkdir()
     (work / 'owner-marker').write_text(str(work))
@@ -37,6 +37,10 @@ touch "$UPGRADE_CALLED"
         p.write_text('#!/bin/sh\n' + body + '\n')
         p.chmod(0o755)
     (state / 'config' / 'management-url').write_text('http://127.0.0.1')
+    if resume_failure:
+        touch_stub = binpath / 'touch'
+        touch_stub.write_text('#!/bin/sh\ncase "$1" in *continue-server-upgrade) exit 1;; esac\nexec /usr/bin/touch "$@"\n')
+        touch_stub.chmod(0o755)
     phase_script = tmp_path / 'server-phase.sh'
     phase_script.write_text(SCRIPT.read_text())
     fixture_bin = tmp_path / 'fixtures' / 'upstream'
@@ -81,6 +85,14 @@ def test_changed_reference_identity_fails_closed(tmp_path):
     assert result.returncode != 0
     assert not (state/'config'/'continue-server-upgrade').exists()
     assert partial is not None and partial['server_migration_reason'] == 'reference_after_changed'
+
+
+def test_resume_marker_write_failure_emits_sanitized_partial_and_does_not_release_guest(tmp_path):
+    result, calls, state, partial = phase(tmp_path, resume_failure=True)
+    assert result.returncode != 0 and 'upgrade ' in calls
+    assert not (state / 'config' / 'continue-server-upgrade').exists()
+    assert partial == {'version_upgrade': True, 'server_migration': False, 'server_migration_reason': 'resume_signal_failed'}
+    assert result.stderr.strip() == 'server migration failed: resume_signal_failed'
 
 
 def test_wrong_reference_version_or_ip_before_or_after_fails(tmp_path):
