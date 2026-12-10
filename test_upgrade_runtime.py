@@ -380,7 +380,8 @@ class GuestFailureDiagnosticsTests(unittest.TestCase):
 class PhaseMarkerOrderTests(unittest.TestCase):
     def test_requires_exact_single_ordered_phase_markers(self):
         markers = ('UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',
-                   'UPGRADE-IN-PLACE-PASS', 'UPGRADE-P2P-PASS', 'UPGRADE-REBOOT-PASS',
+                   'UPGRADE-IN-PLACE-PASS', 'UPGRADE-IP-PASS', 'UPGRADE-STATE-PASS',
+                   'UPGRADE-KEYLESS-PASS', 'UPGRADE-P2P-PASS', 'UPGRADE-REBOOT-PASS',
                    'UPGRADE-RELAY-PASS', 'UPGRADE-CLIENT-PHASE-READY',
                    'UPGRADE-SERVER-P2P-PASS', 'UPGRADE-SERVER-RELAY-PASS',
                    'E2E-GUEST-VERSION: 0.84.0', 'VERSION-UPGRADE-PASS')
@@ -397,6 +398,31 @@ class PhaseMarkerOrderTests(unittest.TestCase):
                 result = check(invalid)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn('never-show', result.stdout + result.stderr)
+
+
+class IntermediateMarkerOrderTests(unittest.TestCase):
+    def test_ip_state_keyless_are_unique_and_in_guest_order(self):
+        markers = ('UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',
+                   'UPGRADE-IN-PLACE-PASS', 'UPGRADE-IP-PASS', 'UPGRADE-STATE-PASS',
+                   'UPGRADE-KEYLESS-PASS', 'UPGRADE-P2P-PASS', 'UPGRADE-REBOOT-PASS',
+                   'UPGRADE-RELAY-PASS', 'UPGRADE-CLIENT-PHASE-READY',
+                   'UPGRADE-SERVER-P2P-PASS', 'UPGRADE-SERVER-RELAY-PASS',
+                   'E2E-GUEST-VERSION: 0.84.0', 'VERSION-UPGRADE-PASS')
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            def check(lines):
+                log.write_text('secret=never-show\n' + '\n'.join(lines) + '\n')
+                return subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'),
+                                       '--verify-phases', str(log)], capture_output=True, text=True)
+            self.assertEqual(check(markers).returncode, 0)
+            for index in (3, 4, 5):
+                with self.subTest(marker=markers[index]):
+                    for invalid in (markers[:index] + markers[index + 1:],
+                                    markers[:index] + (markers[index],) + markers[index:],
+                                    markers[:index] + (markers[index + 1], markers[index]) + markers[index + 2:]):
+                        result = check(invalid)
+                        self.assertNotEqual(result.returncode, 0, invalid)
+                        self.assertNotIn('never-show', result.stdout + result.stderr)
 
 
 class GuestFinalPhaseTests(unittest.TestCase):
