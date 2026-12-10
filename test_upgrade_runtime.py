@@ -377,6 +377,23 @@ class GuestFailureDiagnosticsTests(unittest.TestCase):
             self.assertNotIn('never-show', result.stdout + result.stderr)
 
 
+    def test_known_guest_failures_are_reported_without_console_secrets(self):
+        reasons = ('NetBird IP changed', 'candidate APK unavailable',
+                   'insufficient guest disk space before APK upgrade',
+                   'candidate APK not installed', 'reboot checkpoint missing',
+                   'forced-relay daemon failed to start')
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            for reason in reasons:
+                with self.subTest(reason=reason):
+                    log.write_text('secret=never-show\nFAIL: ' + reason + '\n'
+                                   'FAIL: arbitrary secret=never-show\n')
+                    result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertIn('FAIL: ' + reason, result.stdout)
+                    self.assertNotIn('never-show', result.stdout + result.stderr)
+
 class PhaseMarkerOrderTests(unittest.TestCase):
     def test_intermediate_version_failure_diagnostics_are_allowlisted(self):
         with tempfile.TemporaryDirectory() as tmp:

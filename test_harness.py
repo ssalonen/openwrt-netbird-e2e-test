@@ -208,6 +208,13 @@ def test_staged_result_requires_measured_reference_after_migration():
     assert '"$REFERENCE_NETBIRD_VERSION" "$reference_after_version"' in runtime
 
 
+def test_staged_result_records_baseline_p2p_separately_from_final_p2p():
+    runtime = HARNESS.read_text()
+    assert '\"baseline_p2p_connection\":true' in runtime
+    assert '\"baseline_p2p_payload\":true' in runtime
+    assert 'guest-failure.py" --verify-phases "$state/console.normalized"' in runtime
+
+
 def test_final_reference_recheck_routes_through_partial_verdict():
     runtime = HARNESS.read_text()
     assert 'server-phase.sh" --verify-final "$state" "$baseline_ip"' in runtime

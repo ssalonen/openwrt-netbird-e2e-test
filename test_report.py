@@ -86,7 +86,8 @@ class ReportTests(unittest.TestCase):
         _, passed = report.render_arch(self.selection, self.provenance, self.result,
                                        'x86_64', 'success', 'success')
         self.assertFalse(passed)
-        self.result.update(version_upgrade=True, baseline_enrolled=True, in_place_apk=True,
+        self.result.update(version_upgrade=True, baseline_enrolled=True, baseline_p2p_connection=True,
+                           baseline_p2p_payload=True, in_place_apk=True,
                            state_preserved=True, identity_preserved=True, ip_preserved=True,
                            keyless_reconnect=True, reboot_reconnect=True,
                            upgrade_p2p_payload=True, upgrade_relay_payload=True,
@@ -146,7 +147,8 @@ class ReportTests(unittest.TestCase):
                                base_package_release='1', netbird_package_release='1',
                                upgrade_apk_sha256='1' * 64, baseline_apk_sha256='2' * 64,
                                netbird_apk_sha256='1' * 64, baked_baseline_apk_sha256='3' * 64)
-        self.result.update(version_upgrade=True, baseline_enrolled=True, in_place_apk=True,
+        self.result.update(version_upgrade=True, baseline_enrolled=True, baseline_p2p_connection=True,
+                           baseline_p2p_payload=True, in_place_apk=True,
                            state_preserved=True, identity_preserved=True, ip_preserved=True,
                            keyless_reconnect=True, reboot_reconnect=True,
                            upgrade_p2p_payload=True, upgrade_relay_payload=True,
@@ -170,7 +172,8 @@ class ReportTests(unittest.TestCase):
                                netbird_package_version='0.84.0', netbird_package_release='1',
                                upgrade_apk_sha256='1' * 64, baseline_apk_sha256='2' * 64,
                                netbird_apk_sha256='1' * 64, baked_baseline_apk_sha256='3' * 64)
-        self.result.update(version_upgrade=True, baseline_enrolled=True, in_place_apk=True,
+        self.result.update(version_upgrade=True, baseline_enrolled=True, baseline_p2p_connection=True,
+                           baseline_p2p_payload=True, in_place_apk=True,
                            state_preserved=True, identity_preserved=True, ip_preserved=True,
                            keyless_reconnect=True, reboot_reconnect=True,
                            upgrade_p2p_payload=True, upgrade_relay_payload=True,
@@ -209,6 +212,40 @@ class ReportTests(unittest.TestCase):
                                  'server_phase': 'Server-only (new guest / new server / old reference)'}[key]
                         self.assertIn(f'- {label}: FAIL', text)
                     self.result[key] = original
+
+    def test_baseline_stage_needs_own_p2p_and_exact_selected_build(self):
+        self.staged()
+        label = 'Baseline (old guest / old server / old reference): FAIL'
+        for field in ('baseline_p2p_connection', 'baseline_p2p_payload'):
+            with self.subTest(field=field):
+                self.result[field] = False
+                text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                                  'x86_64', 'success', 'success')
+                self.assertFalse(passed)
+                self.assertIn(label, text)
+                self.result[field] = True
+        for target, field, wrong in (
+                (self.selection, 'base_sha', 'd' * 40),
+                (self.provenance, 'base_commit', 'd' * 40),
+                (self.selection, 'base_release', '2'),
+                (self.provenance, 'base_package_release', '2'),
+                (self.selection, 'before_source', 'live_master'),
+                (self.provenance, 'before_source', 'live_master'),
+                (self.selection, 'live_master_sha', 'b' * 40),
+                (self.provenance, 'live_master_sha', 'd' * 40)):
+            with self.subTest(field=field, target='selection' if target is self.selection else 'provenance'):
+                original = target[field]
+                target[field] = wrong
+                text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                                  'x86_64', 'success', 'success')
+                self.assertFalse(passed)
+                self.assertIn(label, text)
+                target[field] = original
+        self.result['p2p_payload'] = False
+        text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                          'x86_64', 'success', 'success')
+        self.assertFalse(passed)
+        self.assertNotIn(label, text)  # Final-phase failure cannot stand in for baseline evidence.
 
     def test_stage_labels_reject_incomplete_evidence_even_when_phase_flags_are_true(self):
         self.staged()

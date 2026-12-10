@@ -63,6 +63,8 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
                           result.get('reference_after_version') == selection['base_version'] and
                           result.get('reference_version') == result['reference_after_version'] and
                           result.get('version_upgrade') is True and
+                          result.get('baseline_p2p_connection') is True and
+                          result.get('baseline_p2p_payload') is True and
                           all(result.get(key) is True for key, _ in UPGRADE_GATES) and
                           all(result.get(key) is True for key, _ in STAGES) and
                           all(result.get(key) is True for key in (
@@ -109,13 +111,28 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
                       f"- **Candidate PR-head APK SHA-256:** `{provenance.get('upgrade_apk_sha256', 'unavailable')}`"])
         base_version = selection.get('base_version')
         candidate_version = selection.get('candidate_version')
-        baseline_stage = (result.get('version_upgrade') is True and
+        source_valid = (selection.get('before_source') in ('live_master', 'explicit') and
+                        re.fullmatch(r'[a-f0-9]{40}', selection.get('base_sha', '')) is not None and
+                        re.fullmatch(r'[a-f0-9]{40}', selection.get('live_master_sha', '')) is not None and
+                        provenance.get('base_commit') == selection['base_sha'] and
+                        provenance.get('before_source') == selection['before_source'] and
+                        provenance.get('live_master_sha') == selection['live_master_sha'] and
+                        (selection['base_sha'] == selection['live_master_sha']) ==
+                        (selection['before_source'] == 'live_master'))
+        baseline_stage = (source_valid and result.get('version_upgrade') is True and
                           result.get('baseline_phase') is True and
                           result.get('baseline_enrolled') is True and
+                          result.get('baseline_p2p_connection') is True and
+                          result.get('baseline_p2p_payload') is True and
                           result.get('baseline_version') == base_version and
                           result.get('server_before_version') == base_version and
                           result.get('reference_before_version') == base_version and
-                          provenance.get('base_package_version') == base_version)
+                          provenance.get('base_package_version') == base_version and
+                          provenance.get('base_package_release') == selection.get('base_release') and
+                          re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', base_version or '') is not None and
+                          re.fullmatch(r'[0-9]+', str(selection.get('base_release', ''))) is not None and
+                          all(re.fullmatch(r'[a-f0-9]{64}', provenance.get(key, '')) is not None
+                              for key in ('baseline_apk_sha256', 'baked_baseline_apk_sha256')))
         client_stage = (baseline_stage and result.get('client_phase') is True and
                         result.get('candidate_guest_version') == candidate_version and
                         provenance.get('netbird_package_version') == candidate_version and
