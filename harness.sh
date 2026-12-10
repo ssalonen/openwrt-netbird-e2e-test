@@ -223,14 +223,8 @@ run)
             exit 1
         fi
         wait "$serial_pid" || serial_rc=$?
-        python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$baseline_ip" "$state/baseline-peer-id" compare
-        reference_after_version=$(<"$state/reference-after-version")
-        [[ "$reference_after_version" == "$REFERENCE_NETBIRD_VERSION" ]] || { echo 'reference post-migration daemon version mismatch' >&2; exit 1; }
-        reference_status=$(docker exec "$PEER_CONTAINER" netbird status 2>/dev/null) || { echo 'reference final status unavailable' >&2; exit 1; }
-        reference_final_version=$(printf '%s\n' "$reference_status" | sed -nE 's/^[[:space:]]*Daemon version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*$/\1/p')
-        reference_final_ip=$(printf '%s\n' "$reference_status" | sed -nE 's/.*NetBird IP: (100\.[0-9]+\.[0-9]+\.[0-9]+).*/\1/p')
-        [[ "$reference_final_version" == "$reference_after_version" && "$reference_final_ip" == "$PEER_OVERLAY_IP" && "$reference_status" == *'Management: Connected'* && "$reference_status" == *'Signal: Connected'* ]] || { echo 'reference final continuity failed' >&2; exit 1; }
-        python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$PEER_OVERLAY_IP" "$state/reference-peer-id" compare >/dev/null 2>&1 || { echo 'reference final identity changed' >&2; exit 1; }
+        reference_final_version=$(bash "$root/server-phase.sh" --verify-final "$state" "$baseline_ip")
+        reference_after_version=$reference_final_version
     else
         python3 "$root/serial-console.py" "$state/serial.sock" "$state/console.log" || serial_rc=$?
     fi

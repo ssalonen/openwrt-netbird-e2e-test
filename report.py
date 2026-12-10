@@ -17,9 +17,10 @@ UPGRADE_GATES = [('baseline_enrolled', 'Baseline enrollment'), ('in_place_apk', 
 STAGES = [('baseline_phase', 'Baseline (old guest / old server / old reference)'),
           ('client_phase', 'Client-only (new guest / old server / old reference)'),
           ('server_phase', 'Server-only (new guest / new server / old reference)')]
-MIGRATION_REASONS = frozenset(('client_phase_timeout', 'reference_before_invalid',
-                               'guest_identity_changed', 'server_transition_failed',
-                               'reference_after_changed', 'resume_signal_failed'))
+MIGRATION_REASONS = frozenset(('client_phase_timeout', 'client_phase_invalid',
+                               'reference_before_invalid', 'guest_identity_changed',
+                               'server_transition_failed', 'reference_after_changed',
+                               'reference_final_changed', 'resume_signal_failed'))
 
 
 def render_arch(selection, provenance, result, arch, runtime, cleanup):
@@ -106,18 +107,32 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
                       f"- **Baseline ImageBuilder-signed APK SHA-256:** `{provenance.get('baked_baseline_apk_sha256', 'unavailable')}`",
                       f"- **Candidate package:** `{provenance.get('netbird_package_version', 'unavailable')}-r{provenance.get('netbird_package_release', 'unavailable')}`",
                       f"- **Candidate PR-head APK SHA-256:** `{provenance.get('upgrade_apk_sha256', 'unavailable')}`"])
-        for key, label in STAGES:
-            stage_ok = (result.get(key) is True and
-                        result.get('baseline_version') == selection.get('base_version') and
-                        result.get('reference_before_version') == selection.get('base_version'))
-            if key != 'baseline_phase':
-                stage_ok = (stage_ok and result.get('candidate_guest_version') == selection.get('candidate_version')
-                            and result.get('reference_after_version') == selection.get('base_version'))
-            if key == 'server_phase':
-                stage_ok = (stage_ok and result.get('server_migration') is True and
-                            result.get('server_after_version') == selection.get('candidate_version') and
-                            result.get('server_p2p_payload') is True and
-                            result.get('server_relay_payload') is True)
+        base_version = selection.get('base_version')
+        candidate_version = selection.get('candidate_version')
+        baseline_stage = (result.get('version_upgrade') is True and
+                          result.get('baseline_phase') is True and
+                          result.get('baseline_enrolled') is True and
+                          result.get('baseline_version') == base_version and
+                          result.get('server_before_version') == base_version and
+                          result.get('reference_before_version') == base_version and
+                          provenance.get('base_package_version') == base_version)
+        client_stage = (baseline_stage and result.get('client_phase') is True and
+                        result.get('candidate_guest_version') == candidate_version and
+                        provenance.get('netbird_package_version') == candidate_version and
+                        all(result.get(key) is True for key, _ in UPGRADE_GATES))
+        server_stage = (client_stage and runtime == 'success' and
+                        result.get('server_phase') is True and
+                        result.get('server_migration') is True and
+                        result.get('server_after_version') == candidate_version and
+                        result.get('reference_after_version') == base_version and
+                        versions['reference_version'] == base_version and
+                        versions['guest_version'] == candidate_version and
+                        all(result.get(key) is True for key in (
+                            'server_p2p_payload', 'server_relay_payload',
+                            'reference_ip_preserved', 'reference_identity_preserved',
+                            'guest_identity_preserved')) and
+                        all(result.get(key) is True for key, _ in GATES))
+        for (_, label), stage_ok in zip(STAGES, (baseline_stage, client_stage, server_stage)):
             lines.append(f'- {label}: {"PASS" if stage_ok else "FAIL"}')
         reason = result.get('server_migration_reason')
         if result.get('server_migration') is False and isinstance(reason, str) and reason in MIGRATION_REASONS:

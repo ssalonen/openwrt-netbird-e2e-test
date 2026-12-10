@@ -199,13 +199,22 @@ def test_staged_result_requires_measured_reference_after_migration():
     runtime = HARNESS.read_text()
     phase = HARNESS.with_name('server-phase.sh').read_text()
     assert 'reference-after-version' in phase
-    assert 'reference-after-version' in runtime
+    assert 'reference_final_version=$(bash "$root/server-phase.sh" --verify-final' in runtime
     for field in ('baseline_phase', 'client_phase', 'server_phase', 'candidate_guest_version',
                   'reference_before_version', 'reference_after_version', 'reference_ip_preserved'):
         assert '\"' + field + '\"' in runtime
     assert 'E2E-CLIENT-VERSION: $client_measured' in HARNESS.with_name('guest-version-upgrade.sh').read_text()
     assert 'E2E-CLIENT-VERSION:' in runtime
     assert '"$REFERENCE_NETBIRD_VERSION" "$reference_after_version"' in runtime
+
+
+def test_final_reference_recheck_routes_through_partial_verdict():
+    runtime = HARNESS.read_text()
+    assert 'server-phase.sh" --verify-final "$state" "$baseline_ip"' in runtime
+    after_wait = runtime.split('wait "$serial_pid" || serial_rc=$?', 1)[1]
+    before_result = after_wait.split('if [[ -n ${E2E_RESULT_DIR:-} ]]', 1)[0]
+    assert 'peer-identity.py' not in before_result
+    assert 'reference_status=$(docker exec' not in before_result
 
 
 def test_server_phase_nonce_files_are_distinct_and_shared_with_payload():

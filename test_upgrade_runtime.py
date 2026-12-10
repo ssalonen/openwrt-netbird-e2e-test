@@ -412,6 +412,34 @@ class PhaseMarkerOrderTests(unittest.TestCase):
                 self.assertNotIn('never-show', result.stdout + result.stderr)
 
 
+class ClientPrefixGateTests(unittest.TestCase):
+    def test_server_transition_prefix_requires_order_unique_versions_and_transport(self):
+        markers = ('E2E-BASELINE-VERSION: 0.82.0', 'UPGRADE-BASELINE-P2P-PASS',
+                   'UPGRADE-BASELINE-READY', 'UPGRADE-IN-PLACE-PASS', 'UPGRADE-IP-PASS',
+                   'UPGRADE-STATE-PASS', 'UPGRADE-KEYLESS-PASS', 'UPGRADE-P2P-PASS',
+                   'UPGRADE-REBOOT-PASS', 'E2E-CLIENT-VERSION: 0.84.0',
+                   'UPGRADE-RELAY-PASS', 'UPGRADE-CLIENT-PHASE-READY')
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            def check(lines):
+                log.write_text('secret=never-show\n' + '\n'.join(lines) + '\n')
+                return subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'),
+                                       '--verify-client-prefix', str(log), '0.82.0', '0.84.0'],
+                                      capture_output=True, text=True)
+            self.assertEqual(check(markers).returncode, 0)
+            invalid = (markers[1:], markers[:7] + markers[8:],
+                       markers[:8] + (markers[8],) + markers[8:],
+                       markers[:7] + (markers[8], markers[7]) + markers[9:],
+                       markers[:9] + ('E2E-CLIENT-VERSION: 0.82.0',) + markers[10:],
+                       ('E2E-BASELINE-VERSION: 0.84.0',) + markers[1:],
+                       markers[:9] + ('UPGRADE-SERVER-P2P-PASS',) + markers[9:])
+            for transcript in invalid:
+                with self.subTest(transcript=transcript):
+                    result = check(transcript)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn('never-show', result.stdout + result.stderr)
+
+
 class IntermediateMarkerOrderTests(unittest.TestCase):
     def test_ip_state_keyless_are_unique_and_in_guest_order(self):
         markers = ('E2E-BASELINE-VERSION: 0.82.0', 'UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',

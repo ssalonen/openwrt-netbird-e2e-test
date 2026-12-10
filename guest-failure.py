@@ -65,20 +65,38 @@ PHASE_MARKERS = (
 )
 
 
-def verify_phases(path):
-    lines = Path(path).read_text(errors='replace').splitlines()
+def observed_phases(path):
     observed = []
-    for line in lines:
+    versions = {}
+    for line in Path(path).read_text(errors='replace').splitlines():
+        line = line.rstrip('\r')
         if any(line.startswith(prefix) for prefix in ('E2E-BASELINE-VERSION:',
                                                       'E2E-CLIENT-VERSION:', 'E2E-GUEST-VERSION:')):
             if not re.fullmatch(r'(E2E-BASELINE-VERSION|E2E-CLIENT-VERSION|E2E-GUEST-VERSION): [0-9]+\.[0-9]+\.[0-9]+', line):
-                print('guest phase markers invalid', file=sys.stderr)
-                return 1
-            observed.append(line.split(':', 1)[0] + ':')
+                return None, None
+            marker, value = line.split(': ', 1)
+            observed.append(marker + ':')
+            versions[marker] = value
         elif line in PHASE_MARKERS:
             observed.append(line)
-    if tuple(observed) != PHASE_MARKERS:
+    return tuple(observed), versions
+
+
+def verify_phases(path):
+    observed, _ = observed_phases(path)
+    if observed != PHASE_MARKERS:
         print('guest phase markers invalid', file=sys.stderr)
+        return 1
+    return 0
+
+
+def verify_client_prefix(path, baseline, candidate):
+    observed, versions = observed_phases(path)
+    prefix = PHASE_MARKERS[:PHASE_MARKERS.index('UPGRADE-CLIENT-PHASE-READY') + 1]
+    if (observed != prefix or versions != {'E2E-BASELINE-VERSION': baseline,
+                                            'E2E-CLIENT-VERSION': candidate} or
+            not all(re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value) for value in (baseline, candidate))):
+        print('guest client phase invalid', file=sys.stderr)
         return 1
     return 0
 
@@ -100,4 +118,6 @@ def main(path):
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--verify-phases':
         sys.exit(verify_phases(sys.argv[2]))
+    if len(sys.argv) == 5 and sys.argv[1] == '--verify-client-prefix':
+        sys.exit(verify_client_prefix(*sys.argv[2:]))
     main(sys.argv[1])

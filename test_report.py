@@ -203,7 +203,36 @@ class ReportTests(unittest.TestCase):
                     text, passed = report.render_arch(self.selection, self.provenance, self.result,
                                                       'x86_64', 'success', 'success')
                     self.assertFalse(passed)
+                    if key in ('baseline_phase', 'client_phase', 'server_phase'):
+                        label = {'baseline_phase': 'Baseline (old guest / old server / old reference)',
+                                 'client_phase': 'Client-only (new guest / old server / old reference)',
+                                 'server_phase': 'Server-only (new guest / new server / old reference)'}[key]
+                        self.assertIn(f'- {label}: FAIL', text)
                     self.result[key] = original
+
+    def test_stage_labels_reject_incomplete_evidence_even_when_phase_flags_are_true(self):
+        self.staged()
+        for field, wrong, label in (
+                ('server_before_version', '0.84.0', 'Baseline (old guest / old server / old reference): FAIL'),
+                ('baseline_enrolled', False, 'Baseline (old guest / old server / old reference): FAIL'),
+                ('upgrade_p2p_payload', False, 'Client-only (new guest / old server / old reference): FAIL'),
+                ('reference_ip_preserved', False, 'Server-only (new guest / new server / old reference): FAIL'),
+                ('reference_identity_preserved', False, 'Server-only (new guest / new server / old reference): FAIL'),
+                ('guest_identity_preserved', False, 'Server-only (new guest / new server / old reference): FAIL'),
+                ('guest_version', '0.82.0', 'Server-only (new guest / new server / old reference): FAIL'),
+                ('p2p_payload', False, 'Server-only (new guest / new server / old reference): FAIL')):
+            with self.subTest(field=field):
+                original = self.result[field]
+                self.result[field] = wrong
+                text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                                  'x86_64', 'success', 'success')
+                self.assertFalse(passed)
+                self.assertIn(label, text)
+                self.result[field] = original
+        text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                          'x86_64', 'failure', 'success')
+        self.assertFalse(passed)
+        self.assertIn('Server-only (new guest / new server / old reference): FAIL', text)
 
     def test_staged_versions_and_cleanup_fail_closed(self):
         self.staged()
@@ -225,8 +254,10 @@ class ReportTests(unittest.TestCase):
 
     def test_allowlisted_partial_server_failure_is_visible_without_guest_result(self):
         self.staged()
-        for reason in ('client_phase_timeout', 'reference_before_invalid', 'guest_identity_changed',
-                       'server_transition_failed', 'reference_after_changed', 'resume_signal_failed'):
+        for reason in ('client_phase_timeout', 'client_phase_invalid',
+                       'reference_before_invalid', 'guest_identity_changed',
+                       'server_transition_failed', 'reference_after_changed',
+                       'reference_final_changed', 'resume_signal_failed'):
             with self.subTest(reason=reason):
                 text, passed = report.render_arch(self.selection, self.provenance,
                     {'version_upgrade': True, 'server_migration': False, 'server_migration_reason': reason},
