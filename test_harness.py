@@ -163,7 +163,7 @@ def test_baseline_version_result_comes_from_live_guest_marker():
     runtime = HARNESS.read_text()
     assert 'E2E-BASELINE-VERSION: $baseline_measured' in guest
     assert 'baseline_version=$(sed -nE' in runtime
-    assert '"$guest_version" "$REFERENCE_NETBIRD_VERSION" "$SERVER_BASELINE_VERSION" "$SERVER_CANDIDATE_VERSION" "$baseline_version"' in runtime
+    assert '"$REFERENCE_NETBIRD_VERSION" "$reference_after_version" "$baseline_version" "$client_version"' in runtime
 
 
 def test_failed_baseline_checkpoint_prints_only_sanitized_guest_failure():
@@ -193,6 +193,19 @@ def test_final_version_result_contains_verified_server_transition():
     assert '\"server_after_version\":\"%s\"' in runtime
     assert '\"server_p2p_payload\":true' in runtime
     assert '\"server_relay_payload\":true' in runtime
+
+
+def test_staged_result_requires_measured_reference_after_migration():
+    runtime = HARNESS.read_text()
+    phase = HARNESS.with_name('server-phase.sh').read_text()
+    assert 'reference-after-version' in phase
+    assert 'reference-after-version' in runtime
+    for field in ('baseline_phase', 'client_phase', 'server_phase', 'candidate_guest_version',
+                  'reference_before_version', 'reference_after_version', 'reference_ip_preserved'):
+        assert '\"' + field + '\"' in runtime
+    assert 'E2E-CLIENT-VERSION: $client_measured' in HARNESS.with_name('guest-version-upgrade.sh').read_text()
+    assert 'E2E-CLIENT-VERSION:' in runtime
+    assert '"$REFERENCE_NETBIRD_VERSION" "$reference_after_version"' in runtime
 
 
 def test_server_phase_nonce_files_are_distinct_and_shared_with_payload():

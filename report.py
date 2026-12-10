@@ -14,6 +14,12 @@ UPGRADE_GATES = [('baseline_enrolled', 'Baseline enrollment'), ('in_place_apk', 
                  ('reboot_reconnect', 'Same-disk reboot/reconnect'),
                  ('upgrade_p2p_payload', 'Post-upgrade P2P payload'),
                  ('upgrade_relay_payload', 'Post-upgrade relay payload')]
+STAGES = [('baseline_phase', 'Baseline (old guest / old server / old reference)'),
+          ('client_phase', 'Client-only (new guest / old server / old reference)'),
+          ('server_phase', 'Server-only (new guest / new server / old reference)')]
+MIGRATION_REASONS = frozenset(('client_phase_timeout', 'reference_before_invalid',
+                               'guest_identity_changed', 'server_transition_failed',
+                               'reference_after_changed', 'resume_signal_failed'))
 
 
 def render_arch(selection, provenance, result, arch, runtime, cleanup):
@@ -49,8 +55,19 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
                           re.fullmatch(r'[a-f0-9]{64}', provenance['upgrade_apk_sha256']) is not None and
                           provenance['upgrade_apk_sha256'] == provenance['netbird_apk_sha256'] and
                           result.get('baseline_version') == selection['base_version'] and
+                          result.get('candidate_guest_version') == selection['candidate_version'] and
+                          result.get('server_before_version') == selection['base_version'] and
+                          result.get('server_after_version') == selection['candidate_version'] and
+                          result.get('reference_before_version') == selection['base_version'] and
+                          result.get('reference_after_version') == selection['base_version'] and
+                          result.get('reference_version') == result['reference_after_version'] and
                           result.get('version_upgrade') is True and
-                          all(result.get(key) is True for key, _ in UPGRADE_GATES))
+                          all(result.get(key) is True for key, _ in UPGRADE_GATES) and
+                          all(result.get(key) is True for key, _ in STAGES) and
+                          all(result.get(key) is True for key in (
+                              'server_migration', 'server_p2p_payload', 'server_relay_payload',
+                              'reference_ip_preserved', 'reference_identity_preserved',
+                              'guest_identity_preserved')))
         except (KeyError, ValueError, TypeError, AttributeError):
             upgrade_ok = False
     passed = bool(provenance and runtime == 'success' and cleanup == 'success' and upgrade_ok and
@@ -89,6 +106,31 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
                       f"- **Baseline ImageBuilder-signed APK SHA-256:** `{provenance.get('baked_baseline_apk_sha256', 'unavailable')}`",
                       f"- **Candidate package:** `{provenance.get('netbird_package_version', 'unavailable')}-r{provenance.get('netbird_package_release', 'unavailable')}`",
                       f"- **Candidate PR-head APK SHA-256:** `{provenance.get('upgrade_apk_sha256', 'unavailable')}`"])
+        for key, label in STAGES:
+            stage_ok = (result.get(key) is True and
+                        result.get('baseline_version') == selection.get('base_version') and
+                        result.get('reference_before_version') == selection.get('base_version'))
+            if key != 'baseline_phase':
+                stage_ok = (stage_ok and result.get('candidate_guest_version') == selection.get('candidate_version')
+                            and result.get('reference_after_version') == selection.get('base_version'))
+            if key == 'server_phase':
+                stage_ok = (stage_ok and result.get('server_migration') is True and
+                            result.get('server_after_version') == selection.get('candidate_version') and
+                            result.get('server_p2p_payload') is True and
+                            result.get('server_relay_payload') is True)
+            lines.append(f'- {label}: {"PASS" if stage_ok else "FAIL"}')
+        reason = result.get('server_migration_reason')
+        if result.get('server_migration') is False and isinstance(reason, str) and reason in MIGRATION_REASONS:
+            lines.append(f'- Server migration failure: {reason}')
+        lines.extend([f"- **Baseline guest daemon:** `{result.get('baseline_version', 'unavailable') if result.get('baseline_version') == selection.get('base_version') else 'unavailable'}`",
+                      f"- **Candidate guest daemon:** `{versions['guest_version'] or 'unavailable'}`",
+                      f"- **Server image before:** `{result.get('server_before_version') if result.get('server_before_version') == selection.get('base_version') else 'unavailable'}`",
+                      f"- **Server image after:** `{result.get('server_after_version') if result.get('server_after_version') == selection.get('candidate_version') else 'unavailable'}`",
+                      f"- **Reference daemon before:** `{result.get('reference_before_version') if result.get('reference_before_version') == selection.get('base_version') else 'unavailable'}`",
+                      f"- **Reference daemon after:** `{result.get('reference_after_version') if result.get('reference_after_version') == selection.get('base_version') else 'unavailable'}`",
+                      f"- Reference IP preserved: {'PASS' if result.get('reference_ip_preserved') is True else 'FAIL'}",
+                      f"- Reference ID preserved: {'PASS' if result.get('reference_identity_preserved') is True else 'FAIL'}",
+                      f"- Guest ID preserved: {'PASS' if result.get('guest_identity_preserved') is True else 'FAIL'}"])
         for key, label in UPGRADE_GATES:
             lines.append(f'- {label}: {"PASS" if runtime == "success" and upgrade_ok and result.get(key) is True else "FAIL"}')
     lines.extend([f"- **OpenWrt guest NetBird:** `{versions['guest_version'] or 'unavailable'}`",

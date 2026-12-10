@@ -33,6 +33,9 @@ FAILURES = {
     'FAIL: Relayed target-peer transport or upgrade-relay-nonce payload mismatch',
     'FAIL: intermediate relay payload or transport invalid',
     'FAIL: intermediate daemon/CLI version mismatch',
+    'FAIL: intermediate live daemon status unavailable',
+    'FAIL: intermediate live daemon version unavailable',
+    'FAIL: intermediate live daemon version mismatch',
     'FAIL: host server migration checkpoint timed out',
     'FAIL: final unforced daemon/CLI version mismatch',
     'FAIL: state invalid after server upgrade',
@@ -53,10 +56,10 @@ FETCH_REASONS = {
 
 
 PHASE_MARKERS = (
-    'UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',
+    'E2E-BASELINE-VERSION:', 'UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',
     'UPGRADE-IN-PLACE-PASS', 'UPGRADE-IP-PASS', 'UPGRADE-STATE-PASS',
     'UPGRADE-KEYLESS-PASS', 'UPGRADE-P2P-PASS', 'UPGRADE-REBOOT-PASS',
-    'UPGRADE-RELAY-PASS', 'UPGRADE-CLIENT-PHASE-READY',
+    'E2E-CLIENT-VERSION:', 'UPGRADE-RELAY-PASS', 'UPGRADE-CLIENT-PHASE-READY',
     'UPGRADE-SERVER-P2P-PASS', 'UPGRADE-SERVER-RELAY-PASS',
     'E2E-GUEST-VERSION:', 'VERSION-UPGRADE-PASS',
 )
@@ -66,11 +69,12 @@ def verify_phases(path):
     lines = Path(path).read_text(errors='replace').splitlines()
     observed = []
     for line in lines:
-        if line.startswith('E2E-GUEST-VERSION:'):
-            if not re.fullmatch(r'E2E-GUEST-VERSION: [0-9]+\.[0-9]+\.[0-9]+', line):
+        if any(line.startswith(prefix) for prefix in ('E2E-BASELINE-VERSION:',
+                                                      'E2E-CLIENT-VERSION:', 'E2E-GUEST-VERSION:')):
+            if not re.fullmatch(r'(E2E-BASELINE-VERSION|E2E-CLIENT-VERSION|E2E-GUEST-VERSION): [0-9]+\.[0-9]+\.[0-9]+', line):
                 print('guest phase markers invalid', file=sys.stderr)
                 return 1
-            observed.append('E2E-GUEST-VERSION:')
+            observed.append(line.split(':', 1)[0] + ':')
         elif line in PHASE_MARKERS:
             observed.append(line)
     if tuple(observed) != PHASE_MARKERS:

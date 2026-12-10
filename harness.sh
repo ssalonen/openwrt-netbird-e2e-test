@@ -224,6 +224,13 @@ run)
         fi
         wait "$serial_pid" || serial_rc=$?
         python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$baseline_ip" "$state/baseline-peer-id" compare
+        reference_after_version=$(<"$state/reference-after-version")
+        [[ "$reference_after_version" == "$REFERENCE_NETBIRD_VERSION" ]] || { echo 'reference post-migration daemon version mismatch' >&2; exit 1; }
+        reference_status=$(docker exec "$PEER_CONTAINER" netbird status 2>/dev/null) || { echo 'reference final status unavailable' >&2; exit 1; }
+        reference_final_version=$(printf '%s\n' "$reference_status" | sed -nE 's/^[[:space:]]*Daemon version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*$/\1/p')
+        reference_final_ip=$(printf '%s\n' "$reference_status" | sed -nE 's/.*NetBird IP: (100\.[0-9]+\.[0-9]+\.[0-9]+).*/\1/p')
+        [[ "$reference_final_version" == "$reference_after_version" && "$reference_final_ip" == "$PEER_OVERLAY_IP" && "$reference_status" == *'Management: Connected'* && "$reference_status" == *'Signal: Connected'* ]] || { echo 'reference final continuity failed' >&2; exit 1; }
+        python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$PEER_OVERLAY_IP" "$state/reference-peer-id" compare >/dev/null 2>&1 || { echo 'reference final identity changed' >&2; exit 1; }
     else
         python3 "$root/serial-console.py" "$state/serial.sock" "$state/console.log" || serial_rc=$?
     fi
@@ -250,15 +257,17 @@ run)
     fi
     if [[ -n ${UPGRADE_APK:-} ]]; then grep -Fx 'CONFFILE-UPGRADE-PASS' "$state/console.normalized"; fi
     if [[ -n ${E2E_RESULT_DIR:-} ]]; then
-        guest_version=$(sed -nE 's/^E2E-GUEST-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized" | sed -n '1p')
+        guest_version=$(sed -nE 's/^E2E-GUEST-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized")
         [[ "$guest_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'guest NetBird version marker missing' >&2; exit 1; }
         [[ "${REFERENCE_NETBIRD_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'reference NetBird version missing' >&2; exit 1; }
         mkdir -p "$E2E_RESULT_DIR"
         if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
-            baseline_version=$(sed -nE 's/^E2E-BASELINE-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized" | sed -n '1p')
-            [[ "$baseline_version" == "$BASELINE_VERSION" ]] || { echo 'guest baseline daemon version marker mismatch' >&2; exit 1; }
-            (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s","version_upgrade":true,"baseline_enrolled":true,"in_place_apk":true,"state_preserved":true,"identity_preserved":true,"ip_preserved":true,"keyless_reconnect":true,"reboot_reconnect":true,"upgrade_p2p_payload":true,"upgrade_relay_payload":true,"server_migration":true,"server_p2p_payload":true,"server_relay_payload":true,"server_before_version":"%s","server_after_version":"%s","reference_identity_preserved":true,"guest_identity_preserved":true,"baseline_version":"%s"}\n' \
-                "$guest_version" "$REFERENCE_NETBIRD_VERSION" "$SERVER_BASELINE_VERSION" "$SERVER_CANDIDATE_VERSION" "$baseline_version" > "$E2E_RESULT_DIR/e2e-result.json")
+            baseline_version=$(sed -nE 's/^E2E-BASELINE-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized")
+            client_version=$(sed -nE 's/^E2E-CLIENT-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized")
+            [[ "$baseline_version" == "$BASELINE_VERSION" && "$client_version" == "$CANDIDATE_VERSION" && "$guest_version" == "$CANDIDATE_VERSION" ]] || { echo 'guest phase daemon version marker mismatch' >&2; exit 1; }
+            [[ "$reference_after_version" == "$REFERENCE_NETBIRD_VERSION" && "$reference_final_version" == "$reference_after_version" ]] || { echo 'reference daemon version changed' >&2; exit 1; }
+            (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s","version_upgrade":true,"baseline_phase":true,"client_phase":true,"server_phase":true,"baseline_enrolled":true,"in_place_apk":true,"state_preserved":true,"identity_preserved":true,"ip_preserved":true,"keyless_reconnect":true,"reboot_reconnect":true,"upgrade_p2p_payload":true,"upgrade_relay_payload":true,"server_migration":true,"server_p2p_payload":true,"server_relay_payload":true,"server_before_version":"%s","server_after_version":"%s","reference_before_version":"%s","reference_after_version":"%s","reference_ip_preserved":true,"reference_identity_preserved":true,"guest_identity_preserved":true,"baseline_version":"%s","candidate_guest_version":"%s"}\n' \
+                "$guest_version" "$reference_final_version" "$SERVER_BASELINE_VERSION" "$SERVER_CANDIDATE_VERSION" "$REFERENCE_NETBIRD_VERSION" "$reference_after_version" "$baseline_version" "$client_version" > "$E2E_RESULT_DIR/e2e-result.json")
         else
             (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s"}\n' \
                 "$guest_version" "$REFERENCE_NETBIRD_VERSION" > "$E2E_RESULT_DIR/e2e-result.json")

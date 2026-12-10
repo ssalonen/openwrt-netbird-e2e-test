@@ -29,7 +29,8 @@ reference_check() {
     status=$(docker exec "$PEER_CONTAINER" netbird status 2>/dev/null) || return 1
     version=$(printf '%s\n' "$status" | sed -nE 's/^[[:space:]]*Daemon version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*$/\1/p')
     ip=$(printf '%s\n' "$status" | sed -nE 's/.*NetBird IP: (100\.[0-9]+\.[0-9]+\.[0-9]+).*/\1/p')
-    [[ "$version" == "$SERVER_BASELINE_VERSION" && "$ip" == "$PEER_OVERLAY_IP" && "$status" == *'Management: Connected'* && "$status" == *'Signal: Connected'* ]]
+    [[ "$version" == "$SERVER_BASELINE_VERSION" && "$ip" == "$PEER_OVERLAY_IP" && "$status" == *'Management: Connected'* && "$status" == *'Signal: Connected'* ]] || return 1
+    reference_version=$version
 }
 reference_check || fail_phase reference_before_invalid
 python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$PEER_OVERLAY_IP" "$state/reference-peer-id" baseline >/dev/null 2>&1 || fail_phase reference_before_invalid
@@ -38,6 +39,7 @@ python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$guest_ip"
 reference_check || fail_phase reference_after_changed
 python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$PEER_OVERLAY_IP" "$state/reference-peer-id" compare >/dev/null 2>&1 || fail_phase reference_after_changed
 python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$guest_ip" "$state/baseline-peer-id" compare >/dev/null 2>&1 || fail_phase guest_identity_changed
+printf '%s\n' "$reference_version" > "$state/reference-after-version" || fail_phase reference_after_changed
 if ! touch "$state/config/continue-server-upgrade"; then
     fail_phase resume_signal_failed
 fi

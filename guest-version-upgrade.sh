@@ -115,6 +115,10 @@ sh "$fw/guest-fetch.sh" "$peer_ip" "$port" upgrade-relay-nonce Relayed || fail '
 check_ip
 state_verify verify-migrated || fail 'state invalid in forced-relay phase'
 versions_are "$candidate" || fail 'intermediate daemon/CLI version mismatch'
+client_status=$(netbird status -d) || fail 'intermediate live daemon status unavailable'
+client_measured=$(printf '%s\n' "$client_status" | sh "$fw/guest-status.sh" daemon) || fail 'intermediate live daemon version unavailable'
+[ "$client_measured" = "$candidate" ] || fail 'intermediate live daemon version mismatch'
+echo "E2E-CLIENT-VERSION: $client_measured"
 echo UPGRADE-RELAY-PASS
 echo UPGRADE-CLIENT-PHASE-READY
 n=0

@@ -7,7 +7,8 @@ from pathlib import Path
 SCRIPT = Path(__file__).parent / 'fixtures/upstream/upgrade-server.sh'
 
 
-def run(tmp_path, *, owner=True, healthy=True, image=True, mounts=True):
+def run(tmp_path, *, owner=True, healthy=True, image=True, mounts=True,
+        config_drift=False, config_missing_mount=False):
     work = tmp_path / 'nbfixture-test'
     work.mkdir()
     (work / 'owner-marker').write_text(str(work) if owner else 'different')
@@ -28,6 +29,8 @@ if args[:2] == ['compose', '-f'] and 'config' in args:
     files = [args[i+1] for i, a in enumerate(args) if a == '-f']
     override = any(x.endswith('compose.upgrade.yml') for x in files)
     service = {'image': 'netbirdio/netbird-server:0.84.0' if override else 'netbirdio/netbird-server:0.82.0', 'volumes': [{'type':'volume','source':'netbird_data','target':'/var/lib/netbird'}, {'type':'bind','source':str(work/'config.yaml'),'target':'/etc/netbird/config.yaml'}], 'environment': {'NB_SETUP_PAT_ENABLED':'true'}, 'ports':['80:80']}
+    if override and os.environ['CONFIG_DRIFT'] == '1': service['environment']['NB_SETUP_PAT_ENABLED'] = 'false'
+    if os.environ['CONFIG_MISSING_MOUNT'] == '1': service['volumes'] = service['volumes'][1:]
     print(json.dumps({'services':{'netbird-server':service}}))
 elif args[:2] == ['compose', '-f'] and 'ps' in args:
     print('container-server')
@@ -40,7 +43,7 @@ elif args[:2] == ['inspect', '-f']:
 else: sys.exit(1)
 ''')
     stub.chmod(0o755)
-    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), SERVER_HEALTH_ATTEMPTS='1')
+    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), CONFIG_DRIFT=str(int(config_drift)), CONFIG_MISSING_MOUNT=str(int(config_missing_mount)), SERVER_HEALTH_ATTEMPTS='1')
     result = subprocess.run(['bash', str(SCRIPT), str(work), '0.82.0', '0.84.0'], env=env, capture_output=True, text=True, timeout=15)
     return result, log.read_text() if log.exists() else '', work
 
@@ -65,6 +68,16 @@ def test_unhealthy_or_wrong_live_image_or_mounts_fail(tmp_path):
         location.mkdir()
         result, _, _ = run(location, **{key: False})
         assert result.returncode != 0, key
+
+
+def test_changed_merged_service_settings_or_missing_original_mount_rejected_before_up(tmp_path):
+    for key in ('config_drift', 'config_missing_mount'):
+        location = tmp_path / key
+        location.mkdir()
+        result, log, work = run(location, **{key: True})
+        assert result.returncode != 0, key
+        assert 'up -d' not in log, key
+        assert not (work / 'up-called').exists(), key
 
 
 def test_rejects_non_numeric_image_tag(tmp_path):

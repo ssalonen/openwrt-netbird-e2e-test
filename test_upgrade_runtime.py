@@ -378,11 +378,23 @@ class GuestFailureDiagnosticsTests(unittest.TestCase):
 
 
 class PhaseMarkerOrderTests(unittest.TestCase):
+    def test_intermediate_version_failure_diagnostics_are_allowlisted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            for reason in ('intermediate live daemon status unavailable',
+                           'intermediate live daemon version unavailable',
+                           'intermediate live daemon version mismatch'):
+                log.write_text('secret=never-show\nFAIL: ' + reason + '\n')
+                result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
+                                        capture_output=True, text=True)
+                self.assertIn('FAIL: ' + reason, result.stdout)
+                self.assertNotIn('never-show', result.stdout + result.stderr)
+
     def test_requires_exact_single_ordered_phase_markers(self):
-        markers = ('UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',
+        markers = ('E2E-BASELINE-VERSION: 0.82.0', 'UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',
                    'UPGRADE-IN-PLACE-PASS', 'UPGRADE-IP-PASS', 'UPGRADE-STATE-PASS',
                    'UPGRADE-KEYLESS-PASS', 'UPGRADE-P2P-PASS', 'UPGRADE-REBOOT-PASS',
-                   'UPGRADE-RELAY-PASS', 'UPGRADE-CLIENT-PHASE-READY',
+                   'E2E-CLIENT-VERSION: 0.84.0', 'UPGRADE-RELAY-PASS', 'UPGRADE-CLIENT-PHASE-READY',
                    'UPGRADE-SERVER-P2P-PASS', 'UPGRADE-SERVER-RELAY-PASS',
                    'E2E-GUEST-VERSION: 0.84.0', 'VERSION-UPGRADE-PASS')
         with tempfile.TemporaryDirectory() as tmp:
@@ -392,9 +404,9 @@ class PhaseMarkerOrderTests(unittest.TestCase):
                 return subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'),
                                        '--verify-phases', str(log)], capture_output=True, text=True)
             self.assertEqual(check(markers).returncode, 0)
-            for invalid in (markers[1:], markers[:7] + markers[8:],
-                            markers[:7] + (markers[8], markers[7]) + markers[9:],
-                            markers[:8] + (markers[7],) + markers[8:]):
+            for invalid in (markers[1:], markers[:9] + markers[10:],
+                            markers[:9] + (markers[10], markers[9]) + markers[11:],
+                            markers[:9] + (markers[9],) + markers[9:]):
                 result = check(invalid)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn('never-show', result.stdout + result.stderr)
@@ -402,10 +414,10 @@ class PhaseMarkerOrderTests(unittest.TestCase):
 
 class IntermediateMarkerOrderTests(unittest.TestCase):
     def test_ip_state_keyless_are_unique_and_in_guest_order(self):
-        markers = ('UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',
+        markers = ('E2E-BASELINE-VERSION: 0.82.0', 'UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',
                    'UPGRADE-IN-PLACE-PASS', 'UPGRADE-IP-PASS', 'UPGRADE-STATE-PASS',
                    'UPGRADE-KEYLESS-PASS', 'UPGRADE-P2P-PASS', 'UPGRADE-REBOOT-PASS',
-                   'UPGRADE-RELAY-PASS', 'UPGRADE-CLIENT-PHASE-READY',
+                   'E2E-CLIENT-VERSION: 0.84.0', 'UPGRADE-RELAY-PASS', 'UPGRADE-CLIENT-PHASE-READY',
                    'UPGRADE-SERVER-P2P-PASS', 'UPGRADE-SERVER-RELAY-PASS',
                    'E2E-GUEST-VERSION: 0.84.0', 'VERSION-UPGRADE-PASS')
         with tempfile.TemporaryDirectory() as tmp:

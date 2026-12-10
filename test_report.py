@@ -90,7 +90,14 @@ class ReportTests(unittest.TestCase):
                            state_preserved=True, identity_preserved=True, ip_preserved=True,
                            keyless_reconnect=True, reboot_reconnect=True,
                            upgrade_p2p_payload=True, upgrade_relay_payload=True,
-                           baseline_version='0.80.0', reference_version='0.80.0')
+                           baseline_version='0.80.0', reference_version='0.80.0',
+                           baseline_phase=True, client_phase=True, server_phase=True,
+                           candidate_guest_version='0.81.4', server_migration=True,
+                           server_p2p_payload=True, server_relay_payload=True,
+                           server_before_version='0.80.0', server_after_version='0.81.4',
+                           reference_before_version='0.80.0', reference_after_version='0.80.0',
+                           reference_ip_preserved=True, reference_identity_preserved=True,
+                           guest_identity_preserved=True)
         text, passed = report.render_arch(self.selection, self.provenance, self.result,
                                            'x86_64', 'success', 'success')
         self.assertTrue(passed)
@@ -152,6 +159,96 @@ class ReportTests(unittest.TestCase):
         _, passed = report.render_arch(self.selection, self.provenance, self.result,
                                        'x86_64', 'success', 'success')
         self.assertFalse(passed)
+
+    def staged(self):
+        self.selection.update(mode='version_upgrade', base_sha='b' * 40,
+                              before_source='explicit', live_master_sha='c' * 40,
+                              base_version='0.82.0', base_release='1',
+                              candidate_version='0.84.0', candidate_release='1')
+        self.provenance.update(base_commit='b' * 40, before_source='explicit', live_master_sha='c' * 40,
+                               base_package_version='0.82.0', base_package_release='1',
+                               netbird_package_version='0.84.0', netbird_package_release='1',
+                               upgrade_apk_sha256='1' * 64, baseline_apk_sha256='2' * 64,
+                               netbird_apk_sha256='1' * 64, baked_baseline_apk_sha256='3' * 64)
+        self.result.update(version_upgrade=True, baseline_enrolled=True, in_place_apk=True,
+                           state_preserved=True, identity_preserved=True, ip_preserved=True,
+                           keyless_reconnect=True, reboot_reconnect=True,
+                           upgrade_p2p_payload=True, upgrade_relay_payload=True,
+                           baseline_version='0.82.0', guest_version='0.84.0', reference_version='0.82.0',
+                           baseline_phase=True, client_phase=True, server_phase=True,
+                           candidate_guest_version='0.84.0', server_migration=True,
+                           server_p2p_payload=True, server_relay_payload=True,
+                           server_before_version='0.82.0', server_after_version='0.84.0',
+                           reference_before_version='0.82.0', reference_after_version='0.82.0',
+                           reference_ip_preserved=True, reference_identity_preserved=True,
+                           guest_identity_preserved=True)
+
+    def test_staged_phases_are_independently_required_and_visible(self):
+        self.staged()
+        text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                          'x86_64', 'success', 'success')
+        self.assertTrue(passed)
+        for label in ('Baseline (old guest / old server / old reference): PASS',
+                      'Client-only (new guest / old server / old reference): PASS',
+                      'Server-only (new guest / new server / old reference): PASS'):
+            self.assertIn(label, text)
+        for key in ('baseline_phase', 'client_phase', 'server_phase', 'server_migration',
+                    'server_p2p_payload', 'server_relay_payload', 'reference_ip_preserved',
+                    'reference_identity_preserved', 'guest_identity_preserved'):
+            for value in (False, None):
+                with self.subTest(key=key, value=value):
+                    original = self.result.pop(key) if value is None else self.result[key]
+                    if value is False:
+                        self.result[key] = False
+                    text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                                      'x86_64', 'success', 'success')
+                    self.assertFalse(passed)
+                    self.result[key] = original
+
+    def test_staged_versions_and_cleanup_fail_closed(self):
+        self.staged()
+        for key, wrong in (('server_before_version', '0.84.0'),
+                           ('server_after_version', '0.82.0'),
+                           ('reference_before_version', '0.84.0'),
+                           ('reference_after_version', '0.84.0'),
+                           ('reference_version', ''), ('candidate_guest_version', '0.82.0')):
+            with self.subTest(key=key):
+                original = self.result[key]
+                self.result[key] = wrong
+                _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                               'x86_64', 'success', 'success')
+                self.assertFalse(passed)
+                self.result[key] = original
+        _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                       'x86_64', 'success', 'failure')
+        self.assertFalse(passed)
+
+    def test_allowlisted_partial_server_failure_is_visible_without_guest_result(self):
+        self.staged()
+        for reason in ('client_phase_timeout', 'reference_before_invalid', 'guest_identity_changed',
+                       'server_transition_failed', 'reference_after_changed', 'resume_signal_failed'):
+            with self.subTest(reason=reason):
+                text, passed = report.render_arch(self.selection, self.provenance,
+                    {'version_upgrade': True, 'server_migration': False, 'server_migration_reason': reason},
+                    'x86_64', 'failure', 'success')
+                self.assertFalse(passed)
+                self.assertIn('Server migration failure: ' + reason, text)
+                self.assertIn('Server-only (new guest / new server / old reference): FAIL', text)
+        for unsafe in ('secret\nSETUP_KEY=x', {'leak': 'SETUP_KEY=x'}, ['SETUP_KEY=x']):
+            text, passed = report.render_arch(self.selection, self.provenance,
+                {'server_migration': False, 'server_migration_reason': unsafe},
+                'x86_64', 'failure', 'success')
+            self.assertFalse(passed)
+            self.assertNotIn('SETUP_KEY', text)
+
+    def test_fresh_and_conffile_do_not_require_staged_fields(self):
+        for mode in ('fresh_install', 'conffile_upgrade'):
+            with self.subTest(mode=mode):
+                self.selection['mode'] = mode
+                text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                                  'x86_64', 'success', 'success')
+                self.assertTrue(passed)
+                self.assertNotIn('Server-only (', text)
 
     def test_cannot_report_pass_when_runtime_or_cleanup_failed(self):
         text, verdict = report.render_arch(self.selection, self.provenance, self.result,
