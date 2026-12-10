@@ -191,6 +191,28 @@ def test_final_version_result_contains_verified_server_transition():
     assert '\"server_migration\":true' in runtime
     assert '\"server_before_version\":\"%s\"' in runtime
     assert '\"server_after_version\":\"%s\"' in runtime
+    assert '\"server_p2p_payload\":true' in runtime
+    assert '\"server_relay_payload\":true' in runtime
+
+
+def test_server_phase_nonce_files_are_distinct_and_shared_with_payload():
+    runtime = HARNESS.read_text().split('run)', 1)[1].rsplit('\n*)', 1)[0]
+    for nonce in ('server-p2p-nonce', 'server-relay-nonce'):
+        assert f'"$state/config/{nonce}"' in runtime
+        assert f'"$state/{nonce}"' in runtime
+    assert 'server_p2p_nonce' in runtime and 'server_relay_nonce' in runtime
+    assert 'guest-failure.py" --verify-phases "$state/console.normalized"' in runtime
+
+
+def test_final_proof_is_gated_on_host_and_markers_are_checked():
+    runtime = HARNESS.read_text().split('run)', 1)[1].rsplit('\n*)', 1)[0]
+    assert 'server-phase.sh' in runtime
+    for marker in ('UPGRADE-CLIENT-PHASE-READY', 'UPGRADE-SERVER-P2P-PASS',
+                   'UPGRADE-SERVER-RELAY-PASS'):
+        assert marker in runtime
+    after_server = runtime.split('server-phase.sh', 1)[1]
+    assert 'wait "$serial_pid"' in after_server
+    assert after_server.index('wait "$serial_pid"') < after_server.index('UPGRADE-SERVER-P2P-PASS')
 
 
 if __name__ == '__main__':

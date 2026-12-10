@@ -103,7 +103,10 @@ run)
     [[ "$p2p_nonce" != "$relay_nonce" ]]
     upgrade_p2p_nonce="$(openssl rand -hex 24)"
     upgrade_relay_nonce="$(openssl rand -hex 24)"
-    [[ "$upgrade_p2p_nonce" != "$upgrade_relay_nonce" && "$upgrade_p2p_nonce" != "$p2p_nonce" && "$upgrade_relay_nonce" != "$relay_nonce" ]]
+    server_p2p_nonce="$(openssl rand -hex 24)"
+    server_relay_nonce="$(openssl rand -hex 24)"
+    nonces=("$p2p_nonce" "$relay_nonce" "$upgrade_p2p_nonce" "$upgrade_relay_nonce" "$server_p2p_nonce" "$server_relay_nonce")
+    [[ "$(printf '%s\n' "${nonces[@]}" | sort -u | wc -l)" -eq "${#nonces[@]}" ]]
     forwarding_before="$(sysctl -n net.ipv4.ip_forward)"
     sysctl -w net.ipv4.ip_forward=1 >/dev/null
     nat_comment="openwrt-netbird-e2e-$run_id"
@@ -153,6 +156,10 @@ run)
     printf '%s\n' "$upgrade_relay_nonce" > "$state/config/upgrade-relay-nonce"
     printf '%s\n' "$upgrade_p2p_nonce" > "$state/upgrade-p2p-nonce"
     printf '%s\n' "$upgrade_relay_nonce" > "$state/upgrade-relay-nonce"
+    printf '%s\n' "$server_p2p_nonce" > "$state/config/server-p2p-nonce"
+    printf '%s\n' "$server_relay_nonce" > "$state/config/server-relay-nonce"
+    printf '%s\n' "$server_p2p_nonce" > "$state/server-p2p-nonce"
+    printf '%s\n' "$server_relay_nonce" > "$state/server-relay-nonce"
     docker run -d --rm --name "$payload" --network "container:$PEER_CONTAINER" \
         --mount "type=bind,src=$state,dst=/payload,readonly" python:3.12-alpine \
         python3 -m http.server "$PEER_PAYLOAD_PORT" --bind 0.0.0.0 --directory /payload >/dev/null
@@ -236,9 +243,10 @@ run)
     if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
         grep -Fx 'VERSION-UPGRADE-PASS' "$state/console.normalized"
         grep -Fx 'UPGRADE-BASELINE-READY' "$state/console.normalized"
-        for marker in UPGRADE-BASELINE-P2P-PASS UPGRADE-IN-PLACE-PASS UPGRADE-STATE-PASS UPGRADE-IP-PASS UPGRADE-KEYLESS-PASS UPGRADE-REBOOT-PASS UPGRADE-P2P-PASS UPGRADE-RELAY-PASS; do
+        for marker in UPGRADE-BASELINE-P2P-PASS UPGRADE-IN-PLACE-PASS UPGRADE-STATE-PASS UPGRADE-IP-PASS UPGRADE-KEYLESS-PASS UPGRADE-REBOOT-PASS UPGRADE-P2P-PASS UPGRADE-RELAY-PASS UPGRADE-CLIENT-PHASE-READY UPGRADE-SERVER-P2P-PASS UPGRADE-SERVER-RELAY-PASS; do
             grep -Fx "$marker" "$state/console.normalized"
         done
+        python3 "$root/guest-failure.py" --verify-phases "$state/console.normalized"
     fi
     if [[ -n ${UPGRADE_APK:-} ]]; then grep -Fx 'CONFFILE-UPGRADE-PASS' "$state/console.normalized"; fi
     if [[ -n ${E2E_RESULT_DIR:-} ]]; then
@@ -249,7 +257,7 @@ run)
         if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
             baseline_version=$(sed -nE 's/^E2E-BASELINE-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized" | sed -n '1p')
             [[ "$baseline_version" == "$BASELINE_VERSION" ]] || { echo 'guest baseline daemon version marker mismatch' >&2; exit 1; }
-            (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s","version_upgrade":true,"baseline_enrolled":true,"in_place_apk":true,"state_preserved":true,"identity_preserved":true,"ip_preserved":true,"keyless_reconnect":true,"reboot_reconnect":true,"upgrade_p2p_payload":true,"upgrade_relay_payload":true,"server_migration":true,"server_before_version":"%s","server_after_version":"%s","reference_identity_preserved":true,"guest_identity_preserved":true,"baseline_version":"%s"}\n' \
+            (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s","version_upgrade":true,"baseline_enrolled":true,"in_place_apk":true,"state_preserved":true,"identity_preserved":true,"ip_preserved":true,"keyless_reconnect":true,"reboot_reconnect":true,"upgrade_p2p_payload":true,"upgrade_relay_payload":true,"server_migration":true,"server_p2p_payload":true,"server_relay_payload":true,"server_before_version":"%s","server_after_version":"%s","reference_identity_preserved":true,"guest_identity_preserved":true,"baseline_version":"%s"}\n' \
                 "$guest_version" "$REFERENCE_NETBIRD_VERSION" "$SERVER_BASELINE_VERSION" "$SERVER_CANDIDATE_VERSION" "$baseline_version" > "$E2E_RESULT_DIR/e2e-result.json")
         else
             (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s"}\n' \

@@ -96,24 +96,53 @@ netbird up --management-url "$url"
 versions_are "$candidate" || fail 'candidate daemon/CLI version wrong after reboot'
 check_ip
 echo UPGRADE-REBOOT-PASS
-timeout 20 netbird down
-/etc/init.d/netbird stop
-rm -f /var/run/netbird.sock
-NB_STATE_DIR="$state" NB_DISABLE_SSH_CONFIG=1 \
-  NB_DNS_STATE_FILE=/var/lib/netbird/state.json NB_FORCE_RELAY=true \
-  /usr/bin/netbird service run >/tmp/netbird-relay.log 2>&1 &
-n=0
-while ! timeout 3 netbird status --check live >/dev/null 2>&1 && [ "$n" -lt 20 ]; do n=$((n + 1)); sleep 1; done
-timeout 3 netbird status --check live >/dev/null 2>&1 || fail 'forced-relay daemon failed to start'
-netbird up --management-url "$url"
-sh "$fw/guest-fetch.sh" "$peer_ip" "$port" upgrade-relay-nonce Relayed
+start_forced_relay() {
+  timeout 20 netbird down
+  /etc/init.d/netbird stop
+  rm -f /var/run/netbird.sock
+  NB_STATE_DIR="$state" NB_DISABLE_SSH_CONFIG=1 \
+    NB_DNS_STATE_FILE=/var/lib/netbird/state.json NB_FORCE_RELAY=true \
+    /usr/bin/netbird service run >/tmp/netbird-relay.log 2>&1 &
+  relay_pid=$!
+  n=0
+  while ! timeout 3 netbird status --check live >/dev/null 2>&1 && [ "$n" -lt 20 ]; do n=$((n + 1)); sleep 1; done
+  timeout 3 netbird status --check live >/dev/null 2>&1 || fail 'forced-relay daemon failed to start'
+  netbird up --management-url "$url"
+}
+# The first relay proof still runs against the old server.
+start_forced_relay
+sh "$fw/guest-fetch.sh" "$peer_ip" "$port" upgrade-relay-nonce Relayed || fail 'intermediate relay payload or transport invalid'
 check_ip
 state_verify verify-migrated || fail 'state invalid in forced-relay phase'
+versions_are "$candidate" || fail 'intermediate daemon/CLI version mismatch'
+echo UPGRADE-RELAY-PASS
+echo UPGRADE-CLIENT-PHASE-READY
+n=0
+while [ ! -e "$fw/continue-server-upgrade" ] && [ "$n" -lt 90 ]; do n=$((n + 1)); sleep 2; done
+[ -e "$fw/continue-server-upgrade" ] || fail 'host server migration checkpoint timed out'
+# Drop the forced daemon before restarting the normal unforced service.
+timeout 20 netbird down
+kill "$relay_pid" 2>/dev/null || true
+wait "$relay_pid" 2>/dev/null || true
+rm -f /var/run/netbird.sock
+/etc/init.d/netbird restart
+sh "$fw/guest-wait-version.sh" "$candidate" || fail 'final unforced daemon/CLI version mismatch'
+netbird up --management-url "$url"
+check_ip
+state_verify verify-migrated || fail 'state invalid after server upgrade'
+sh "$fw/guest-fetch.sh" "$peer_ip" "$port" server-p2p-nonce P2P || fail 'final P2P payload or transport invalid'
+check_ip
+state_verify verify-migrated || fail 'state invalid after final P2P transfer'
+echo UPGRADE-SERVER-P2P-PASS
+start_forced_relay
+sh "$fw/guest-fetch.sh" "$peer_ip" "$port" server-relay-nonce Relayed || fail 'final relay payload or transport invalid'
+check_ip
+state_verify verify-migrated || fail 'state invalid after final relay transfer'
+echo UPGRADE-SERVER-RELAY-PASS
 final_status=$(netbird status -d) || fail 'final live daemon status unavailable'
 final_versions=$(printf '%s\n' "$final_status" | sh "$fw/guest-status.sh" versions) || fail 'final live daemon/CLI versions invalid'
 [ "$final_versions" = "$candidate $candidate" ] || fail 'final daemon/CLI version differs from candidate'
 final_version=$(printf '%s\n' "$final_status" | sh "$fw/guest-status.sh" daemon) || fail 'final daemon version unavailable'
-echo UPGRADE-RELAY-PASS
 echo "E2E-GUEST-VERSION: $final_version"
 echo VERSION-UPGRADE-PASS
 echo RELAY-OVERLAY-PASS

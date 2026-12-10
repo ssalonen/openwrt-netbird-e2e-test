@@ -11,6 +11,9 @@ STAGES = {
     'UPGRADE-STAGE: baseline-state',
     'UPGRADE-STAGE: baseline-p2p',
     'UPGRADE-BASELINE-P2P-PASS',
+    'UPGRADE-CLIENT-PHASE-READY',
+    'UPGRADE-SERVER-P2P-PASS',
+    'UPGRADE-SERVER-RELAY-PASS',
     'UPGRADE-IN-PLACE-PASS',
     'UPGRADE-KEYLESS-PASS',
 }
@@ -28,12 +31,51 @@ FAILURES = {
     'FAIL: state invalid after P2P transfer',
     'FAIL: P2P target-peer transport or upgrade-p2p-nonce payload mismatch',
     'FAIL: Relayed target-peer transport or upgrade-relay-nonce payload mismatch',
+    'FAIL: intermediate relay payload or transport invalid',
+    'FAIL: intermediate daemon/CLI version mismatch',
+    'FAIL: host server migration checkpoint timed out',
+    'FAIL: final unforced daemon/CLI version mismatch',
+    'FAIL: state invalid after server upgrade',
+    'FAIL: final P2P payload or transport invalid',
+    'FAIL: state invalid after final P2P transfer',
+    'FAIL: final relay payload or transport invalid',
+    'FAIL: state invalid after final relay transfer',
+    'FAIL: final live daemon status unavailable',
+    'FAIL: final live daemon/CLI versions invalid',
+    'FAIL: final daemon/CLI version differs from candidate',
+    'FAIL: final daemon version unavailable',
 }
 FETCH_REASONS = {
     'management-not-connected', 'signal-not-connected',
     'target-ip-not-in-status', 'required-transport-not-in-status',
     'target-transport-parser-rejected', 'payload-unavailable-or-transport-changed',
 }
+
+
+PHASE_MARKERS = (
+    'UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',
+    'UPGRADE-IN-PLACE-PASS', 'UPGRADE-P2P-PASS', 'UPGRADE-REBOOT-PASS',
+    'UPGRADE-RELAY-PASS', 'UPGRADE-CLIENT-PHASE-READY',
+    'UPGRADE-SERVER-P2P-PASS', 'UPGRADE-SERVER-RELAY-PASS',
+    'E2E-GUEST-VERSION:', 'VERSION-UPGRADE-PASS',
+)
+
+
+def verify_phases(path):
+    lines = Path(path).read_text(errors='replace').splitlines()
+    observed = []
+    for line in lines:
+        if line.startswith('E2E-GUEST-VERSION:'):
+            if not re.fullmatch(r'E2E-GUEST-VERSION: [0-9]+\.[0-9]+\.[0-9]+', line):
+                print('guest phase markers invalid', file=sys.stderr)
+                return 1
+            observed.append('E2E-GUEST-VERSION:')
+        elif line in PHASE_MARKERS:
+            observed.append(line)
+    if tuple(observed) != PHASE_MARKERS:
+        print('guest phase markers invalid', file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(path):
@@ -51,4 +93,6 @@ def main(path):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == '--verify-phases':
+        sys.exit(verify_phases(sys.argv[2]))
     main(sys.argv[1])

@@ -362,6 +362,136 @@ class GuestFailureDiagnosticsTests(unittest.TestCase):
             self.assertNotIn('never-show', result.stdout + result.stderr)
 
 
+    def test_server_wait_and_final_transport_failure_are_sanitized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            log.write_text('secret=never-show\nUPGRADE-CLIENT-PHASE-READY\n'
+                           'FAIL: host server migration checkpoint timed out\n'
+                           'FAIL: final P2P payload or transport invalid\n')
+            result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn('UPGRADE-CLIENT-PHASE-READY', result.stdout)
+            self.assertIn('FAIL: host server migration checkpoint timed out', result.stdout)
+            self.assertIn('FAIL: final P2P payload or transport invalid', result.stdout)
+            self.assertNotIn('never-show', result.stdout + result.stderr)
+
+
+class PhaseMarkerOrderTests(unittest.TestCase):
+    def test_requires_exact_single_ordered_phase_markers(self):
+        markers = ('UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',
+                   'UPGRADE-IN-PLACE-PASS', 'UPGRADE-P2P-PASS', 'UPGRADE-REBOOT-PASS',
+                   'UPGRADE-RELAY-PASS', 'UPGRADE-CLIENT-PHASE-READY',
+                   'UPGRADE-SERVER-P2P-PASS', 'UPGRADE-SERVER-RELAY-PASS',
+                   'E2E-GUEST-VERSION: 0.84.0', 'VERSION-UPGRADE-PASS')
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            def check(lines):
+                log.write_text('secret=never-show\n' + '\n'.join(lines) + '\n')
+                return subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'),
+                                       '--verify-phases', str(log)], capture_output=True, text=True)
+            self.assertEqual(check(markers).returncode, 0)
+            for invalid in (markers[1:], markers[:7] + markers[8:],
+                            markers[:7] + (markers[8], markers[7]) + markers[9:],
+                            markers[:8] + (markers[7],) + markers[8:]):
+                result = check(invalid)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('never-show', result.stdout + result.stderr)
+
+
+class GuestFinalPhaseTests(unittest.TestCase):
+    def test_server_resume_controls_fresh_p2p_and_relay_proofs(self):
+        # Removing the resume wait, reusing a nonce, or fetching on the wrong
+        # transport must change the observable transcript or exit status.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fw = root / 'config'
+            fw.mkdir()
+            state = root / 'netbird'
+            state.mkdir()
+            checkpoint = root / 'checkpoint'
+            checkpoint.write_text('100.99.1.2\n')
+            (root / 'rebooted').touch()
+            for name, value in {'management-url': 'http://192.0.2.1',
+                                'peer-ip': '100.99.1.3', 'payload-port': '18080',
+                                'baseline-version': '0.82.0', 'candidate-version': '0.84.0',
+                                'candidate-release': '1'}.items():
+                (fw / name).write_text(value + '\n')
+            (fw / 'guest-package.sh').write_text('#!/bin/sh\nexit 0\n')
+            (fw / 'guest-state.sh').write_text('#!/bin/sh\nexit 0\n')
+            (fw / 'guest-wait-version.sh').write_text('#!/bin/sh\nexit 0\n')
+            (fw / 'guest-status.sh').write_text(
+                '#!/bin/sh\ncase "$1" in versions) echo "0.84.0 0.84.0";; '
+                'daemon) echo 0.84.0;; esac\n')
+            (fw / 'guest-fetch.sh').write_text(
+                '#!/bin/sh\nprintf "%s %s\\n" "$3" "$4" >> "$PROOF_LOG"\n'
+                'if [ "$3" = server-p2p-nonce ] && [ "${FINAL_WRONG:-0}" = 1 ]; then '
+                'printf "Relayed\\n" > "$TRANSPORT"; fi\n'
+                '[ "$(cat "$TRANSPORT")" = "$4" ] || exit 1\n'
+                '[ -s "$E2E_CONFIG_DIR/$3" ] || exit 1\n'
+                'if [ "$3" = upgrade-relay-nonce ] && [ "${SIGNAL_RESUME:-0}" = 1 ]; then '
+                'touch "$E2E_CONFIG_DIR/continue-server-upgrade"; fi\n')
+            for nonce in ('upgrade-relay-nonce', 'server-p2p-nonce', 'server-relay-nonce'):
+                (fw / nonce).write_text(nonce + '-unique\n')
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            (bin_dir / 'netbird').write_text(
+                '#!/bin/sh\ncase "$1 $2" in "status -d") '
+                'printf "Daemon version: 0.84.0\\nCLI version: 0.84.0\\n";; '
+                '"status --check") [ "$(cat "$TRANSPORT")" = Relayed ];; '
+                '"status ") echo "NetBird IP: 100.99.1.2";; esac\n')
+            (bin_dir / 'timeout').write_text('#!/bin/sh\nshift; "$@"\n')
+            (bin_dir / 'sleep').write_text('#!/bin/sh\n/bin/sleep 0.01\n')
+            (bin_dir / 'service-run').write_text(
+                '#!/bin/sh\nprintf "Relayed\\n" > "$TRANSPORT"\n')
+            (bin_dir / 'init').write_text(
+                '#!/bin/sh\ncase "$1" in start|restart) '
+                'printf "P2P\\n" > "$TRANSPORT";; esac\n')
+            for path in bin_dir.iterdir():
+                path.chmod(0o755)
+            guest = (ROOT / 'guest-version-upgrade.sh').read_text()
+            guest = guest.replace('/mnt/e2e', str(fw)).replace('/root/.config/netbird', str(state))
+            guest = guest.replace('/root/e2e-version-upgrade-checkpoint', str(checkpoint))
+            guest = guest.replace('/root/e2e-upgrade-rebooting', str(root / 'rebooted'))
+            guest = guest.replace('/etc/init.d/netbird', str(bin_dir / 'init'))
+            guest = guest.replace('/usr/bin/netbird service run', str(bin_dir / 'service-run'))
+            guest = guest.replace('/var/run/netbird.sock', str(root / 'socket'))
+            guest = guest.replace('/tmp/netbird-relay.log', str(root / 'relay.log'))
+            guest_path = root / 'guest.sh'
+            guest_path.write_text(guest)
+            proof = root / 'proof'
+            transport = root / 'transport'
+            env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}',
+                       E2E_CONFIG_DIR=str(fw), PROOF_LOG=str(proof), TRANSPORT=str(transport))
+            def run(resume, wrong=False):
+                proof.unlink(missing_ok=True)
+                (fw / 'continue-server-upgrade').unlink(missing_ok=True)
+                transport.write_text('P2P\n')
+                return script(str(guest_path), env=dict(env, SIGNAL_RESUME=str(int(resume)),
+                                                        FINAL_WRONG=str(int(wrong))))
+            blocked = run(False)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('UPGRADE-CLIENT-PHASE-READY', blocked.stdout, blocked.stderr)
+            self.assertNotIn('VERSION-UPGRADE-PASS', blocked.stdout)
+            self.assertNotIn('UPGRADE-SERVER-P2P-PASS', blocked.stdout)
+            self.assertEqual(proof.read_text(), 'upgrade-relay-nonce Relayed\n')
+            wrong = run(True, wrong=True)
+            self.assertNotEqual(wrong.returncode, 0)
+            self.assertNotIn('UPGRADE-SERVER-P2P-PASS', wrong.stdout)
+            self.assertNotIn('VERSION-UPGRADE-PASS', wrong.stdout)
+            resumed = run(True)
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            self.assertEqual(proof.read_text(), 'upgrade-relay-nonce Relayed\n'
+                             'server-p2p-nonce P2P\nserver-relay-nonce Relayed\n')
+            lines = resumed.stdout.splitlines()
+            for before, after in zip(('UPGRADE-CLIENT-PHASE-READY',
+                                       'UPGRADE-SERVER-P2P-PASS', 'UPGRADE-SERVER-RELAY-PASS',
+                                       'E2E-GUEST-VERSION: 0.84.0'),
+                                      ('UPGRADE-SERVER-P2P-PASS', 'UPGRADE-SERVER-RELAY-PASS',
+                                       'E2E-GUEST-VERSION: 0.84.0', 'VERSION-UPGRADE-PASS')):
+                self.assertLess(lines.index(before), lines.index(after))
+
+
 class GuestWiringTests(unittest.TestCase):
     def test_upgrade_console_failure_uses_safe_filter(self):
         harness = (ROOT / 'harness.sh').read_text()
