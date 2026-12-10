@@ -1,0 +1,73 @@
+"""Behavior tests for the scoped, state-preserving fixture server transition."""
+import json
+import os
+import subprocess
+from pathlib import Path
+
+SCRIPT = Path(__file__).parent / 'fixtures/upstream/upgrade-server.sh'
+
+
+def run(tmp_path, *, owner=True, healthy=True, image=True, mounts=True):
+    work = tmp_path / 'nbfixture-test'
+    work.mkdir()
+    (work / 'owner-marker').write_text(str(work) if owner else 'different')
+    (work / 'docker-compose.yml').write_text('services:\n  netbird-server:\n    image: netbirdio/netbird-server:0.82.0\n    volumes:\n      - netbird_data:/var/lib/netbird\n      - ./config.yaml:/etc/netbird/config.yaml\n')
+    (work / 'compose.ci.yml').write_text('services:\n  netbird-server:\n    ports: ["80:80"]\n')
+    (work / 'config.yaml').write_text('test configuration')
+    bindir = tmp_path / 'bin'
+    bindir.mkdir()
+    log = tmp_path / 'docker.log'
+    stub = bindir / 'docker'
+    stub.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ['DOCKER_LOG'], 'a') as log: log.write(' '.join(args) + '\\n')
+work = Path(os.environ['WORK'])
+if args[:2] == ['compose', '-f'] and 'config' in args:
+    files = [args[i+1] for i, a in enumerate(args) if a == '-f']
+    override = any(x.endswith('compose.upgrade.yml') for x in files)
+    service = {'image': 'netbirdio/netbird-server:0.84.0' if override else 'netbirdio/netbird-server:0.82.0', 'volumes': [{'type':'volume','source':'netbird_data','target':'/var/lib/netbird'}, {'type':'bind','source':str(work/'config.yaml'),'target':'/etc/netbird/config.yaml'}], 'environment': {'NB_SETUP_PAT_ENABLED':'true'}, 'ports':['80:80']}
+    print(json.dumps({'services':{'netbird-server':service}}))
+elif args[:2] == ['compose', '-f'] and 'ps' in args:
+    print('container-server')
+elif args[:2] == ['compose', '-f'] and 'up' in args:
+    (work / 'up-called').touch()
+elif args[:2] == ['inspect', '-f']:
+    if args[-1] == 'container-server':
+        print(json.dumps({'Config':{'Image':'netbirdio/netbird-server:' + ('0.84.0' if os.environ['IMAGE_OK']=='1' and (work/'up-called').exists() else '0.82.0')}, 'Mounts':[{'Type':'volume','Name':'fixture_netbird_data','Destination':'/var/lib/netbird'}, {'Type':'bind','Source':str(work/'config.yaml'),'Destination':'/etc/netbird/config.yaml'}] if os.environ['MOUNTS_OK']=='1' else [], 'State':{'Running':True,'Health':{'Status':'healthy' if os.environ['HEALTHY']=='1' else 'unhealthy'}}}))
+    else: sys.exit(1)
+else: sys.exit(1)
+''')
+    stub.chmod(0o755)
+    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), SERVER_HEALTH_ATTEMPTS='1')
+    result = subprocess.run(['bash', str(SCRIPT), str(work), '0.82.0', '0.84.0'], env=env, capture_output=True, text=True, timeout=15)
+    return result, log.read_text() if log.exists() else '', work
+
+
+def test_scoped_upgrade_preserves_compose_and_uses_server_only_recreate(tmp_path):
+    result, log, work = run(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (work / 'compose.upgrade.yml').read_text() == 'services:\n  netbird-server:\n    image: netbirdio/netbird-server:0.84.0\n'
+    assert 'up -d --no-deps --force-recreate netbird-server' in log
+    assert 'down' not in log and 'netbird-peer' not in log
+    assert (work / 'config.yaml').read_text() == 'test configuration'
+
+
+def test_refuses_unowned_fixture_before_docker(tmp_path):
+    result, log, _ = run(tmp_path, owner=False)
+    assert result.returncode != 0 and not log
+
+
+def test_unhealthy_or_wrong_live_image_or_mounts_fail(tmp_path):
+    for key in ('healthy', 'image', 'mounts'):
+        location = tmp_path / key
+        location.mkdir()
+        result, _, _ = run(location, **{key: False})
+        assert result.returncode != 0, key
+
+
+def test_rejects_non_numeric_image_tag(tmp_path):
+    result, _, work = run(tmp_path)
+    result = subprocess.run(['bash', str(SCRIPT), str(work), '0.82.0', 'latest'], capture_output=True, text=True)
+    assert result.returncode != 0

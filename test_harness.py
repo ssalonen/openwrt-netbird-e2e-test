@@ -163,7 +163,7 @@ def test_baseline_version_result_comes_from_live_guest_marker():
     runtime = HARNESS.read_text()
     assert 'E2E-BASELINE-VERSION: $baseline_measured' in guest
     assert 'baseline_version=$(sed -nE' in runtime
-    assert '"$guest_version" "$REFERENCE_NETBIRD_VERSION" "$baseline_version"' in runtime
+    assert '"$guest_version" "$REFERENCE_NETBIRD_VERSION" "$SERVER_BASELINE_VERSION" "$SERVER_CANDIDATE_VERSION" "$baseline_version"' in runtime
 
 
 def test_failed_baseline_checkpoint_prints_only_sanitized_guest_failure():
@@ -173,6 +173,24 @@ def test_failed_baseline_checkpoint_prints_only_sanitized_guest_failure():
     guest = HARNESS.with_name('guest-version-upgrade.sh').read_text()
     assert 'UPGRADE-STAGE: baseline-package' in guest
     assert 'UPGRADE-STAGE: baseline-enrollment' in guest
+
+
+def test_version_mode_wires_only_owned_fixture_and_guest_phase_gate():
+    runtime = HARNESS.read_text()
+    launcher = HARNESS.with_name('run-e2e.sh').read_text()
+    assert 'SERVER_FIXTURE_WORKDIR="$work"' in launcher
+    assert 'SERVER_BASELINE_VERSION="$fixture_version"' in launcher
+    assert 'SERVER_CANDIDATE_VERSION="$version"' in launcher
+    assert 'server-phase.sh' in runtime
+    assert 'SERVER_SERIAL_PID="$serial_pid"' in runtime
+    assert 'continue-server-upgrade' not in launcher
+
+
+def test_final_version_result_contains_verified_server_transition():
+    runtime = HARNESS.read_text()
+    assert '\"server_migration\":true' in runtime
+    assert '\"server_before_version\":\"%s\"' in runtime
+    assert '\"server_after_version\":\"%s\"' in runtime
 
 
 if __name__ == '__main__':

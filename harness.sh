@@ -73,6 +73,11 @@ run)
         : "${CANDIDATE_VERSION:?candidate version required}"
         : "${CANDIDATE_RELEASE:?candidate release required}"
         [[ "$BASELINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$BASELINE_RELEASE" =~ ^[0-9]+$ && "$CANDIDATE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$CANDIDATE_RELEASE" =~ ^[0-9]+$ && "$EXPECTED_UPGRADE_SHA256" =~ ^[a-f0-9]{64}$ ]] || exit 2
+        : "${SERVER_FIXTURE_WORKDIR:?version mode requires owned server fixture}"
+        : "${SERVER_BASELINE_VERSION:?server baseline version required}"
+        : "${SERVER_CANDIDATE_VERSION:?server candidate version required}"
+        [[ "$SERVER_BASELINE_VERSION" == "$BASELINE_VERSION" && "$SERVER_CANDIDATE_VERSION" == "$CANDIDATE_VERSION" ]] || { echo 'server fixture versions differ from guest provenance' >&2; exit 2; }
+        [[ "$SERVER_FIXTURE_WORKDIR" == /*/nbfixture-* && -f "$SERVER_FIXTURE_WORKDIR/owner-marker" && $(<"$SERVER_FIXTURE_WORKDIR/owner-marker") == "$SERVER_FIXTURE_WORKDIR" ]] || { echo 'server fixture ownership invalid' >&2; exit 2; }
         test -s "$VERSION_UPGRADE_APK"
         [[ $(sha256sum "$VERSION_UPGRADE_APK" | cut -d' ' -f1) == "$EXPECTED_UPGRADE_SHA256" ]] || { echo 'candidate APK checksum mismatch' >&2; exit 1; }
     fi
@@ -205,6 +210,11 @@ run)
         python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$baseline_ip" "$state/baseline-peer-id" baseline
         rm -f "$state/config/setup-key"
         touch "$state/config/continue-upgrade"
+        if ! SERVER_SERIAL_PID="$serial_pid" bash "$root/server-phase.sh" "$state" "$baseline_ip"; then
+            kill "$serial_pid" 2>/dev/null || true
+            wait "$serial_pid" 2>/dev/null || true
+            exit 1
+        fi
         wait "$serial_pid" || serial_rc=$?
         python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$baseline_ip" "$state/baseline-peer-id" compare
     else
@@ -239,8 +249,8 @@ run)
         if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
             baseline_version=$(sed -nE 's/^E2E-BASELINE-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized" | sed -n '1p')
             [[ "$baseline_version" == "$BASELINE_VERSION" ]] || { echo 'guest baseline daemon version marker mismatch' >&2; exit 1; }
-            (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s","version_upgrade":true,"baseline_enrolled":true,"in_place_apk":true,"state_preserved":true,"identity_preserved":true,"ip_preserved":true,"keyless_reconnect":true,"reboot_reconnect":true,"upgrade_p2p_payload":true,"upgrade_relay_payload":true,"baseline_version":"%s"}\n' \
-                "$guest_version" "$REFERENCE_NETBIRD_VERSION" "$baseline_version" > "$E2E_RESULT_DIR/e2e-result.json")
+            (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s","version_upgrade":true,"baseline_enrolled":true,"in_place_apk":true,"state_preserved":true,"identity_preserved":true,"ip_preserved":true,"keyless_reconnect":true,"reboot_reconnect":true,"upgrade_p2p_payload":true,"upgrade_relay_payload":true,"server_migration":true,"server_before_version":"%s","server_after_version":"%s","reference_identity_preserved":true,"guest_identity_preserved":true,"baseline_version":"%s"}\n' \
+                "$guest_version" "$REFERENCE_NETBIRD_VERSION" "$SERVER_BASELINE_VERSION" "$SERVER_CANDIDATE_VERSION" "$baseline_version" > "$E2E_RESULT_DIR/e2e-result.json")
         else
             (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s"}\n' \
                 "$guest_version" "$REFERENCE_NETBIRD_VERSION" > "$E2E_RESULT_DIR/e2e-result.json")

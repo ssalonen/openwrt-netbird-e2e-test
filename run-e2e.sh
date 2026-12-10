@@ -80,7 +80,11 @@ reference_version=$(printf '%s\n' "$status" | sed -nE 's/^[[:space:]]*Daemon ver
 printf 'Reference peer enrolled: %s (NetBird %s)\n' "$peer_ip" "$reference_version"
 before_forwarding=$(sysctl -n net.ipv4.ip_forward)
 result=0
-IMAGE="$image" NB_SETUP_KEY="$(<"$work/state/setup-key")" \
+server_env=()
+if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
+  server_env=(SERVER_FIXTURE_WORKDIR="$work" SERVER_BASELINE_VERSION="$fixture_version" SERVER_CANDIDATE_VERSION="$version")
+fi
+env "${server_env[@]}" IMAGE="$image" NB_SETUP_KEY="$(<"$work/state/setup-key")" \
   NB_MANAGEMENT_URL="http://$server_ip" \
   PEER_CONTAINER="$peer" PEER_OVERLAY_IP="$peer_ip" \
   REFERENCE_NETBIRD_VERSION="$reference_version" \

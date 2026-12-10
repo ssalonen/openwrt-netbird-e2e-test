@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Migrate only the owned combined-server service; never regenerate fixture state.
+set -euo pipefail
+work=${1:?usage: upgrade-server.sh WORKDIR OLD_VERSION NEW_VERSION}
+old=${2:?old version required}
+new=${3:?new version required}
+[[ "$work" == /* && "$work" == */nbfixture-* && "$work" != *'/../'* ]] || { echo 'invalid fixture workdir' >&2; exit 2; }
+[[ "$old" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$old" != "$new" ]] || { echo 'invalid server versions' >&2; exit 2; }
+[[ -f "$work/owner-marker" && $(<"$work/owner-marker") == "$work" && -f "$work/docker-compose.yml" && -f "$work/compose.ci.yml" && -f "$work/config.yaml" ]] || { echo 'unowned or incomplete fixture' >&2; exit 1; }
+work=$(cd -- "$work" && pwd -P)
+umask 077
+base=(compose -f "$work/docker-compose.yml" -f "$work/compose.ci.yml")
+override="$work/compose.upgrade.yml"
+[[ ! -e "$override" ]] || { echo 'server override already exists' >&2; exit 1; }
+tmp=$(mktemp -d "$work/.server-check.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+# Compose's merged config is checked before invoking any state-changing operation.
+docker "${base[@]}" config --format json > "$tmp/before.json"
+docker "${base[@]}" ps -q netbird-server > "$tmp/old-container"
+[[ -s "$tmp/old-container" ]] || { echo 'server container missing' >&2; exit 1; }
+docker inspect -f '{{json .}}' "$(<"$tmp/old-container")" > "$tmp/old-inspect.json"
+cat > "$override" <<EOF
+services:
+  netbird-server:
+    image: netbirdio/netbird-server:$new
+EOF
+full=("${base[@]}" -f "$override")
+docker "${full[@]}" config --format json > "$tmp/after.json"
+python3 - "$tmp/before.json" "$tmp/after.json" "$tmp/old-inspect.json" "$old" "$new" "$work/config.yaml" <<'PY'
+import json, sys
+before, after, live = (json.load(open(p)) for p in sys.argv[1:4])
+old, new, config = sys.argv[4:]
+a, b = before['services']['netbird-server'], after['services']['netbird-server']
+if a.get('image') != 'netbirdio/netbird-server:' + old or b.get('image') != 'netbirdio/netbird-server:' + new:
+    sys.exit('server compose image mismatch')
+if set(before['services']) != set(after['services']) or any(before['services'][k] != after['services'][k] for k in before['services'] if k != 'netbird-server'):
+    sys.exit('other compose services changed')
+a = dict(a); b = dict(b)
+a.pop('image'); b.pop('image')
+if a != b:
+    sys.exit('server compose settings changed')
+mounts = before['services']['netbird-server'].get('volumes', [])
+if not any(m.get('type') == 'volume' and m.get('target') == '/var/lib/netbird' for m in mounts) or not any(m.get('type') == 'bind' and m.get('source') == config and m.get('target') == '/etc/netbird/config.yaml' for m in mounts):
+    sys.exit('expected server data and config mounts missing')
+if live['Config']['Image'] != 'netbirdio/netbird-server:' + old or not live['State']['Running']:
+    sys.exit('old server image or state mismatch')
+PY
+docker "${full[@]}" up -d --no-deps --force-recreate netbird-server >/dev/null
+for ((i=0; i<${SERVER_HEALTH_ATTEMPTS:-60}; i++)); do
+    docker "${full[@]}" ps -q netbird-server > "$tmp/new-container"
+    if [[ -s "$tmp/new-container" ]] && docker inspect -f '{{json .}}' "$(<"$tmp/new-container")" > "$tmp/new-inspect.json"; then
+        if python3 - "$tmp/old-inspect.json" "$tmp/new-inspect.json" "$new" "$work/config.yaml" <<'PY'
+import json, sys
+old, new = (json.load(open(p)) for p in sys.argv[1:3])
+version, config = sys.argv[3:]
+if new['Config']['Image'] != 'netbirdio/netbird-server:' + version:
+    sys.exit('wrong live server image')
+def mounts(container):
+    return sorted((m['Type'], m.get('Name') if m['Type'] == 'volume' else m.get('Source'), m['Destination']) for m in container['Mounts'])
+if mounts(old) != mounts(new) or ('bind', config, '/etc/netbird/config.yaml') not in mounts(new) or not any(m[0] == 'volume' and m[2] == '/var/lib/netbird' for m in mounts(new)):
+    sys.exit('server mounts changed')
+if not new['State']['Running'] or new['State'].get('Health', {}).get('Status') != 'healthy':
+    sys.exit('server unhealthy')
+PY
+        then
+            echo 'Server migration verified (image, health, mounts)'
+            exit 0
+        fi
+    fi
+    sleep 2
+done
+echo 'server migration verification failed' >&2
+exit 1
