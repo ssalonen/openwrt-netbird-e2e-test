@@ -60,6 +60,19 @@ class ReportTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn('NetBird APK version', text)
 
+    def test_fresh_and_conffile_reject_wrong_measured_reference_version(self):
+        for mode in ('fresh_install', 'conffile_upgrade'):
+            with self.subTest(mode=mode):
+                self.selection['mode'] = mode
+                self.result['reference_version'] = '0.80.0'
+                _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                               'x86_64', 'success', 'success')
+                self.assertFalse(passed)
+                self.result['reference_version'] = '0.81.4'
+                _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                               'x86_64', 'success', 'success')
+                self.assertTrue(passed)
+
     def test_version_upgrade_requires_distinct_evidence_and_newer_build(self):
         self.selection.update(mode='version_upgrade', base_sha='b' * 40,
                               before_source='live_master', live_master_sha='b' * 40,
@@ -77,10 +90,16 @@ class ReportTests(unittest.TestCase):
                            state_preserved=True, identity_preserved=True, ip_preserved=True,
                            keyless_reconnect=True, reboot_reconnect=True,
                            upgrade_p2p_payload=True, upgrade_relay_payload=True,
-                           baseline_version='0.80.0')
+                           baseline_version='0.80.0', reference_version='0.80.0')
         text, passed = report.render_arch(self.selection, self.provenance, self.result,
                                            'x86_64', 'success', 'success')
         self.assertTrue(passed)
+        self.assertIn('Docker reference NetBird:** `0.80.0`', text)
+        self.result['reference_version'] = '0.81.4'
+        _, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                       'x86_64', 'success', 'success')
+        self.assertFalse(passed)
+        self.result['reference_version'] = '0.80.0'
         self.assertIn('Version upgrade', text)
         self.assertIn('b' * 40, text)
         self.assertIn('Baseline SDK-built APK SHA-256', text)

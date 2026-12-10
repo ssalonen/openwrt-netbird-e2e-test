@@ -17,8 +17,10 @@ PY
   )
   [[ "$base_commit" =~ ^[a-f0-9]{40}$ ]] || { echo 'invalid pinned baseline commit' >&2; exit 1; }
   [[ "$candidate_version" == "$version" && "$base_version" != "$candidate_version" ]] || { echo 'invalid upgrade provenance' >&2; exit 1; }
+  [[ "$base_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'invalid baseline NetBird version' >&2; exit 1; }
 fi
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'invalid NetBird test version' >&2; exit 2; }
+fixture_version=${base_version:-$version}
 [[ "$arch" == x86_64 || "$arch" == arm64 ]] || exit 2
 [[ $(uname -m) == "${arch/arm64/aarch64}" ]] || { echo "runner architecture mismatch" >&2; exit 2; }
 test -s "$image"
@@ -44,7 +46,7 @@ cleanup() {
 }
 trap cleanup EXIT
 FIXTURE_ROOT=$(dirname "$work") FIXTURE_RUN_ID=$(basename "$work") \
-  NETBIRD_FIXTURE_REF="v$version" NETBIRD_SERVER_VERSION="$version" fixtures/upstream/start.sh
+  NETBIRD_FIXTURE_REF="v$fixture_version" NETBIRD_SERVER_VERSION="$fixture_version" fixtures/upstream/start.sh
 # In use-ip mode the generator advertises the runner's primary IPv4 on port 80.
 server_ip=$(ip route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
 [[ "$server_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -57,7 +59,7 @@ docker run -d --name "$peer" --hostname "$peer" \
   --mount "type=bind,src=$work/reference-data,dst=/var/lib/netbird" \
   -e NB_SETUP_KEY_FILE=/run/secrets/netbird-setup-key \
   -e NB_MANAGEMENT_URL="http://$server_ip" \
-  netbirdio/netbird:"$version" >/dev/null
+  netbirdio/netbird:"$fixture_version" >/dev/null
 status=''
 for _ in $(seq 1 60); do
   status=$(docker exec "$peer" netbird status 2>/dev/null || true)
@@ -71,9 +73,10 @@ done
 }
 peer_ip=$(printf '%s\n' "$status" | sed -nE 's/.*NetBird IP: (100\.[0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | sed -n '1p')
 [[ "$peer_ip" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'reference peer lacks overlay IP' >&2; exit 1; }
-reference_version=$(printf '%s\n' "$status" | sed -nE 's/^[[:space:]]*Daemon version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+).*$/\1/p' | sed -n '1p')
-[[ "$reference_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'reference peer lacks NetBird daemon version' >&2; exit 1; }
-[[ "$reference_version" == "$version" ]] || { echo 'reference peer version does not match PR package' >&2; exit 1; }
+daemon_lines=$(printf '%s\n' "$status" | grep -cE '^[[:space:]]*Daemon version:' || true)
+reference_version=$(printf '%s\n' "$status" | sed -nE 's/^[[:space:]]*Daemon version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+)[[:space:]]*$/\1/p')
+[[ "$daemon_lines" == 1 && "$reference_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'reference peer lacks exact NetBird daemon version' >&2; exit 1; }
+[[ "$reference_version" == "$fixture_version" ]] || { echo 'reference peer version does not match fixture' >&2; exit 1; }
 printf 'Reference peer enrolled: %s (NetBird %s)\n' "$peer_ip" "$reference_version"
 before_forwarding=$(sysctl -n net.ipv4.ip_forward)
 result=0

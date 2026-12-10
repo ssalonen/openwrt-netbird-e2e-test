@@ -87,14 +87,14 @@ class BuildMatrixTests(unittest.TestCase):
         self.assertIn('netbird-version', build)
 
 
-    def test_fixture_and_reference_use_pr_package_version(self):
+    def test_fixture_and_reference_use_selected_package_version(self):
         launcher = (BUILD.parent / 'run-e2e.sh').read_text()
         fixture = (BUILD.parent / 'fixtures/upstream/start.sh').read_text()
         workflow = WORKFLOW.read_text()
         self.assertIn('NETBIRD_TEST_VERSION', launcher)
         self.assertIn('NETBIRD_FIXTURE_REF=', launcher)
         self.assertIn('NETBIRD_SERVER_VERSION=', launcher)
-        self.assertIn('netbirdio/netbird:"$version"', launcher)
+        self.assertIn('netbirdio/netbird:"$fixture_version"', launcher)
         self.assertIn('NETBIRD_TEST_VERSION=', workflow)
         self.assertIn('NETBIRD_SERVER_VERSION', fixture)
 

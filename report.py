@@ -55,7 +55,9 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
             upgrade_ok = False
     passed = bool(provenance and runtime == 'success' and cleanup == 'success' and upgrade_ok and
                   all(result.get(key) is True for key, _ in GATES) and all(versions.values()) and
-                  versions['guest_version'] == provenance.get('netbird_package_version'))
+                  versions['guest_version'] == provenance.get('netbird_package_version') and
+                  versions['reference_version'] == (provenance.get('base_package_version') if upgrading
+                                                    else provenance.get('netbird_package_version')))
     lines = [f'## {arch} — NetBird package E2E',
              f"- **PR:** [PR #{selection['pr_number']}]({selection['pr_url']})",
              f"- **Target branch:** `{selection['base_branch']}`",
