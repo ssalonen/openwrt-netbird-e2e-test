@@ -138,13 +138,19 @@ class FixtureVersionTests(unittest.TestCase):
             (bin_dir / 'docker').write_text(
                 '#!/bin/sh\n'
                 'if [ "$1" = run ]; then eval "image=\\${$#}"; printf "%s\\n" "$image" > "$CAPTURE/image"; fi\n'
+                'if [ "$1" = logs ]; then printf "synthetic-secret-marker-do-not-emit\\n"; fi\n'
                 'if [ "$1" = exec ] && [ "$3" = netbird ] && [ "$4" = status ]; then\n'
-                ' printf "Management: Connected\\nSignal: Connected\\nNetBird IP: 100.99.1.3\\nDaemon version: %s\\n" "$MOCK_DAEMON"\n'
+                ' if [ "${MOCK_DISCONNECTED:-}" = 1 ]; then\n'
+                '  printf "Management: Disconnected\\nSignal: Disconnected\\n"\n'
+                ' else\n'
+                '  printf "Management: Connected\\nSignal: Connected\\nNetBird IP: 100.99.1.3\\nDaemon version: %s\\n" "$MOCK_DAEMON"\n'
+                ' fi\n'
                 'fi\n')
             (bin_dir / 'ip').write_text(
                 '#!/bin/sh\nif [ "$1" = route ]; then echo "1.1.1.1 via 192.0.2.1 src 192.0.2.2"; else exit 1; fi\n')
             (bin_dir / 'sysctl').write_text('#!/bin/sh\necho 1\n')
             (bin_dir / 'uname').write_text('#!/bin/sh\necho x86_64\n')
+            (bin_dir / 'sleep').write_text('#!/bin/sh\nexit 0\n')
             for path in bin_dir.iterdir():
                 path.chmod(0o755)
             image = root / 'image.img'
@@ -156,14 +162,16 @@ class FixtureVersionTests(unittest.TestCase):
             env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}',
                        RUNNER_TEMP=str(root), GITHUB_RUN_ID='123456', CAPTURE=str(root),
                        NETBIRD_TEST_VERSION='0.84.0')
-            for mode in ('version', 'fresh', 'conffile'):
+            for mode in ('version', 'fresh', 'conffile', 'fresh-inherited', 'conffile-inherited'):
                 with self.subTest(mode=mode):
                     run_env = dict(env, GITHUB_RUN_ID=mode, MOCK_DAEMON='0.82.0' if mode == 'version' else '0.84.0')
+                    if mode.endswith('-inherited'):
+                        run_env['base_version'] = '0.82.0'
                     run_env.pop('VERSION_UPGRADE_APK', None)
                     run_env.pop('CONFFILE_UPGRADE_APK', None)
                     if mode == 'version':
                         run_env['VERSION_UPGRADE_APK'] = str(root / 'candidate.apk')
-                    elif mode == 'conffile':
+                    elif mode.startswith('conffile'):
                         run_env['CONFFILE_UPGRADE_APK'] = str(root / 'candidate.apk')
                     result = subprocess.run(['bash', str(root / 'run-e2e.sh'), 'x86_64', str(image)],
                                             cwd=root, env=run_env, capture_output=True, text=True, timeout=15)
@@ -180,6 +188,13 @@ class FixtureVersionTests(unittest.TestCase):
                                     cwd=root, env=wrong, capture_output=True, text=True, timeout=15)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('reference peer version does not match fixture', result.stderr)
+
+            disconnected = dict(env, GITHUB_RUN_ID='offline', MOCK_DAEMON='0.84.0', MOCK_DISCONNECTED='1')
+            result = subprocess.run(['bash', str(root / 'run-e2e.sh'), 'x86_64', str(image)],
+                                    cwd=root, env=disconnected, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('reference peer failed to enroll', result.stderr)
+            self.assertNotIn('synthetic-secret-marker-do-not-emit', result.stdout + result.stderr)
 
             # Never attest a numeric prefix of an ambiguous or malformed daemon line.
             docker = bin_dir / 'docker'

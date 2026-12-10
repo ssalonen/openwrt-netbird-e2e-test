@@ -4,6 +4,7 @@ set -euo pipefail
 arch=${1:?usage: run-e2e.sh x86_64|arm64 IMAGE}
 image=${2:?guest image required}
 version=${NETBIRD_TEST_VERSION:?set NETBIRD_TEST_VERSION from the verified PR package provenance}
+fixture_version=$version
 if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
   [[ -z ${CONFFILE_UPGRADE_APK:-} ]] || { echo 'upgrade modes are mutually exclusive' >&2; exit 2; }
   provenance="$(dirname "$image")/provenance.json"
@@ -18,9 +19,9 @@ PY
   [[ "$base_commit" =~ ^[a-f0-9]{40}$ ]] || { echo 'invalid pinned baseline commit' >&2; exit 1; }
   [[ "$candidate_version" == "$version" && "$base_version" != "$candidate_version" ]] || { echo 'invalid upgrade provenance' >&2; exit 1; }
   [[ "$base_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'invalid baseline NetBird version' >&2; exit 1; }
+  fixture_version=$base_version
 fi
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'invalid NetBird test version' >&2; exit 2; }
-fixture_version=${base_version:-$version}
 [[ "$arch" == x86_64 || "$arch" == arm64 ]] || exit 2
 [[ $(uname -m) == "${arch/arm64/aarch64}" ]] || { echo "runner architecture mismatch" >&2; exit 2; }
 test -s "$image"
@@ -68,7 +69,6 @@ for _ in $(seq 1 60); do
 done
 [[ "$status" == *'Management: Connected'* && "$status" == *'Signal: Connected'* ]] || {
   echo 'reference peer failed to enroll' >&2
-  docker logs --tail 60 "$peer" >&2
   exit 1
 }
 peer_ip=$(printf '%s\n' "$status" | sed -nE 's/.*NetBird IP: (100\.[0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | sed -n '1p')
