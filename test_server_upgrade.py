@@ -8,7 +8,8 @@ SCRIPT = Path(__file__).parent / 'fixtures/upstream/upgrade-server.sh'
 
 
 def run(tmp_path, *, owner=True, healthy=True, image=True, mounts=True,
-        config_drift=False, config_missing_mount=False, docker_fail='', secret=''):
+        config_drift=False, config_missing_mount=False, docker_fail='', secret='',
+        override_write_block=False):
     work = tmp_path / 'nbfixture-test'
     work.mkdir()
     (work / 'owner-marker').write_text(str(work) if owner else 'different')
@@ -41,6 +42,9 @@ elif args[:2] == ['compose', '-f'] and 'up' in args:
     (work / 'up-called').touch()
 elif args[:2] == ['inspect', '-f']:
     if args[-1] == 'container-server':
+        if os.environ['OVERRIDE_WRITE_BLOCK'] == '1' and not (work/'up-called').exists():
+            (work/'compose.upgrade.yml').mkdir()
+            print(os.environ['SECRET'], file=sys.stderr)
         print(json.dumps({'Config':{'Image':'netbirdio/netbird-server:' + ('0.84.0' if os.environ['IMAGE_OK']=='1' and (work/'up-called').exists() else '0.82.0')}, 'Mounts':[{'Type':'volume','Name':'fixture_netbird_data','Destination':'/var/lib/netbird'}, {'Type':'bind','Source':str(work/'config.yaml'),'Destination':'/etc/netbird/config.yaml'}] if os.environ['MOUNTS_OK']=='1' else [], 'State':{'Running':True,'Health':{'Status':'healthy' if os.environ['HEALTHY']=='1' else 'unhealthy'}}}))
     else: sys.exit(1)
 else: sys.exit(1)
@@ -48,7 +52,7 @@ else: sys.exit(1)
     stub.chmod(0o755)
     diagnostic = tmp_path / 'state' / 'server-transition-stage'
     diagnostic.parent.mkdir()
-    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), CONFIG_DRIFT=str(int(config_drift)), CONFIG_MISSING_MOUNT=str(int(config_missing_mount)), DOCKER_FAIL=docker_fail, SECRET=secret, SERVER_HEALTH_ATTEMPTS='1')
+    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), CONFIG_DRIFT=str(int(config_drift)), CONFIG_MISSING_MOUNT=str(int(config_missing_mount)), DOCKER_FAIL=docker_fail, SECRET=secret, OVERRIDE_WRITE_BLOCK=str(int(override_write_block)), SERVER_HEALTH_ATTEMPTS='1')
     result = subprocess.run(['bash', str(SCRIPT), str(work), '0.82.0', '0.84.0', str(diagnostic)], env=env, capture_output=True, text=True, timeout=15)
     return result, log.read_text() if log.exists() else '', work
 
@@ -120,3 +124,15 @@ def test_success_does_not_leave_diagnostic_and_docker_secret_is_not_diagnostic(t
     result, _, _ = run(bad, docker_fail='up -d', secret='SYNTHETIC_DOCKER_SECRET')
     assert result.returncode != 0
     assert (bad / 'state' / 'server-transition-stage').read_text() == 'recreate\n'
+
+
+def test_override_write_failure_after_inspect_is_not_reported_as_inspect_failure(tmp_path):
+    result, log, work = run(tmp_path, override_write_block=True,
+                            secret='SYNTHETIC_DOCKER_SECRET')
+    assert result.returncode != 0
+    assert 'inspect -f' in log
+    assert 'compose.upgrade.yml config' not in log
+    assert 'up -d' not in log and not (work / 'up-called').exists()
+    assert (work / 'compose.upgrade.yml').is_dir()
+    assert (tmp_path / 'state' / 'server-transition-stage').read_text() == 'override_write\n'
+    assert 'SYNTHETIC_DOCKER_SECRET' not in (tmp_path / 'state' / 'server-transition-stage').read_text()

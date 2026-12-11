@@ -32,6 +32,7 @@ docker "${base[@]}" ps -q netbird-server > "$tmp/old-container"
 [[ -s "$tmp/old-container" ]] || { echo 'server container missing' >&2; exit 1; }
 stage=inspect_before
 docker inspect -f '{{json .}}' "$(<"$tmp/old-container")" > "$tmp/old-inspect.json"
+stage=override_write
 cat > "$override" <<EOF
 services:
   netbird-server:
