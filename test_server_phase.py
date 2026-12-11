@@ -292,6 +292,8 @@ def test_host_emits_only_valid_current_server_failure_stage(tmp_path):
         ('health_mount', 'verify_health_mounts_changed', '', 'verify_health_mounts_changed'),
         ('health_running', 'verify_health_not_running', '', 'verify_health_not_running'),
         ('health_unhealthy', 'verify_health_unhealthy', '', 'verify_health_unhealthy'),
+        ('health_endpoint', 'verify_health_http_unhealthy', '', 'verify_health_http_unhealthy'),
+        ('health_network', 'verify_health_network_invalid', '', 'verify_health_network_invalid'),
         ('health_json', 'verify_health_malformed_json', '', 'verify_health_malformed_json'),
         ('health_forged', 'verify_health_unhealthy\nSYNTHETIC_DOCKER_SECRET', '', None),
         ('health_crlf', 'verify_health_unhealthy\r', '', None),

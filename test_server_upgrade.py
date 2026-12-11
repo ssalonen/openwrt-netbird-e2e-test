@@ -9,13 +9,15 @@ SCRIPT = Path(__file__).parent / 'fixtures/upstream/upgrade-server.sh'
 
 def run(tmp_path, *, owner=True, healthy=True, image=True, mounts=True,
         config_drift=False, config_missing_mount=False, docker_fail='', secret='',
-        override_write_block=False, verify_fault='', recover=False):
+        override_write_block=False, verify_fault='', recover=False,
+        missing_health=False, endpoint='200', bridge_ip='172.19.0.3',
+        health_address=':9000', network_driver='bridge'):
     work = tmp_path / 'nbfixture-test'
     work.mkdir()
     (work / 'owner-marker').write_text(str(work) if owner else 'different')
     (work / 'docker-compose.yml').write_text('services:\n  netbird-server:\n    image: netbirdio/netbird-server:0.82.0\n    volumes:\n      - netbird_data:/var/lib/netbird\n      - ./config.yaml:/etc/netbird/config.yaml\n')
     (work / 'compose.ci.yml').write_text('services:\n  netbird-server:\n    ports: ["80:80"]\n')
-    (work / 'config.yaml').write_text('test configuration')
+    (work / 'config.yaml').write_text(f'server:\n  healthcheckAddress: "{health_address}"\n')
     bindir = tmp_path / 'bin'
     bindir.mkdir()
     log = tmp_path / 'docker.log'
@@ -63,14 +65,42 @@ elif args[:2] == ['inspect', '-f']:
         if os.environ['OVERRIDE_WRITE_BLOCK'] == '1' and not (work/'up-called').exists():
             (work/'compose.upgrade.yml').mkdir()
             print(os.environ['SECRET'], file=sys.stderr)
-        print(json.dumps({'Config':{'Image':'netbirdio/netbird-server:' + ('0.84.0' if os.environ['IMAGE_OK']=='1' and fault != 'image' and (work/'up-called').exists() else '0.82.0')}, 'Mounts':[{'Type':'volume','Name':'fixture_netbird_data','Destination':'/var/lib/netbird'}, {'Type':'bind','Source':str(work/'config.yaml'),'Destination':'/etc/netbird/config.yaml'}] if os.environ['MOUNTS_OK']=='1' and fault != 'mount' else [], 'State':{'Running':fault != 'running','Health':{'Status':'healthy' if os.environ['HEALTHY']=='1' and fault != 'health' else 'unhealthy'}}}))
+        state = {'Running':fault != 'running'}
+        if not (os.environ['MISSING_HEALTH'] == '1' and (work/'up-called').exists()):
+            state['Health'] = {'Status':'healthy' if os.environ['HEALTHY']=='1' and fault != 'health' else 'unhealthy'}
+        print(json.dumps({'Config':{'Image':'netbirdio/netbird-server:' + ('0.84.0' if os.environ['IMAGE_OK']=='1' and fault != 'image' and (work/'up-called').exists() else '0.82.0')}, 'Mounts':[{'Type':'volume','Name':'fixture_netbird_data','Destination':'/var/lib/netbird'}, {'Type':'bind','Source':str(work/'config.yaml'),'Destination':'/etc/netbird/config.yaml'}] if os.environ['MOUNTS_OK']=='1' and fault != 'mount' else [], 'State':state, 'NetworkSettings':{'Networks':{'fixture_default':{'NetworkID':'a'*64,'IPAddress':os.environ['BRIDGE_IP']}}}}))
     else: sys.exit(1)
+elif args[:2] == ['network', 'inspect']:
+    if args[-1] != 'a'*64: sys.exit(1)
+    print(json.dumps({'Id':'a'*64, 'Driver':os.environ['NETWORK_DRIVER'], 'IPAM':{'Config':[{'Subnet':'172.19.0.0/16'}]}}))
 else: sys.exit(1)
 ''')
     stub.chmod(0o755)
+    curl_log = tmp_path / 'curl.log'
+    curl_stub = bindir / 'curl'
+    curl_stub.write_text('''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with open(os.environ['CURL_LOG'], 'a') as log: log.write(' '.join(args) + '\\n')
+calls = Path(os.environ['WORK']) / 'curl-attempts'
+n = int(calls.read_text()) + 1 if calls.exists() else 1
+calls.write_text(str(n))
+if os.environ['ENDPOINT'] == 'recover' and n > 1:
+    print('200', end='')
+elif os.environ['ENDPOINT'] == 'error':
+    print(os.environ['SECRET'], file=sys.stderr)
+    sys.exit(7)
+elif os.environ['ENDPOINT'] == 'error_200':
+    print('200', end='')
+    sys.exit(7)
+else:
+    print(os.environ['ENDPOINT'], end='')
+''')
+    curl_stub.chmod(0o755)
     diagnostic = tmp_path / 'state' / 'server-transition-stage'
     diagnostic.parent.mkdir()
-    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), CONFIG_DRIFT=str(int(config_drift)), CONFIG_MISSING_MOUNT=str(int(config_missing_mount)), DOCKER_FAIL=docker_fail, SECRET=secret, OVERRIDE_WRITE_BLOCK=str(int(override_write_block)), VERIFY_FAULT=verify_fault, RECOVER=str(int(recover)), SERVER_HEALTH_ATTEMPTS='2' if recover else '1')
+    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), CURL_LOG=str(curl_log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), CONFIG_DRIFT=str(int(config_drift)), CONFIG_MISSING_MOUNT=str(int(config_missing_mount)), DOCKER_FAIL=docker_fail, SECRET=secret, OVERRIDE_WRITE_BLOCK=str(int(override_write_block)), VERIFY_FAULT=verify_fault, RECOVER=str(int(recover)), MISSING_HEALTH=str(int(missing_health)), ENDPOINT=endpoint, BRIDGE_IP=bridge_ip, NETWORK_DRIVER=network_driver, SERVER_HEALTH_ATTEMPTS='2' if recover else '1')
     result = subprocess.run(['bash', str(SCRIPT), str(work), '0.82.0', '0.84.0', str(diagnostic)], env=env, capture_output=True, text=True, timeout=15)
     return result, log.read_text() if log.exists() else '', work
 
@@ -81,7 +111,61 @@ def test_scoped_upgrade_preserves_compose_and_uses_server_only_recreate(tmp_path
     assert (work / 'compose.upgrade.yml').read_text() == 'services:\n  netbird-server:\n    image: netbirdio/netbird-server:0.84.0\n'
     assert 'up -d --no-deps --force-recreate netbird-server' in log
     assert 'down' not in log and 'netbird-peer' not in log
-    assert (work / 'config.yaml').read_text() == 'test configuration'
+    assert (work / 'config.yaml').read_text() == 'server:\n  healthcheckAddress: ":9000"\n'
+
+
+def test_missing_docker_health_with_live_endpoint_succeeds(tmp_path):
+    result, _, work = run(tmp_path, missing_health=True)
+    assert result.returncode == 0, result.stderr
+    invocation = (tmp_path / 'curl.log').read_text()
+    assert 'http://172.19.0.3:9000/health' in invocation
+    assert '--max-time 3' in invocation and '--connect-timeout 2' in invocation
+    assert '--noproxy *' in invocation
+    assert not (tmp_path / 'state' / 'server-transition-stage').exists()
+
+
+def test_missing_health_rejects_unhealthy_or_unreachable_endpoint(tmp_path):
+    for endpoint in ('503', 'error', 'error_200'):
+        location = tmp_path / endpoint
+        location.mkdir()
+        result, _, _ = run(location, missing_health=True, endpoint=endpoint,
+                           secret='SYNTHETIC_CURL_SECRET')
+        assert result.returncode != 0
+        assert (location / 'state' / 'server-transition-stage').read_text() == 'verify_health_http_unhealthy\n'
+        assert 'SYNTHETIC_CURL_SECRET' not in result.stderr + result.stdout
+
+
+def test_unhealthy_docker_health_rejects_even_when_endpoint_returns_200(tmp_path):
+    result, _, _ = run(tmp_path, healthy=False)
+    assert result.returncode != 0
+    assert (tmp_path / 'state' / 'server-transition-stage').read_text() == 'verify_health_unhealthy\n'
+    assert not (tmp_path / 'curl.log').exists()
+
+
+def test_healthy_docker_health_does_not_replace_live_http_check(tmp_path):
+    result, _, _ = run(tmp_path, endpoint='503')
+    assert result.returncode != 0
+    assert (tmp_path / 'state' / 'server-transition-stage').read_text() == 'verify_health_http_unhealthy\n'
+
+
+def test_invalid_bridge_ip_or_configured_port_rejected_without_curl(tmp_path):
+    for name, options in (('ip', {'bridge_ip': '127.0.0.1'}),
+                          ('port', {'health_address': ':not-a-port'}),
+                          ('non_bridge', {'network_driver': 'macvlan'}),
+                          ('outside_subnet', {'bridge_ip': '172.20.0.3'})):
+        location = tmp_path / name
+        location.mkdir()
+        result, _, _ = run(location, missing_health=True, **options)
+        assert result.returncode != 0
+        assert not (location / 'curl.log').exists()
+        if name in ('non_bridge', 'outside_subnet'):
+            assert (location / 'state' / 'server-transition-stage').read_text() == 'verify_health_network_invalid\n'
+
+
+def test_endpoint_recovers_on_retry(tmp_path):
+    result, _, work = run(tmp_path, missing_health=True, endpoint='recover', recover=True)
+    assert result.returncode == 0, result.stderr
+    assert (work / 'curl-attempts').read_text() == '2'
 
 
 def test_refuses_unowned_fixture_before_docker(tmp_path):
@@ -142,6 +226,7 @@ def test_success_does_not_leave_diagnostic_and_docker_secret_is_not_diagnostic(t
     result, _, _ = run(bad, docker_fail='up -d', secret='SYNTHETIC_DOCKER_SECRET')
     assert result.returncode != 0
     assert (bad / 'state' / 'server-transition-stage').read_text() == 'recreate\n'
+    assert 'SYNTHETIC_DOCKER_SECRET' not in result.stderr + result.stdout
 
 
 def test_override_write_failure_after_inspect_is_not_reported_as_inspect_failure(tmp_path):

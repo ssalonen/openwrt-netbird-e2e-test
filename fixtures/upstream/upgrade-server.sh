@@ -27,11 +27,11 @@ override="$work/compose.upgrade.yml"
 tmp=$(mktemp -d "$work/.server-check.XXXXXXXX")
 # Compose's merged config is checked before invoking any state-changing operation.
 stage=compose_before
-docker "${base[@]}" config --format json > "$tmp/before.json"
-docker "${base[@]}" ps -q netbird-server > "$tmp/old-container"
+docker "${base[@]}" config --format json > "$tmp/before.json" 2>/dev/null
+docker "${base[@]}" ps -q netbird-server > "$tmp/old-container" 2>/dev/null
 [[ -s "$tmp/old-container" ]] || { echo 'server container missing' >&2; exit 1; }
 stage=inspect_before
-docker inspect -f '{{json .}}' "$(<"$tmp/old-container")" > "$tmp/old-inspect.json"
+docker inspect -f '{{json .}}' "$(<"$tmp/old-container")" > "$tmp/old-inspect.json" 2>/dev/null
 stage=override_write
 cat > "$override" <<EOF
 services:
@@ -40,7 +40,7 @@ services:
 EOF
 full=("${base[@]}" -f "$override")
 stage=compose_after
-docker "${full[@]}" config --format json > "$tmp/after.json"
+docker "${full[@]}" config --format json > "$tmp/after.json" 2>/dev/null
 stage=config_invariant
 python3 - "$tmp/before.json" "$tmp/after.json" "$tmp/old-inspect.json" "$old" "$new" "$work/config.yaml" <<'PY'
 import json, sys
@@ -62,18 +62,18 @@ if live['Config']['Image'] != 'netbirdio/netbird-server:' + old or not live['Sta
     sys.exit('old server image or state mismatch')
 PY
 stage=recreate
-docker "${full[@]}" up -d --no-deps --force-recreate netbird-server >/dev/null
+docker "${full[@]}" up -d --no-deps --force-recreate netbird-server >/dev/null 2>/dev/null
 stage=verify_health
 for ((i=0; i<${SERVER_HEALTH_ATTEMPTS:-60}; i++)); do
     stage=verify_health
-    docker "${full[@]}" ps -q netbird-server > "$tmp/new-container"
+    docker "${full[@]}" ps -q netbird-server > "$tmp/new-container" 2>/dev/null
     if [[ ! -s "$tmp/new-container" ]]; then
         stage=verify_health_no_container
-    elif ! docker inspect -f '{{json .}}' "$(<"$tmp/new-container")" > "$tmp/new-inspect.json"; then
+    elif ! docker inspect -f '{{json .}}' "$(<"$tmp/new-container")" > "$tmp/new-inspect.json" 2>/dev/null; then
         stage=verify_health_inspect_failed
     else
-        if python3 - "$tmp/old-inspect.json" "$tmp/new-inspect.json" "$new" "$work/config.yaml" <<'PY'
-import json, sys
+        if python3 - "$tmp/old-inspect.json" "$tmp/new-inspect.json" "$new" "$work/config.yaml" > "$tmp/health-target" 2>/dev/null <<'PY'
+import ipaddress, json, re, sys
 try:
     old, new = (json.load(open(p)) for p in sys.argv[1:3])
     version, config = sys.argv[3:]
@@ -85,14 +85,71 @@ try:
         sys.exit(12)
     if not new['State']['Running']:
         sys.exit(13)
-    if new['State'].get('Health', {}).get('Status') != 'healthy':
+    health = new['State'].get('Health')
+    if health is not None and health['Status'] != 'healthy':
         sys.exit(14)
+    # This fixture uses the upstream generator's quoted, server-level address.
+    # Reject unexpected config rather than probing a guessed or public port.
+    lines = open(config).read().splitlines()
+    server = False
+    addresses = []
+    for line in lines:
+        if line == 'server:':
+            server = True
+        elif line and not line.startswith((' ', '#')):
+            server = False
+        if server and line.startswith('  healthcheckAddress:'):
+            match = re.fullmatch(r'  healthcheckAddress: "(:[0-9]{1,5})"', line)
+            if not match:
+                sys.exit(17)
+            addresses.append(match.group(1)[1:])
+    if len(addresses) != 1 or not 1 <= int(addresses[0]) <= 65535:
+        sys.exit(17)
+    networks = new['NetworkSettings']['Networks']
+    if len(networks) != 1:
+        sys.exit(17)
+    attachment = next(iter(networks.values()))
+    network_id = attachment['NetworkID']
+    if not re.fullmatch(r'[0-9a-f]{64}', network_id):
+        sys.exit(17)
+    ip = ipaddress.IPv4Address(attachment['IPAddress'])
+    if not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+        sys.exit(17)
+    print(ip, addresses[0], network_id)
 except (ValueError, KeyError, TypeError, AttributeError, IndexError):
     sys.exit(17)
 PY
         then
-            echo 'Server migration verified (image, health, mounts)'
-            exit 0
+            read -r health_ip health_port network_id < "$tmp/health-target"
+            if ! docker network inspect -f '{{json .}}' "$network_id" > "$tmp/network.json" 2>/dev/null; then
+                stage=verify_health_inspect_failed
+            elif ! python3 - "$tmp/network.json" "$network_id" "$health_ip" 2>/dev/null <<'PY'
+import ipaddress, json, sys
+try:
+    network = json.load(open(sys.argv[1]))
+    ip = ipaddress.IPv4Address(sys.argv[3])
+    if (network['Id'] != sys.argv[2] or network['Driver'] != 'bridge' or
+            not any(ip in ipaddress.IPv4Network(entry['Subnet'])
+                    for entry in network['IPAM']['Config'])):
+        sys.exit(1)
+except (ValueError, KeyError, TypeError, IndexError):
+    sys.exit(1)
+PY
+            then
+                stage=verify_health_network_invalid
+            else
+                # No host publication: query the validated new container's bridge IP.
+                # Never include response body, URL or curl diagnostics in output.
+                if health_code=$(curl --silent --noproxy '*' --connect-timeout 2 --max-time 3 \
+                    --output /dev/null --write-out '%{http_code}' \
+                    "http://${health_ip}:${health_port}/health" 2>/dev/null); then
+                    if [[ "$health_code" == 200 ]]; then
+                        echo 'Server migration verified (image, live health, mounts)'
+                        exit 0
+                    fi
+                fi
+                stage=verify_health_http_unhealthy
+            fi
         else
             case $? in
                 11) stage=verify_health_image_mismatch ;;
