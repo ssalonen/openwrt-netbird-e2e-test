@@ -8,7 +8,7 @@ SCRIPT = Path(__file__).parent / 'fixtures/upstream/upgrade-server.sh'
 
 
 def run(tmp_path, *, owner=True, healthy=True, image=True, mounts=True,
-        config_drift=False, config_missing_mount=False):
+        config_drift=False, config_missing_mount=False, docker_fail='', secret=''):
     work = tmp_path / 'nbfixture-test'
     work.mkdir()
     (work / 'owner-marker').write_text(str(work) if owner else 'different')
@@ -25,6 +25,9 @@ from pathlib import Path
 args = sys.argv[1:]
 with open(os.environ['DOCKER_LOG'], 'a') as log: log.write(' '.join(args) + '\\n')
 work = Path(os.environ['WORK'])
+if os.environ['DOCKER_FAIL'] and os.environ['DOCKER_FAIL'] in ' '.join(args):
+    print(os.environ['SECRET'], file=sys.stderr)
+    sys.exit(1)
 if args[:2] == ['compose', '-f'] and 'config' in args:
     files = [args[i+1] for i, a in enumerate(args) if a == '-f']
     override = any(x.endswith('compose.upgrade.yml') for x in files)
@@ -43,8 +46,10 @@ elif args[:2] == ['inspect', '-f']:
 else: sys.exit(1)
 ''')
     stub.chmod(0o755)
-    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), CONFIG_DRIFT=str(int(config_drift)), CONFIG_MISSING_MOUNT=str(int(config_missing_mount)), SERVER_HEALTH_ATTEMPTS='1')
-    result = subprocess.run(['bash', str(SCRIPT), str(work), '0.82.0', '0.84.0'], env=env, capture_output=True, text=True, timeout=15)
+    diagnostic = tmp_path / 'state' / 'server-transition-stage'
+    diagnostic.parent.mkdir()
+    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), CONFIG_DRIFT=str(int(config_drift)), CONFIG_MISSING_MOUNT=str(int(config_missing_mount)), DOCKER_FAIL=docker_fail, SECRET=secret, SERVER_HEALTH_ATTEMPTS='1')
+    result = subprocess.run(['bash', str(SCRIPT), str(work), '0.82.0', '0.84.0', str(diagnostic)], env=env, capture_output=True, text=True, timeout=15)
     return result, log.read_text() if log.exists() else '', work
 
 
@@ -84,3 +89,34 @@ def test_rejects_non_numeric_image_tag(tmp_path):
     result, _, work = run(tmp_path)
     result = subprocess.run(['bash', str(SCRIPT), str(work), '0.82.0', 'latest'], capture_output=True, text=True)
     assert result.returncode != 0
+
+
+def test_failure_stages_are_fixed_and_independent(tmp_path):
+    cases = (
+        ('preflight', {'owner': False}, 'preflight'),
+        ('compose_before', {'docker_fail': 'config --format json'}, 'compose_before'),
+        ('inspect_before', {'docker_fail': 'inspect -f'}, 'inspect_before'),
+        ('compose_after', {'docker_fail': 'compose.upgrade.yml config'}, 'compose_after'),
+        ('config_invariant', {'config_drift': True}, 'config_invariant'),
+        ('recreate', {'docker_fail': 'up -d'}, 'recreate'),
+        ('verify_health', {'healthy': False}, 'verify_health'),
+    )
+    for name, options, expected in cases:
+        location = tmp_path / name
+        location.mkdir()
+        result, _, _ = run(location, **options)
+        assert result.returncode != 0, name
+        assert (location / 'state' / 'server-transition-stage').read_text() == expected + '\n', name
+
+
+def test_success_does_not_leave_diagnostic_and_docker_secret_is_not_diagnostic(tmp_path):
+    good = tmp_path / 'good'
+    good.mkdir()
+    result, _, _ = run(good)
+    assert result.returncode == 0
+    assert not (good / 'state' / 'server-transition-stage').exists()
+    bad = tmp_path / 'bad'
+    bad.mkdir()
+    result, _, _ = run(bad, docker_fail='up -d', secret='SYNTHETIC_DOCKER_SECRET')
+    assert result.returncode != 0
+    assert (bad / 'state' / 'server-transition-stage').read_text() == 'recreate\n'

@@ -14,7 +14,8 @@ CLIENT_PREFIX = ('E2E-BASELINE-VERSION: 0.82.0', 'UPGRADE-BASELINE-P2P-PASS',
 
 
 def phase(tmp_path, *, marker=True, transcript=None, changed=False, upgrade_ok=True,
-          status_fault='', resume_failure=False, final_fault='', serial_pid=''):
+          status_fault='', resume_failure=False, final_fault='', serial_pid='',
+          stage_code='', stale_code='', real_upgrade=False):
     work = tmp_path / 'nbfixture-test'
     work.mkdir()
     (work / 'owner-marker').write_text(str(work))
@@ -26,6 +27,8 @@ def phase(tmp_path, *, marker=True, transcript=None, changed=False, upgrade_ok=T
     else:
         (state / 'console.log').write_text('\n'.join(lines) + '\n')
     (state / 'baseline-peer-id').write_text('guest-id')
+    if stale_code:
+        (state / 'server-transition-stage').write_text(stale_code + '\n')
     binpath = tmp_path / 'bin'
     binpath.mkdir()
     log = tmp_path / 'calls'
@@ -46,6 +49,7 @@ if [ "$1" = exec ]; then
   fi
 fi''',
         'python3': '''case "$*" in *guest-failure.py*) exec "$PYTHON_REAL" "$@";; esac
+if [ "$1" = - ]; then exec "$PYTHON_REAL" "$@"; fi
 echo "identity $*" >> "$CALLS"
 case "$*" in
   *reference-peer-id*baseline) printf 'reference-id' > "$5";;
@@ -54,6 +58,7 @@ case "$*" in
 esac''',
         'upgrade-server': '''echo "upgrade $*" >> "$CALLS"
 touch "$UPGRADE_CALLED"
+if [ "$UPGRADE_OK" != 1 ] && [ -n "$STAGE_CODE" ]; then printf '%s\\n' "$STAGE_CODE" > "$4"; fi
 [ "$UPGRADE_OK" = 1 ]''',
     }.items():
         p = binpath / name
@@ -72,7 +77,31 @@ touch "$UPGRADE_CALLED"
     upgrade_stub = fixture_bin / 'upgrade-server.sh'
     upgrade_stub.write_text((binpath / 'upgrade-server').read_text())
     upgrade_stub.chmod(0o755)
-    env = dict(os.environ, PATH=f'{binpath}:{os.environ["PATH"]}', PYTHON_REAL=sys.executable, FINAL_STAGE='0', FINAL_FAULT=final_fault, CALLS=str(log), CHANGED=str(int(changed)), UPGRADE_OK=str(int(upgrade_ok)), STATUS_FAULT=status_fault, UPGRADE_CALLED=str(tmp_path/'upgrade-called'), SERVER_PHASE_ATTEMPTS='1', SERVER_SERIAL_PID=serial_pid, E2E_RESULT_DIR=str(tmp_path/'result'), SERVER_FIXTURE_WORKDIR=str(work), SERVER_BASELINE_VERSION='0.82.0', SERVER_CANDIDATE_VERSION='0.84.0', PEER_CONTAINER='nbref-test', PEER_OVERLAY_IP='100.1.2.3', NB_MANAGEMENT_URL='http://127.0.0.1', FIXTURE_PAT=str(tmp_path/'pat'))
+    if real_upgrade:
+        upgrade_stub.write_text((SCRIPT.parent / 'fixtures/upstream/upgrade-server.sh').read_text())
+        (work / 'docker-compose.yml').write_text('services: {}\n')
+        (work / 'compose.ci.yml').write_text('services: {}\n')
+        (work / 'config.yaml').write_text('fixture')
+        docker = binpath / 'docker'
+        docker.write_text('#!' + sys.executable + '''
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == 'exec':
+    print('Daemon version: 0.82.0\\nNetBird IP: 100.1.2.3\\nManagement: Connected\\nSignal: Connected')
+elif 'config' in args:
+    work = Path(os.environ['SERVER_FIXTURE_WORKDIR'])
+    if any('compose.upgrade.yml' in a for a in args):
+        print('SYNTHETIC_DOCKER_SECRET', file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({'services':{'netbird-server': {'image':'netbirdio/netbird-server:0.82.0'}}}))
+elif 'ps' in args: print('container-server')
+elif args[0] == 'inspect':
+    print(json.dumps({'Config':{'Image':'netbirdio/netbird-server:0.82.0'},'State':{'Running':True}}))
+else: sys.exit(1)
+''')
+        docker.chmod(0o755)
+    env = dict(os.environ, PATH=f'{binpath}:{os.environ["PATH"]}', PYTHON_REAL=sys.executable, FINAL_STAGE='0', FINAL_FAULT=final_fault, CALLS=str(log), CHANGED=str(int(changed)), UPGRADE_OK=str(int(upgrade_ok)), STAGE_CODE=stage_code, STATUS_FAULT=status_fault, UPGRADE_CALLED=str(tmp_path/'upgrade-called'), SERVER_PHASE_ATTEMPTS='1', SERVER_SERIAL_PID=serial_pid, E2E_RESULT_DIR=str(tmp_path/'result'), SERVER_FIXTURE_WORKDIR=str(work), SERVER_BASELINE_VERSION='0.82.0', SERVER_CANDIDATE_VERSION='0.84.0', PEER_CONTAINER='nbref-test', PEER_OVERLAY_IP='100.1.2.3', NB_MANAGEMENT_URL='http://127.0.0.1', FIXTURE_PAT=str(tmp_path/'pat'))
     result = subprocess.run(['bash', str(phase_script), str(state), '100.4.5.6'], env=env, capture_output=True, text=True, timeout=15)
     if final_fault:
         assert result.returncode == 0, result.stderr
@@ -232,6 +261,43 @@ def test_failed_server_migration_emits_sanitized_partial_without_resume(tmp_path
     assert result.returncode != 0 and 'upgrade ' in calls
     assert not (state/'config'/'continue-server-upgrade').exists()
     assert partial == {'version_upgrade': True, 'server_migration': False, 'server_migration_reason': 'server_transition_failed'}
+
+
+def test_host_emits_only_valid_current_server_failure_stage(tmp_path):
+    for name, code, stale, expected in (
+        ('valid', 'recreate', '', 'recreate'),
+        ('missing', '', '', None),
+        ('stale', '', 'verify_health', None),
+        ('forged', 'recreate\nSYNTHETIC_DOCKER_SECRET', '', None),
+        ('unknown', 'SYNTHETIC_DOCKER_SECRET', '', None),
+    ):
+        location = tmp_path / name
+        location.mkdir()
+        result, calls, state, partial = phase(location, upgrade_ok=False,
+                                              stage_code=code, stale_code=stale)
+        assert result.returncode != 0 and 'upgrade ' in calls, name
+        assert not (state / 'config' / 'continue-server-upgrade').exists(), name
+        assert result.stderr.strip() == 'server migration failed: server_transition_failed' + (
+            f' (stage: {expected})' if expected else ''), name
+        assert partial == {'version_upgrade': True, 'server_migration': False,
+                           'server_migration_reason': 'server_transition_failed'}, name
+        assert 'SYNTHETIC_DOCKER_SECRET' not in result.stderr + result.stdout, name
+
+
+def test_host_success_discards_stale_diagnostic(tmp_path):
+    result, _, state, partial = phase(tmp_path, stale_code='recreate')
+    assert result.returncode == 0 and partial is None
+    assert not (state / 'server-transition-stage').exists()
+
+
+def test_real_upgrade_script_through_host_never_exposes_docker_secret(tmp_path):
+    result, _, state, partial = phase(tmp_path, real_upgrade=True)
+    assert result.returncode != 0
+    assert result.stderr.strip() == 'server migration failed: server_transition_failed (stage: compose_after)'
+    assert partial == {'version_upgrade': True, 'server_migration': False,
+                       'server_migration_reason': 'server_transition_failed'}
+    assert not (state / 'config' / 'continue-server-upgrade').exists()
+    assert 'SYNTHETIC_DOCKER_SECRET' not in result.stdout + result.stderr
 
 
 def test_changed_reference_identity_fails_closed(tmp_path):

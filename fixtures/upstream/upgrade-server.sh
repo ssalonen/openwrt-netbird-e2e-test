@@ -4,6 +4,18 @@ set -euo pipefail
 work=${1:?usage: upgrade-server.sh WORKDIR OLD_VERSION NEW_VERSION}
 old=${2:?old version required}
 new=${3:?new version required}
+diagnostic=${4:-}
+stage=preflight
+# Only this fixed code crosses the fixture/host boundary; Docker output stays private.
+# shellcheck disable=SC2329 # EXIT trap invokes this function indirectly.
+on_exit() {
+    local status=$?
+    if [[ -n "$diagnostic" && $status -ne 0 ]]; then
+        (umask 077; printf '%s\n' "$stage" > "$diagnostic") || :
+    fi
+    if [[ -n ${tmp:-} ]]; then rm -rf -- "$tmp"; fi
+}
+trap on_exit EXIT
 [[ "$work" == /* && "$work" == */nbfixture-* && "$work" != *'/../'* ]] || { echo 'invalid fixture workdir' >&2; exit 2; }
 [[ "$old" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$old" != "$new" ]] || { echo 'invalid server versions' >&2; exit 2; }
 [[ -f "$work/owner-marker" && $(<"$work/owner-marker") == "$work" && -f "$work/docker-compose.yml" && -f "$work/compose.ci.yml" && -f "$work/config.yaml" ]] || { echo 'unowned or incomplete fixture' >&2; exit 1; }
@@ -13,11 +25,12 @@ base=(compose -f "$work/docker-compose.yml" -f "$work/compose.ci.yml")
 override="$work/compose.upgrade.yml"
 [[ ! -e "$override" ]] || { echo 'server override already exists' >&2; exit 1; }
 tmp=$(mktemp -d "$work/.server-check.XXXXXXXX")
-trap 'rm -rf -- "$tmp"' EXIT
 # Compose's merged config is checked before invoking any state-changing operation.
+stage=compose_before
 docker "${base[@]}" config --format json > "$tmp/before.json"
 docker "${base[@]}" ps -q netbird-server > "$tmp/old-container"
 [[ -s "$tmp/old-container" ]] || { echo 'server container missing' >&2; exit 1; }
+stage=inspect_before
 docker inspect -f '{{json .}}' "$(<"$tmp/old-container")" > "$tmp/old-inspect.json"
 cat > "$override" <<EOF
 services:
@@ -25,7 +38,9 @@ services:
     image: netbirdio/netbird-server:$new
 EOF
 full=("${base[@]}" -f "$override")
+stage=compose_after
 docker "${full[@]}" config --format json > "$tmp/after.json"
+stage=config_invariant
 python3 - "$tmp/before.json" "$tmp/after.json" "$tmp/old-inspect.json" "$old" "$new" "$work/config.yaml" <<'PY'
 import json, sys
 before, after, live = (json.load(open(p)) for p in sys.argv[1:4])
@@ -45,7 +60,9 @@ if not any(m.get('type') == 'volume' and m.get('target') == '/var/lib/netbird' f
 if live['Config']['Image'] != 'netbirdio/netbird-server:' + old or not live['State']['Running']:
     sys.exit('old server image or state mismatch')
 PY
+stage=recreate
 docker "${full[@]}" up -d --no-deps --force-recreate netbird-server >/dev/null
+stage=verify_health
 for ((i=0; i<${SERVER_HEALTH_ATTEMPTS:-60}; i++)); do
     docker "${full[@]}" ps -q netbird-server > "$tmp/new-container"
     if [[ -s "$tmp/new-container" ]] && docker inspect -f '{{json .}}' "$(<"$tmp/new-container")" > "$tmp/new-inspect.json"; then

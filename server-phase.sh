@@ -11,13 +11,18 @@ guest_ip=${2:?baseline guest IP required}
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 fail_phase() {
     local reason=$1
+    local stage=${2:-}
     # Only fixed codes leave this process; never expose compose or PAT output.
     case "$reason" in client_phase_timeout|client_guest_failure|client_collector_exit|client_phase_invalid|reference_before_invalid|guest_identity_changed|server_transition_failed|reference_after_changed|reference_final_changed|resume_signal_failed) ;; *) reason=server_transition_failed ;; esac
     if [[ -n ${E2E_RESULT_DIR:-} ]]; then
         mkdir -p "$E2E_RESULT_DIR"
         (umask 022; printf '{"version_upgrade":true,"server_migration":false,"server_migration_reason":"%s"}\n' "$reason" > "$E2E_RESULT_DIR/e2e-result.json")
     fi
-    echo "server migration failed: $reason" >&2
+    if [[ -n "$stage" ]]; then
+        echo "server migration failed: $reason (stage: $stage)" >&2
+    else
+        echo "server migration failed: $reason" >&2
+    fi
     exit 1
 }
 [[ "$guest_ip" =~ ^100\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ && "$PEER_CONTAINER" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ && "$PEER_OVERLAY_IP" =~ ^100\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || fail_phase reference_before_invalid
@@ -62,7 +67,19 @@ python3 "$root/guest-failure.py" --verify-client-prefix "$state/console.log" "$S
 reference_check || fail_phase reference_before_invalid
 python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$PEER_OVERLAY_IP" "$state/reference-peer-id" baseline >/dev/null 2>&1 || fail_phase reference_before_invalid
 python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$guest_ip" "$state/baseline-peer-id" compare >/dev/null 2>&1 || fail_phase guest_identity_changed
-"$root/fixtures/upstream/upgrade-server.sh" "$SERVER_FIXTURE_WORKDIR" "$SERVER_BASELINE_VERSION" "$SERVER_CANDIDATE_VERSION" >/dev/null 2>&1 || fail_phase server_transition_failed
+stage_file="$state/server-transition-stage"
+rm -f -- "$stage_file" || fail_phase server_transition_failed
+if ! "$root/fixtures/upstream/upgrade-server.sh" "$SERVER_FIXTURE_WORKDIR" "$SERVER_BASELINE_VERSION" "$SERVER_CANDIDATE_VERSION" "$stage_file" >/dev/null 2>&1; then
+    stage=''
+    if [[ -f "$stage_file" && ! -L "$stage_file" && $(stat -c %s -- "$stage_file" 2>/dev/null) -le 32 ]]; then
+        # A sentinel preserves trailing newlines: reject multiline or forged values.
+        value=$(cat -- "$stage_file"; printf '.')
+        for allowed in preflight compose_before inspect_before compose_after config_invariant recreate verify_health; do
+            if [[ "$value" == "$allowed"$'\n.' ]]; then stage=$allowed; break; fi
+        done
+    fi
+    fail_phase server_transition_failed "$stage"
+fi
 reference_check || fail_phase reference_after_changed
 python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$PEER_OVERLAY_IP" "$state/reference-peer-id" compare >/dev/null 2>&1 || fail_phase reference_after_changed
 python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$guest_ip" "$state/baseline-peer-id" compare >/dev/null 2>&1 || fail_phase guest_identity_changed
