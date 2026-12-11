@@ -164,6 +164,8 @@ elif [[ -n "$base_packages_ref" ]]; then image_args+=(ROOTFS_PARTSIZE=256); fi
 make -C "$ib" "${image_args[@]}"
 # Both snapshot and stable keep the installed APK DB under TARGET_DIR. Ask the
 # checksum-verified ImageBuilder for that root; stable has no image_manifest.
+# GNU make, not the shell, must expand $(TARGET_DIR) in the --eval recipe.
+# shellcheck disable=SC2016
 target_dir=$(make -C "$ib" --no-print-directory -s \
   --eval='print-target-dir:;@printf "%s\n" "$(TARGET_DIR)"' print-target-dir)
 python3 "$root/verify-image-inventory.py" "$ib" "$target_dir" "$image_version" "$image_release"
