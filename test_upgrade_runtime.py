@@ -97,16 +97,26 @@ class StatusParserTests(unittest.TestCase):
     def test_idle_warmup_establishes_target_p2p_before_separate_proof(self):
         self._assert_idle_warmup('P2P', succeeds=True)
 
+    def test_idle_warmup_establishes_target_relay_before_distinct_relay_proof(self):
+        self._assert_idle_warmup('Relayed', succeeds=True, required='Relayed',
+                                 proof_path='upgrade-relay-nonce', proof_value='relay-proof-value')
+
+    def test_idle_warmup_wrong_transport_cannot_pass_relay_proof(self):
+        self._assert_idle_warmup('P2P', succeeds=False, required='Relayed',
+                                 proof_path='upgrade-relay-nonce', proof_value='relay-proof-value')
+
     def test_idle_warmup_on_wrong_transport_never_fetches_proof(self):
         self._assert_idle_warmup('Relayed', succeeds=False)
 
     def test_idle_warmup_cannot_substitute_for_mismatched_proof_nonce(self):
         self._assert_idle_warmup('P2P', succeeds=False, proof_value='wrong-proof')
 
-    def _assert_idle_warmup(self, established, *, succeeds, proof_value='proof-value'):
+    def _assert_idle_warmup(self, established, *, succeeds, proof_value='proof-value',
+                            required='P2P', proof_path='upgrade-p2p-nonce'):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / 'upgrade-p2p-nonce').write_text('proof-value\n')
+            expected = 'relay-proof-value' if proof_path == 'upgrade-relay-nonce' else 'proof-value'
+            (root / proof_path).write_text(expected + '\n')
             shutil.copyfile(ROOT / 'guest-status.sh', root / 'guest-status.sh')
             bin_dir = root / 'bin'
             bin_dir.mkdir()
@@ -117,7 +127,7 @@ class StatusParserTests(unittest.TestCase):
                 '  *"/warmup-nonce") printf "%s\\n" proof-value; '
                 'cp "$ESTABLISHED_STATUS" "$MOCK_STATUS"; '
                 'printf "warmup\\n" >> "$FETCH_LOG" ;;\n'
-                '  *"/upgrade-p2p-nonce") printf "%s\\n" "$PROOF_VALUE"; '
+                f'  *"/{proof_path}") printf "%s\\n" "$PROOF_VALUE"; '
                 'printf "proof\\n" >> "$FETCH_LOG" ;;\n'
                 '  *) exit 9 ;;\n'
                 'esac\n')
@@ -130,13 +140,15 @@ class StatusParserTests(unittest.TestCase):
                        E2E_CONFIG_DIR=str(root), MOCK_STATUS=str(now),
                        ESTABLISHED_STATUS=str(after), FETCH_LOG=str(log),
                        PROOF_VALUE=proof_value, E2E_ATTEMPTS='1')
-            result = script('guest-fetch.sh', '100.99.1.3', '18080', 'upgrade-p2p-nonce',
-                            'P2P', env=env)
+            result = script('guest-fetch.sh', '100.99.1.3', '18080', proof_path,
+                            required, env=env)
             self.assertEqual(result.returncode == 0, succeeds, result.stderr)
             self.assertEqual(log.read_text().splitlines() if log.exists() else [],
-                             ['warmup'] if established != 'P2P' else ['warmup', 'proof'])
-            if established != 'P2P':
-                self.assertIn('required-transport-not-in-status', result.stderr)
+                             ['warmup'] if established != required else ['warmup', 'proof'])
+            if established != required:
+                diagnostic = ('target-transport-parser-rejected' if required == 'Relayed'
+                              else 'required-transport-not-in-status')
+                self.assertIn(diagnostic, result.stderr)
             elif not succeeds:
                 self.assertIn('payload-unavailable-or-transport-changed', result.stderr)
 
