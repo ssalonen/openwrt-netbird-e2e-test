@@ -233,6 +233,15 @@ def test_server_phase_nonce_files_are_distinct_and_shared_with_payload():
     assert 'guest-failure.py" --verify-phases "$state/console.normalized"' in runtime
 
 
+def test_warmup_payload_is_disposable_and_not_any_phase_proof():
+    runtime = HARNESS.read_text().split('run)', 1)[1].rsplit('\n*)', 1)[0]
+    assert 'warmup_nonce="$(openssl rand -hex 24)"' in runtime
+    assert '"$warmup_nonce"' in runtime.split('nonces=(', 1)[1].split(')', 1)[0]
+    assert '"$warmup_nonce" > "$state/warmup-nonce"' in runtime
+    assert '"$warmup_nonce" > "$state/config/warmup-nonce"' not in runtime
+    assert 'warmup-nonce' not in HARNESS.with_name('guest-version-upgrade.sh').read_text()
+
+
 def test_final_proof_is_gated_on_host_and_markers_are_checked():
     runtime = HARNESS.read_text().split('run)', 1)[1].rsplit('\n*)', 1)[0]
     assert 'server-phase.sh' in runtime

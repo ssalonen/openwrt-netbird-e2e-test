@@ -17,7 +17,12 @@ check_transport() {
 n=0
 while [ "$n" -lt "$attempts" ]; do
   n=$((n + 1))
-  if ! check_transport; then sleep 2; continue; fi
+  if ! check_transport; then
+    # Lazy peers remain Idle until traffic is sent. Discard this separate
+    # disposable HTTP response: only the later phase nonce can prove payload.
+    timeout 8 wget -T 5 -qO- "http://$ip:$port/warmup-nonce" >/dev/null 2>&1 || true
+    if ! check_transport; then sleep 2; continue; fi
+  fi
   actual=$(timeout 8 wget -T 5 -qO- "http://$ip:$port/$path" 2>/dev/null || true)
   # A transport change or an unrelated peer's connection invalidates this fetch.
   if check_transport && [ "$actual" = "$expected" ]; then

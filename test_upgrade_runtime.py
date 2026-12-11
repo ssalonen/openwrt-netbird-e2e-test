@@ -64,8 +64,10 @@ class StatusParserTests(unittest.TestCase):
             mock = root / 'bin'
             mock.mkdir()
             (mock / 'netbird').write_text('#!/bin/sh\ncat "$MOCK_STATUS"\n')
-            (mock / 'wget').write_text('#!/bin/sh\ntouch "$WGET_MARKER"\n'
-                                         'printf "fresh-test-payload\\n"\ncp "$NEXT_STATUS" "$MOCK_STATUS"\n')
+            (mock / 'wget').write_text(
+                '#!/bin/sh\ncase "$*" in *"/warmup-nonce") exit 0 ;; esac\n'
+                'touch "$WGET_MARKER"\nprintf "fresh-test-payload\\n"\n'
+                'cp "$NEXT_STATUS" "$MOCK_STATUS"\n')
             for name in ('netbird', 'wget'):
                 (mock / name).chmod(0o755)
             now, after = root / 'now', root / 'after'
@@ -91,6 +93,52 @@ class StatusParserTests(unittest.TestCase):
             self.assertNotEqual(run('Relayed', 'P2P', 'Relayed').returncode, 0)
             self.assertTrue(marker.exists(), 'must reject relayed nonce after P2P transition')
             self.assertEqual(run('Relayed', 'Relayed', 'Relayed').returncode, 0)
+
+    def test_idle_warmup_establishes_target_p2p_before_separate_proof(self):
+        self._assert_idle_warmup('P2P', succeeds=True)
+
+    def test_idle_warmup_on_wrong_transport_never_fetches_proof(self):
+        self._assert_idle_warmup('Relayed', succeeds=False)
+
+    def test_idle_warmup_cannot_substitute_for_mismatched_proof_nonce(self):
+        self._assert_idle_warmup('P2P', succeeds=False, proof_value='wrong-proof')
+
+    def _assert_idle_warmup(self, established, *, succeeds, proof_value='proof-value'):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'upgrade-p2p-nonce').write_text('proof-value\n')
+            shutil.copyfile(ROOT / 'guest-status.sh', root / 'guest-status.sh')
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            (bin_dir / 'netbird').write_text('#!/bin/sh\ncat "$MOCK_STATUS"\n')
+            (bin_dir / 'wget').write_text(
+                '#!/bin/sh\n'
+                'case "$*" in\n'
+                '  *"/warmup-nonce") printf "%s\\n" proof-value; '
+                'cp "$ESTABLISHED_STATUS" "$MOCK_STATUS"; '
+                'printf "warmup\\n" >> "$FETCH_LOG" ;;\n'
+                '  *"/upgrade-p2p-nonce") printf "%s\\n" "$PROOF_VALUE"; '
+                'printf "proof\\n" >> "$FETCH_LOG" ;;\n'
+                '  *) exit 9 ;;\n'
+                'esac\n')
+            for name in ('netbird', 'wget'):
+                (bin_dir / name).chmod(0o755)
+            now, after, log = root / 'now', root / 'established', root / 'fetches'
+            now.write_text(status(target='Idle'))
+            after.write_text(status(target=established))
+            env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}',
+                       E2E_CONFIG_DIR=str(root), MOCK_STATUS=str(now),
+                       ESTABLISHED_STATUS=str(after), FETCH_LOG=str(log),
+                       PROOF_VALUE=proof_value, E2E_ATTEMPTS='1')
+            result = script('guest-fetch.sh', '100.99.1.3', '18080', 'upgrade-p2p-nonce',
+                            'P2P', env=env)
+            self.assertEqual(result.returncode == 0, succeeds, result.stderr)
+            self.assertEqual(log.read_text().splitlines() if log.exists() else [],
+                             ['warmup'] if established != 'P2P' else ['warmup', 'proof'])
+            if established != 'P2P':
+                self.assertIn('required-transport-not-in-status', result.stderr)
+            elif not succeeds:
+                self.assertIn('payload-unavailable-or-transport-changed', result.stderr)
 
 
 class FixtureIdentityTests(unittest.TestCase):

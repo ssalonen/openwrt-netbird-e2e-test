@@ -105,7 +105,8 @@ run)
     upgrade_relay_nonce="$(openssl rand -hex 24)"
     server_p2p_nonce="$(openssl rand -hex 24)"
     server_relay_nonce="$(openssl rand -hex 24)"
-    nonces=("$p2p_nonce" "$relay_nonce" "$upgrade_p2p_nonce" "$upgrade_relay_nonce" "$server_p2p_nonce" "$server_relay_nonce")
+    warmup_nonce="$(openssl rand -hex 24)"
+    nonces=("$p2p_nonce" "$relay_nonce" "$upgrade_p2p_nonce" "$upgrade_relay_nonce" "$server_p2p_nonce" "$server_relay_nonce" "$warmup_nonce")
     [[ "$(printf '%s\n' "${nonces[@]}" | sort -u | wc -l)" -eq "${#nonces[@]}" ]]
     forwarding_before="$(sysctl -n net.ipv4.ip_forward)"
     sysctl -w net.ipv4.ip_forward=1 >/dev/null
@@ -160,6 +161,8 @@ run)
     printf '%s\n' "$server_relay_nonce" > "$state/config/server-relay-nonce"
     printf '%s\n' "$server_p2p_nonce" > "$state/server-p2p-nonce"
     printf '%s\n' "$server_relay_nonce" > "$state/server-relay-nonce"
+    # HTTP-only disposable trigger; never shared as a proof nonce with the guest.
+    printf '%s\n' "$warmup_nonce" > "$state/warmup-nonce"
     docker run -d --rm --name "$payload" --network "container:$PEER_CONTAINER" \
         --mount "type=bind,src=$state,dst=/payload,readonly" python:3.12-alpine \
         python3 -m http.server "$PEER_PAYLOAD_PORT" --bind 0.0.0.0 --directory /payload >/dev/null
