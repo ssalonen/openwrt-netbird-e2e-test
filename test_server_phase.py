@@ -15,7 +15,8 @@ CLIENT_PREFIX = ('E2E-BASELINE-VERSION: 0.82.0', 'UPGRADE-BASELINE-P2P-PASS',
 
 def phase(tmp_path, *, marker=True, transcript=None, changed=False, upgrade_ok=True,
           status_fault='', resume_failure=False, final_fault='', serial_pid='',
-          stage_code='', stale_code='', real_upgrade=False, real_override_write=False):
+          stage_code='', stale_code='', real_upgrade=False, real_override_write=False,
+          real_health=False):
     work = tmp_path / 'nbfixture-test'
     work.mkdir()
     (work / 'owner-marker').write_text(str(work))
@@ -58,7 +59,7 @@ case "$*" in
 esac''',
         'upgrade-server': '''echo "upgrade $*" >> "$CALLS"
 touch "$UPGRADE_CALLED"
-if [ "$UPGRADE_OK" != 1 ] && [ -n "$STAGE_CODE" ]; then printf '%s\\n' "$STAGE_CODE" > "$4"; fi
+if [ "$UPGRADE_OK" != 1 ] && [ -n "$STAGE_CODE" ]; then printf '%b\\n' "$STAGE_CODE" > "$4"; fi
 [ "$UPGRADE_OK" = 1 ]''',
     }.items():
         p = binpath / name
@@ -87,6 +88,21 @@ if [ "$UPGRADE_OK" != 1 ] && [ -n "$STAGE_CODE" ]; then printf '%s\\n' "$STAGE_C
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
+if os.environ['REAL_HEALTH'] == '1' and args[0] != 'exec':
+    work = Path(os.environ['SERVER_FIXTURE_WORKDIR'])
+    after = (work/'up-called').exists()
+    if 'config' in args:
+        image = '0.84.0' if any('compose.upgrade.yml' in a for a in args) else '0.82.0'
+        print(json.dumps({'services':{'netbird-server': {'image':'netbirdio/netbird-server:' + image, 'volumes':[{'type':'volume','target':'/var/lib/netbird'}, {'type':'bind','source':str(work/'config.yaml'),'target':'/etc/netbird/config.yaml'}]}}}))
+    elif 'ps' in args: print('container-server')
+    elif 'up' in args: (work/'up-called').touch()
+    elif args[0] == 'inspect':
+        if after:
+            print('SYNTHETIC_DOCKER_SECRET', file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps({'Config':{'Image':'netbirdio/netbird-server:0.82.0'}, 'State':{'Running':True}, 'Mounts':[{'Type':'volume','Name':'data','Destination':'/var/lib/netbird'}, {'Type':'bind','Source':str(work/'config.yaml'),'Destination':'/etc/netbird/config.yaml'}]}))
+    else: sys.exit(1)
+    sys.exit(0)
 if args[0] == 'exec':
     print('Daemon version: 0.82.0\\nNetBird IP: 100.1.2.3\\nManagement: Connected\\nSignal: Connected')
 elif 'config' in args:
@@ -104,7 +120,7 @@ elif args[0] == 'inspect':
 else: sys.exit(1)
 ''')
         docker.chmod(0o755)
-    env = dict(os.environ, PATH=f'{binpath}:{os.environ["PATH"]}', PYTHON_REAL=sys.executable, FINAL_STAGE='0', FINAL_FAULT=final_fault, CALLS=str(log), CHANGED=str(int(changed)), UPGRADE_OK=str(int(upgrade_ok)), STAGE_CODE=stage_code, REAL_OVERRIDE_WRITE=str(int(real_override_write)), STATUS_FAULT=status_fault, UPGRADE_CALLED=str(tmp_path/'upgrade-called'), SERVER_PHASE_ATTEMPTS='1', SERVER_SERIAL_PID=serial_pid, E2E_RESULT_DIR=str(tmp_path/'result'), SERVER_FIXTURE_WORKDIR=str(work), SERVER_BASELINE_VERSION='0.82.0', SERVER_CANDIDATE_VERSION='0.84.0', PEER_CONTAINER='nbref-test', PEER_OVERLAY_IP='100.1.2.3', NB_MANAGEMENT_URL='http://127.0.0.1', FIXTURE_PAT=str(tmp_path/'pat'))
+    env = dict(os.environ, PATH=f'{binpath}:{os.environ["PATH"]}', PYTHON_REAL=sys.executable, FINAL_STAGE='0', FINAL_FAULT=final_fault, CALLS=str(log), CHANGED=str(int(changed)), UPGRADE_OK=str(int(upgrade_ok)), STAGE_CODE=stage_code, REAL_OVERRIDE_WRITE=str(int(real_override_write)), REAL_HEALTH=str(int(real_health)), STATUS_FAULT=status_fault, UPGRADE_CALLED=str(tmp_path/'upgrade-called'), SERVER_PHASE_ATTEMPTS='1', SERVER_HEALTH_ATTEMPTS='1' if real_health else '60', SERVER_SERIAL_PID=serial_pid, E2E_RESULT_DIR=str(tmp_path/'result'), SERVER_FIXTURE_WORKDIR=str(work), SERVER_BASELINE_VERSION='0.82.0', SERVER_CANDIDATE_VERSION='0.84.0', PEER_CONTAINER='nbref-test', PEER_OVERLAY_IP='100.1.2.3', NB_MANAGEMENT_URL='http://127.0.0.1', FIXTURE_PAT=str(tmp_path/'pat'))
     result = subprocess.run(['bash', str(phase_script), str(state), '100.4.5.6'], env=env, capture_output=True, text=True, timeout=15)
     if final_fault:
         assert result.returncode == 0, result.stderr
@@ -270,6 +286,18 @@ def test_host_emits_only_valid_current_server_failure_stage(tmp_path):
     for name, code, stale, expected in (
         ('valid', 'recreate', '', 'recreate'),
         ('override_write', 'override_write', '', 'override_write'),
+        ('health_inspect', 'verify_health_inspect_failed', '', 'verify_health_inspect_failed'),
+        ('health_no_container', 'verify_health_no_container', '', 'verify_health_no_container'),
+        ('health_image', 'verify_health_image_mismatch', '', 'verify_health_image_mismatch'),
+        ('health_mount', 'verify_health_mounts_changed', '', 'verify_health_mounts_changed'),
+        ('health_running', 'verify_health_not_running', '', 'verify_health_not_running'),
+        ('health_unhealthy', 'verify_health_unhealthy', '', 'verify_health_unhealthy'),
+        ('health_json', 'verify_health_malformed_json', '', 'verify_health_malformed_json'),
+        ('health_forged', 'verify_health_unhealthy\nSYNTHETIC_DOCKER_SECRET', '', None),
+        ('health_crlf', 'verify_health_unhealthy\r', '', None),
+        ('health_nul', 'verify_health_unhealthy\\000', '', None),
+        ('health_long', 'verify_health_unhealthy' + 'x'*32, '', None),
+        ('health_unknown', 'verify_health_unknown', '', None),
         ('override_write_forged', 'override_write\nSYNTHETIC_DOCKER_SECRET', '', None),
         ('missing', '', '', None),
         ('stale', '', 'verify_health', None),
@@ -309,6 +337,16 @@ def test_real_override_write_failure_through_host_is_fixed_and_secret_free(tmp_p
     result, _, state, partial = phase(tmp_path, real_upgrade=True, real_override_write=True)
     assert result.returncode != 0
     assert result.stderr.strip() == 'server migration failed: server_transition_failed (stage: override_write)'
+    assert partial == {'version_upgrade': True, 'server_migration': False,
+                       'server_migration_reason': 'server_transition_failed'}
+    assert not (state / 'config' / 'continue-server-upgrade').exists()
+    assert 'SYNTHETIC_DOCKER_SECRET' not in result.stdout + result.stderr
+
+
+def test_real_health_inspect_failure_through_host_is_fixed_and_secret_free(tmp_path):
+    result, _, state, partial = phase(tmp_path, real_upgrade=True, real_health=True)
+    assert result.returncode != 0
+    assert result.stderr.strip() == 'server migration failed: server_transition_failed (stage: verify_health_inspect_failed)'
     assert partial == {'version_upgrade': True, 'server_migration': False,
                        'server_migration_reason': 'server_transition_failed'}
     assert not (state / 'config' / 'continue-server-upgrade').exists()

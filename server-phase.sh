@@ -72,10 +72,9 @@ rm -f -- "$stage_file" || fail_phase server_transition_failed
 if ! "$root/fixtures/upstream/upgrade-server.sh" "$SERVER_FIXTURE_WORKDIR" "$SERVER_BASELINE_VERSION" "$SERVER_CANDIDATE_VERSION" "$stage_file" >/dev/null 2>&1; then
     stage=''
     if [[ -f "$stage_file" && ! -L "$stage_file" && $(stat -c %s -- "$stage_file" 2>/dev/null) -le 32 ]]; then
-        # A sentinel preserves trailing newlines: reject multiline or forged values.
-        value=$(cat -- "$stage_file"; printf '.')
-        for allowed in preflight compose_before inspect_before override_write compose_after config_invariant recreate verify_health; do
-            if [[ "$value" == "$allowed"$'\n.' ]]; then stage=$allowed; break; fi
+        # Compare bytes, not command substitution (which silently strips NUL).
+        for allowed in preflight compose_before inspect_before override_write compose_after config_invariant recreate verify_health verify_health_no_container verify_health_inspect_failed verify_health_image_mismatch verify_health_mounts_changed verify_health_not_running verify_health_unhealthy verify_health_malformed_json; do
+            if cmp -s -- "$stage_file" <(printf '%s\n' "$allowed"); then stage=$allowed; break; fi
         done
     fi
     fail_phase server_transition_failed "$stage"

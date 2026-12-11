@@ -65,24 +65,42 @@ stage=recreate
 docker "${full[@]}" up -d --no-deps --force-recreate netbird-server >/dev/null
 stage=verify_health
 for ((i=0; i<${SERVER_HEALTH_ATTEMPTS:-60}; i++)); do
+    stage=verify_health
     docker "${full[@]}" ps -q netbird-server > "$tmp/new-container"
-    if [[ -s "$tmp/new-container" ]] && docker inspect -f '{{json .}}' "$(<"$tmp/new-container")" > "$tmp/new-inspect.json"; then
+    if [[ ! -s "$tmp/new-container" ]]; then
+        stage=verify_health_no_container
+    elif ! docker inspect -f '{{json .}}' "$(<"$tmp/new-container")" > "$tmp/new-inspect.json"; then
+        stage=verify_health_inspect_failed
+    else
         if python3 - "$tmp/old-inspect.json" "$tmp/new-inspect.json" "$new" "$work/config.yaml" <<'PY'
 import json, sys
-old, new = (json.load(open(p)) for p in sys.argv[1:3])
-version, config = sys.argv[3:]
-if new['Config']['Image'] != 'netbirdio/netbird-server:' + version:
-    sys.exit('wrong live server image')
-def mounts(container):
-    return sorted((m['Type'], m.get('Name') if m['Type'] == 'volume' else m.get('Source'), m['Destination']) for m in container['Mounts'])
-if mounts(old) != mounts(new) or ('bind', config, '/etc/netbird/config.yaml') not in mounts(new) or not any(m[0] == 'volume' and m[2] == '/var/lib/netbird' for m in mounts(new)):
-    sys.exit('server mounts changed')
-if not new['State']['Running'] or new['State'].get('Health', {}).get('Status') != 'healthy':
-    sys.exit('server unhealthy')
+try:
+    old, new = (json.load(open(p)) for p in sys.argv[1:3])
+    version, config = sys.argv[3:]
+    if new['Config']['Image'] != 'netbirdio/netbird-server:' + version:
+        sys.exit(11)
+    def mounts(container):
+        return sorted((m['Type'], m.get('Name') if m['Type'] == 'volume' else m.get('Source'), m['Destination']) for m in container['Mounts'])
+    if mounts(old) != mounts(new) or ('bind', config, '/etc/netbird/config.yaml') not in mounts(new) or not any(m[0] == 'volume' and m[2] == '/var/lib/netbird' for m in mounts(new)):
+        sys.exit(12)
+    if not new['State']['Running']:
+        sys.exit(13)
+    if new['State'].get('Health', {}).get('Status') != 'healthy':
+        sys.exit(14)
+except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+    sys.exit(17)
 PY
         then
             echo 'Server migration verified (image, health, mounts)'
             exit 0
+        else
+            case $? in
+                11) stage=verify_health_image_mismatch ;;
+                12) stage=verify_health_mounts_changed ;;
+                13) stage=verify_health_not_running ;;
+                14) stage=verify_health_unhealthy ;;
+                17) stage=verify_health_malformed_json ;;
+            esac
         fi
     fi
     sleep 2

@@ -9,7 +9,7 @@ SCRIPT = Path(__file__).parent / 'fixtures/upstream/upgrade-server.sh'
 
 def run(tmp_path, *, owner=True, healthy=True, image=True, mounts=True,
         config_drift=False, config_missing_mount=False, docker_fail='', secret='',
-        override_write_block=False):
+        override_write_block=False, verify_fault='', recover=False):
     work = tmp_path / 'nbfixture-test'
     work.mkdir()
     (work / 'owner-marker').write_text(str(work) if owner else 'different')
@@ -37,22 +37,40 @@ if args[:2] == ['compose', '-f'] and 'config' in args:
     if os.environ['CONFIG_MISSING_MOUNT'] == '1': service['volumes'] = service['volumes'][1:]
     print(json.dumps({'services':{'netbird-server':service}}))
 elif args[:2] == ['compose', '-f'] and 'ps' in args:
+    if (work/'up-called').exists():
+        if os.environ['VERIFY_FAULT'] == 'ps_error':
+            print(os.environ['SECRET'], file=sys.stderr)
+            sys.exit(1)
+        attempts = work/'verify-attempts'
+        n = int(attempts.read_text()) + 1 if attempts.exists() else 1
+        attempts.write_text(str(n))
+        if os.environ['VERIFY_FAULT'] == 'no_container' and (not os.environ['RECOVER'] or n == 1): sys.exit(0)
     print('container-server')
 elif args[:2] == ['compose', '-f'] and 'up' in args:
     (work / 'up-called').touch()
 elif args[:2] == ['inspect', '-f']:
     if args[-1] == 'container-server':
+        n = int((work/'verify-attempts').read_text()) if (work/'verify-attempts').exists() else 0
+        fault = os.environ['VERIFY_FAULT'] if (not os.environ['RECOVER'] or n == 1) else ''
+        if fault == 'inspect':
+            print(os.environ['SECRET'], file=sys.stderr)
+            sys.exit(1)
+        if fault == 'malformed_json':
+            print('{"Config":', os.environ['SECRET'])
+            sys.exit(0)
+        if fault == 'unexpected':
+            next(work.glob('.server-check.*/old-inspect.json')).unlink()
         if os.environ['OVERRIDE_WRITE_BLOCK'] == '1' and not (work/'up-called').exists():
             (work/'compose.upgrade.yml').mkdir()
             print(os.environ['SECRET'], file=sys.stderr)
-        print(json.dumps({'Config':{'Image':'netbirdio/netbird-server:' + ('0.84.0' if os.environ['IMAGE_OK']=='1' and (work/'up-called').exists() else '0.82.0')}, 'Mounts':[{'Type':'volume','Name':'fixture_netbird_data','Destination':'/var/lib/netbird'}, {'Type':'bind','Source':str(work/'config.yaml'),'Destination':'/etc/netbird/config.yaml'}] if os.environ['MOUNTS_OK']=='1' else [], 'State':{'Running':True,'Health':{'Status':'healthy' if os.environ['HEALTHY']=='1' else 'unhealthy'}}}))
+        print(json.dumps({'Config':{'Image':'netbirdio/netbird-server:' + ('0.84.0' if os.environ['IMAGE_OK']=='1' and fault != 'image' and (work/'up-called').exists() else '0.82.0')}, 'Mounts':[{'Type':'volume','Name':'fixture_netbird_data','Destination':'/var/lib/netbird'}, {'Type':'bind','Source':str(work/'config.yaml'),'Destination':'/etc/netbird/config.yaml'}] if os.environ['MOUNTS_OK']=='1' and fault != 'mount' else [], 'State':{'Running':fault != 'running','Health':{'Status':'healthy' if os.environ['HEALTHY']=='1' and fault != 'health' else 'unhealthy'}}}))
     else: sys.exit(1)
 else: sys.exit(1)
 ''')
     stub.chmod(0o755)
     diagnostic = tmp_path / 'state' / 'server-transition-stage'
     diagnostic.parent.mkdir()
-    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), CONFIG_DRIFT=str(int(config_drift)), CONFIG_MISSING_MOUNT=str(int(config_missing_mount)), DOCKER_FAIL=docker_fail, SECRET=secret, OVERRIDE_WRITE_BLOCK=str(int(override_write_block)), SERVER_HEALTH_ATTEMPTS='1')
+    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), CONFIG_DRIFT=str(int(config_drift)), CONFIG_MISSING_MOUNT=str(int(config_missing_mount)), DOCKER_FAIL=docker_fail, SECRET=secret, OVERRIDE_WRITE_BLOCK=str(int(override_write_block)), VERIFY_FAULT=verify_fault, RECOVER=str(int(recover)), SERVER_HEALTH_ATTEMPTS='2' if recover else '1')
     result = subprocess.run(['bash', str(SCRIPT), str(work), '0.82.0', '0.84.0', str(diagnostic)], env=env, capture_output=True, text=True, timeout=15)
     return result, log.read_text() if log.exists() else '', work
 
@@ -103,7 +121,7 @@ def test_failure_stages_are_fixed_and_independent(tmp_path):
         ('compose_after', {'docker_fail': 'compose.upgrade.yml config'}, 'compose_after'),
         ('config_invariant', {'config_drift': True}, 'config_invariant'),
         ('recreate', {'docker_fail': 'up -d'}, 'recreate'),
-        ('verify_health', {'healthy': False}, 'verify_health'),
+        ('verify_health', {'healthy': False}, 'verify_health_unhealthy'),
     )
     for name, options, expected in cases:
         location = tmp_path / name
@@ -136,3 +154,40 @@ def test_override_write_failure_after_inspect_is_not_reported_as_inspect_failure
     assert (work / 'compose.upgrade.yml').is_dir()
     assert (tmp_path / 'state' / 'server-transition-stage').read_text() == 'override_write\n'
     assert 'SYNTHETIC_DOCKER_SECRET' not in (tmp_path / 'state' / 'server-transition-stage').read_text()
+
+
+def test_last_health_attempt_reports_only_fixed_subreason(tmp_path):
+    for fault, expected in (
+        ('no_container', 'verify_health_no_container'),
+        ('inspect', 'verify_health_inspect_failed'),
+        ('image', 'verify_health_image_mismatch'),
+        ('mount', 'verify_health_mounts_changed'),
+        ('running', 'verify_health_not_running'),
+        ('health', 'verify_health_unhealthy'),
+        ('malformed_json', 'verify_health_malformed_json'),
+    ):
+        location = tmp_path / fault
+        location.mkdir()
+        result, _, work = run(location, verify_fault=fault, secret='SYNTHETIC_DOCKER_SECRET')
+        assert result.returncode != 0, fault
+        assert (location / 'state' / 'server-transition-stage').read_text() == expected + '\n', fault
+
+
+def test_unexpected_health_errors_keep_generic_checkpoint(tmp_path):
+    for fault in ('unexpected', 'ps_error'):
+        location = tmp_path / fault
+        location.mkdir()
+        result, _, _ = run(location, verify_fault=fault, secret='SYNTHETIC_DOCKER_SECRET')
+        assert result.returncode != 0, fault
+        assert (location / 'state' / 'server-transition-stage').read_text() == 'verify_health\n', fault
+
+
+def test_health_retry_recovers_and_leaves_no_diagnostic(tmp_path):
+    for fault in ('no_container', 'inspect', 'image', 'mount', 'running', 'health', 'malformed_json'):
+        location = tmp_path / fault
+        location.mkdir()
+        result, _, work = run(location, verify_fault=fault, recover=True,
+                              secret='SYNTHETIC_DOCKER_SECRET')
+        assert result.returncode == 0, (fault, result.stderr)
+        assert (work / 'verify-attempts').read_text() == '2', fault
+        assert not (location / 'state' / 'server-transition-stage').exists(), fault
