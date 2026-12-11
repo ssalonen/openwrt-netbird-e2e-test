@@ -103,8 +103,9 @@ calls.write_text(str(n))
 (Path(os.environ['WORK']) / 'curl-called').touch()
 if '--output' in args:
     payload = Path(os.environ['HEALTH_BODY_FILE']).read_bytes()
-    Path(args[args.index('--output') + 1]).write_bytes(payload[:4096])
-    if len(payload) > 4096:
+    cap = int(args[args.index('--max-filesize') + 1]) if '--max-filesize' in args else None
+    Path(args[args.index('--output') + 1]).write_bytes(payload[:cap] if cap is not None else payload)
+    if cap is not None and len(payload) > cap:
         print('503', end='')
         sys.exit(63)
 if os.environ['ENDPOINT'] in ('recover', 'recover_503', 'recover_error_200') and n > 1:
@@ -303,7 +304,8 @@ def test_503_body_classification_is_fixed_private_and_fail_closed(tmp_path):
         ('wrong_status', body(['rels']).replace(b'unhealthy', b'healthy'), 'verify_health_http_503'),
         ('wrong_listeners', body([42]), 'verify_health_http_503'),
         ('duplicate', body(['rels'])[:-1] + b',"listeners":[]}', 'verify_health_http_503'),
-        ('oversize', body(['rels']) + b' ' * 5000 + b'SYNTHETIC_BODY_SECRET', 'verify_health_http_503'),
+        ('oversize_chunked', body(['rels']) + b' ' * 5000 + b'SYNTHETIC_BODY_SECRET', 'verify_health_http_503'),
+        ('exact_limit', body(['rels']) + b' ' * (4096 - len(body(['rels']))), 'verify_health_503_selfdial'),
     )
     for name, response, expected in cases:
         location = tmp_path / name
@@ -314,6 +316,7 @@ def test_503_body_classification_is_fixed_private_and_fail_closed(tmp_path):
         stage = (location / 'state' / 'server-transition-stage').read_text().strip()
         assert stage == expected, name
         assert len(stage.encode()) <= 32
+        assert '--max-filesize 4096' in (location / 'curl.log').read_text(), name
         assert not list(work.glob('.server-check.*')), name
         host = tmp_path / ('host_' + name)
         host.mkdir()
@@ -327,6 +330,37 @@ def test_503_body_classification_is_fixed_private_and_fail_closed(tmp_path):
                        (location / 'state' / 'server-transition-stage').read_text()):
             assert 'SYNTHETIC_BODY_SECRET' not in output and 'SYNTHETIC_CURL_SECRET' not in output
             assert 'http://' not in output
+
+
+def test_503_timestamp_must_be_valid_rfc3339_not_just_nonempty(tmp_path):
+    timestamps = (
+        ('invalid_text', 'not-a-time', 'verify_health_http_503'),
+        ('invalid_month', '2026-13-11T12:00:00Z', 'verify_health_http_503'),
+        ('invalid_offset', '2026-12-11T12:00:00+25:00', 'verify_health_http_503'),
+        ('invalid_missing_timezone', '2026-12-11T12:00:00', 'verify_health_http_503'),
+        ('invalid_fraction', '2026-12-11T12:00:00.1234567890Z', 'verify_health_http_503'),
+        ('valid_z', '2026-12-11T12:00:00Z', 'verify_health_503_selfdial'),
+        ('valid_nano_zone', '2026-12-11T12:00:00.123456789+02:30', 'verify_health_503_selfdial'),
+        ('valid_negative_zone', '2026-12-11T12:00:00.1-05:00', 'verify_health_503_selfdial'),
+    )
+    for name, timestamp, expected in timestamps:
+        location = tmp_path / name
+        location.mkdir()
+        body = json.dumps({'status': 'unhealthy', 'timestamp': timestamp,
+                           'listeners': ['rels'], 'certificate_valid': False}).encode()
+        result, _, work = run(location, missing_health=True, endpoint='503', health_body=body)
+        assert result.returncode != 0, name
+        assert (location / 'state' / 'server-transition-stage').read_text() == expected + '\n', name
+        assert not list(work.glob('.server-check.*')), name
+
+
+def test_503_deep_json_falls_back_without_traceback(tmp_path):
+    body = b'[' * 1100 + b'0' + b']' * 1100
+    result, _, work = run(tmp_path, missing_health=True, endpoint='503', health_body=body)
+    assert result.returncode != 0
+    assert (tmp_path / 'state' / 'server-transition-stage').read_text() == 'verify_health_http_503\n'
+    assert 'Traceback' not in result.stderr + result.stdout
+    assert not list(work.glob('.server-check.*'))
 
 
 def test_503_body_retry_success_has_no_stage_or_private_body(tmp_path):

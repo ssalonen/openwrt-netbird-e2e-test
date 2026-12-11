@@ -183,8 +183,16 @@ PY
                         # Only a complete, exact upstream HealthStatus can refine 503.
                         if [[ -f "$tmp/health-body" ]] &&
                            [[ $(stat -c %s -- "$tmp/health-body" 2>/dev/null) -le 4096 ]]; then
-                            stage=$(python3 - "$tmp/health-body" <<'PY' || printf '%s' verify_health_http_503
-import json, sys
+                            stage=$(python3 - "$tmp/health-body" 2>/dev/null <<'PY' || printf '%s' verify_health_http_503
+import json, re, sys
+from datetime import datetime
+
+# Go's time.Time JSON encoding: RFC3339 with optional 1-9 fractional digits.
+# Parse calendar/time ranges without comparing against the current clock.
+RFC3339 = re.compile(
+    r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+    r'(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z'
+)
 
 def unique(pairs):
     obj = {}
@@ -203,9 +211,11 @@ try:
     if (type(value) is not dict or set(value) !=
             {'status', 'timestamp', 'listeners', 'certificate_valid'} or
             value['status'] != 'unhealthy' or
-            type(value['timestamp']) is not str or not value['timestamp'] or
+            type(value['timestamp']) is not str or
+            not RFC3339.fullmatch(value['timestamp']) or
             type(value['certificate_valid']) is not bool):
         raise ValueError('unexpected health schema')
+    datetime.fromisoformat(value['timestamp'].replace('Z', '+00:00'))
     listeners = value['listeners']
     if listeners is None or listeners == []:
         print('verify_health_503_no_listener')
@@ -214,7 +224,7 @@ try:
         print('verify_health_503_selfdial')
     else:
         raise ValueError('unexpected listeners')
-except (OSError, ValueError, TypeError, UnicodeError):
+except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
     print('verify_health_http_503')
 PY
 )
