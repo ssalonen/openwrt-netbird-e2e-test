@@ -88,11 +88,16 @@ PHASE_MARKERS = (
 )
 
 
+def lf_records(path):
+    # Ignore unterminated tails; strip at most one CR only when matching a record.
+    return Path(path).read_bytes().split(b'\n')[:-1]
+
+
 def observed_phases(path):
     observed = []
     versions = {}
-    for line in Path(path).read_text(errors='replace').splitlines():
-        line = line.rstrip('\r')
+    for record in lf_records(path):
+        line = record.removesuffix(b'\r').decode('ascii', errors='replace')
         if any(line.startswith(prefix) for prefix in ('E2E-BASELINE-VERSION:',
                                                       'E2E-CLIENT-VERSION:', 'E2E-GUEST-VERSION:')):
             if not re.fullmatch(r'(E2E-BASELINE-VERSION|E2E-CLIENT-VERSION|E2E-GUEST-VERSION): [0-9]+\.[0-9]+\.[0-9]+', line):
@@ -124,11 +129,19 @@ def verify_client_prefix(path, baseline, candidate):
     return 0
 
 
+def has_client_ready(path):
+    try:
+        return any(record.removesuffix(b'\r') == b'UPGRADE-CLIENT-PHASE-READY'
+                   for record in lf_records(path))
+    except OSError:
+        return False
+
+
 def has_fixed_failure(path):
     # Only LF-terminated records count; CR is allowed once, immediately before LF.
     # splitlines() would turn embedded CR/VT/FF or an unterminated tail into false evidence.
     try:
-        records = Path(path).read_bytes().split(b'\n')[:-1]
+        records = lf_records(path)
     except OSError:
         return False
     fixed = {marker.encode('ascii') for marker in FAILURES}
@@ -154,6 +167,8 @@ if __name__ == '__main__':
         sys.exit(verify_phases(sys.argv[2]))
     if len(sys.argv) == 5 and sys.argv[1] == '--verify-client-prefix':
         sys.exit(verify_client_prefix(*sys.argv[2:]))
+    if len(sys.argv) == 3 and sys.argv[1] == '--has-client-ready':
+        sys.exit(0 if has_client_ready(sys.argv[2]) else 1)
     if len(sys.argv) == 3 and sys.argv[1] == '--has-failure':
         sys.exit(0 if has_fixed_failure(sys.argv[2]) else 1)
     main(sys.argv[1])

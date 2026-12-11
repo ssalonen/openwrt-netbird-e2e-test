@@ -128,6 +128,41 @@ def test_fake_or_unterminated_client_ready_record_never_migrates(tmp_path):
                            'server_migration_reason': 'client_phase_timeout'}, name
 
 
+def test_contaminated_earlier_client_prefix_record_never_migrates(tmp_path):
+    # A valid ready record cannot compensate for a fake earlier proof record.
+    invalid = {
+        'prefixed_cr': b'garbage\rUPGRADE-BASELINE-P2P-PASS\r\n',
+        'double_cr': b'UPGRADE-BASELINE-P2P-PASS\r\r\n',
+        'embedded_vt': b'garbage\vUPGRADE-BASELINE-P2P-PASS\r\n',
+        'embedded_ff': b'garbage\fUPGRADE-BASELINE-P2P-PASS\r\n',
+        'nul': b'UPGRADE-BASELINE-P2P-\x00PASS\r\n',
+        'partial': b'UPGRADE-BASELINE-P2P-PASS',
+    }
+    for name, corrupted in invalid.items():
+        location = tmp_path / name
+        location.mkdir()
+        prefix = b'E2E-BASELINE-VERSION: 0.82.0\r\n'
+        suffix = ('\r\n'.join(CLIENT_PREFIX[2:]) + '\r\n').encode('ascii')
+        result, calls, state, partial = phase(location, transcript=prefix + corrupted + suffix)
+        assert result.returncode != 0, name
+        assert 'upgrade ' not in calls, name
+        assert not (state / 'config' / 'continue-server-upgrade').exists(), name
+        assert partial == {'version_upgrade': True, 'server_migration': False,
+                           'server_migration_reason': 'client_phase_invalid'}, name
+        assert 'garbage' not in result.stderr + result.stdout, name
+
+
+def test_nul_in_ready_record_is_not_a_preliminary_checkpoint(tmp_path):
+    prefix = ('\n'.join(CLIENT_PREFIX[:-1]) + '\n').encode('ascii')
+    result, calls, state, partial = phase(tmp_path,
+        transcript=prefix + b'UPGRADE-CLIENT-PHASE-\x00READY\n', serial_pid=str(os.getpid()))
+    assert result.returncode != 0
+    assert 'upgrade ' not in calls
+    assert not (state / 'config' / 'continue-server-upgrade').exists()
+    assert partial == {'version_upgrade': True, 'server_migration': False,
+                       'server_migration_reason': 'client_phase_timeout'}
+
+
 def test_missing_marker_never_migrates_or_resumes(tmp_path):
     # A live collector with no ready marker is an exhausted wait, not an exit.
     result, calls, state, partial = phase(tmp_path, marker=False, serial_pid=str(os.getpid()))

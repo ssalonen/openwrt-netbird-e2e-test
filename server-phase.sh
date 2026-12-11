@@ -44,18 +44,10 @@ if [[ "$phase_mode" == final ]]; then
     printf '%s\n' "$reference_version"
     exit 0
 fi
-client_ready_record() {
-    local line
-    # read succeeds only for LF-terminated records; one trailing CR is permitted.
-    while IFS= read -r line; do
-        [[ "$line" == UPGRADE-CLIENT-PHASE-READY || "$line" == $'UPGRADE-CLIENT-PHASE-READY\r' ]] && return 0
-    done < "$state/console.log"
-    return 1
-}
 ready=0
 serial_exited=0
 for ((i=0; i<${SERVER_PHASE_ATTEMPTS:-240}; i++)); do
-    if client_ready_record 2>/dev/null; then ready=1; break; fi
+    if python3 "$root/guest-failure.py" --has-client-ready "$state/console.log" >/dev/null 2>&1; then ready=1; break; fi
     if [[ -n ${SERVER_SERIAL_PID:-} ]] && ! kill -0 "$SERVER_SERIAL_PID" 2>/dev/null; then serial_exited=1; break; fi
     sleep 2
 done
