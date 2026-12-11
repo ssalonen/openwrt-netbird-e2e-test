@@ -143,7 +143,14 @@ image_version=$pkg_version image_release=$pkg_release
 if [[ "$version_upgrade" == true || -n "$base_packages_ref" ]]; then
   image_version=$base_version image_release=$base_release
 fi
-image_packages="netbird=$image_version-r$image_release wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio"
+# Snapshot ImageBuilder resets version constraints per token; stable 25.12
+# propagates a pinned token's version to every subsequent default package.
+# Stable uses an unversioned request and rejects a different installed version.
+if [[ "$release" == snapshot ]]; then
+  image_packages="netbird=$image_version-r$image_release wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio"
+else
+  image_packages='netbird wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio'
+fi
 if [[ "$version_upgrade" == true ]]; then image_packages+=' jsonfilter'; fi
 image_args=(
   image
@@ -155,9 +162,11 @@ image_args=(
 if [[ "$version_upgrade" == true ]]; then image_args+=(ROOTFS_PARTSIZE=512)
 elif [[ -n "$base_packages_ref" ]]; then image_args+=(ROOTFS_PARTSIZE=256); fi
 make -C "$ib" "${image_args[@]}"
-# tmp/image_manifest is generated from the installed APK database by ImageBuilder.
-# Reject a stale/missing/wrong package before publishing the image or provenance.
-python3 "$root/verify-image-manifest.py" "$ib/tmp/image_manifest" "$image_version" "$image_release"
+# Both snapshot and stable keep the installed APK DB under TARGET_DIR. Ask the
+# checksum-verified ImageBuilder for that root; stable has no image_manifest.
+target_dir=$(make -C "$ib" --no-print-directory -s \
+  --eval='print-target-dir:;@printf "%s\n" "$(TARGET_DIR)"' print-target-dir)
+python3 "$root/verify-image-inventory.py" "$ib" "$target_dir" "$image_version" "$image_release"
 image=$(find "$ib/bin/targets" -type f -name "$pattern" -print -quit)
 test -s "$image"
 cp "$image" "$output/guest.img.gz"
