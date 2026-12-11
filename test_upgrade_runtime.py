@@ -391,6 +391,29 @@ class PackageInventoryTests(unittest.TestCase):
 
 
 class GuestFailureDiagnosticsTests(unittest.TestCase):
+    def test_guest_failure_classifier_requires_lf_terminated_exact_record(self):
+        marker = b'FAIL: candidate APK unavailable'
+        cases = (
+            (b'secret=SyntheticNeverShow\n' + marker + b'\n', True),
+            (b'secret=SyntheticNeverShow\r\n' + marker + b'\r\n', True),
+            (b'secret=SyntheticNeverShow\r' + marker + b'\n', False),
+            (b'secret=SyntheticNeverShow\v' + marker + b'\n', False),
+            (b'secret=SyntheticNeverShow\f' + marker + b'\n', False),
+            (marker + b'\r\r\n', False),
+            (marker + b'\r', False),
+            (marker, False),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            for content, expected in cases:
+                with self.subTest(content=content):
+                    log.write_bytes(content)
+                    result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'),
+                                             '--has-failure', str(log)],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, expected)
+                    self.assertEqual(result.stdout + result.stderr, '')
+
     def test_unknown_phase_fallback_is_neutral_and_secret_free(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / 'console.log'

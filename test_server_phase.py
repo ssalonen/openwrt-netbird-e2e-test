@@ -21,7 +21,10 @@ def phase(tmp_path, *, marker=True, transcript=None, changed=False, upgrade_ok=T
     state = tmp_path / 'state'
     (state / 'config').mkdir(parents=True)
     lines = transcript if transcript is not None else (CLIENT_PREFIX if marker else ())
-    (state / 'console.log').write_text('\n'.join(lines) + '\n')
+    if isinstance(lines, bytes):
+        (state / 'console.log').write_bytes(lines)
+    else:
+        (state / 'console.log').write_text('\n'.join(lines) + '\n')
     (state / 'baseline-peer-id').write_text('guest-id')
     binpath = tmp_path / 'bin'
     binpath.mkdir()
@@ -122,6 +125,11 @@ def test_exited_collector_without_fixed_guest_failure_is_unknown_not_guest_failu
         'collector_deadline': ('UPGRADE-P2P-PASS', 'FAIL: arbitrary secret=SyntheticNeverShow'),
         'partial_marker': ('FAIL: P2P target-peer transport or upgrade-p2p-nonce',),
         'embedded_marker': ('secret=SyntheticNeverShow FAIL: candidate APK unavailable',),
+        'embedded_cr': ('secret=SyntheticNeverShow\rFAIL: candidate APK unavailable',),
+        'embedded_vt': ('secret=SyntheticNeverShow\vFAIL: candidate APK unavailable',),
+        'embedded_ff': ('secret=SyntheticNeverShow\fFAIL: candidate APK unavailable',),
+        'double_cr': ('FAIL: candidate APK unavailable\r\r',),
+        'unterminated': b'FAIL: candidate APK unavailable',
     }.items():
         location = tmp_path / name
         location.mkdir()

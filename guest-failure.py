@@ -125,11 +125,14 @@ def verify_client_prefix(path, baseline, candidate):
 
 
 def has_fixed_failure(path):
-    # Exact complete lines only: untrusted console text must not certify a guest failure.
+    # Only LF-terminated records count; CR is allowed once, immediately before LF.
+    # splitlines() would turn embedded CR/VT/FF or an unterminated tail into false evidence.
     try:
-        return any(line.rstrip('\r') in FAILURES for line in Path(path).read_text(errors='replace').splitlines())
+        records = Path(path).read_bytes().split(b'\n')[:-1]
     except OSError:
         return False
+    fixed = {marker.encode('ascii') for marker in FAILURES}
+    return any(record.removesuffix(b'\r') in fixed for record in records)
 
 
 def main(path):
