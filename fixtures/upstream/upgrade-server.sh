@@ -72,11 +72,14 @@ for ((i=0; i<${SERVER_HEALTH_ATTEMPTS:-60}; i++)); do
     elif ! docker inspect -f '{{json .}}' "$(<"$tmp/new-container")" > "$tmp/new-inspect.json" 2>/dev/null; then
         stage=verify_health_inspect_failed
     else
-        if python3 - "$tmp/old-inspect.json" "$tmp/new-inspect.json" "$new" "$work/config.yaml" > "$tmp/health-target" 2>/dev/null <<'PY'
+        if python3 - "$tmp/old-inspect.json" "$tmp/new-inspect.json" "$new" "$work/config.yaml" "$tmp/new-container" > "$tmp/health-target" 2>/dev/null <<'PY'
 import ipaddress, json, re, sys
 try:
     old, new = (json.load(open(p)) for p in sys.argv[1:3])
-    version, config = sys.argv[3:]
+    version, config, ps_file = sys.argv[3:]
+    ps_id = open(ps_file).read().strip()
+    if not re.fullmatch(r'[0-9a-f]{64}', ps_id) or new['Id'] != ps_id:
+        sys.exit(18)
     if new['Config']['Image'] != 'netbirdio/netbird-server:' + version:
         sys.exit(11)
     def mounts(container):
@@ -110,26 +113,30 @@ try:
         sys.exit(17)
     attachment = next(iter(networks.values()))
     network_id = attachment['NetworkID']
-    if not re.fullmatch(r'[0-9a-f]{64}', network_id):
-        sys.exit(17)
+    endpoint_id = attachment['EndpointID']
+    if not re.fullmatch(r'[0-9a-f]{64}', network_id) or not re.fullmatch(r'[0-9a-f]{64}', endpoint_id):
+        sys.exit(18)
     ip = ipaddress.IPv4Address(attachment['IPAddress'])
     if not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
         sys.exit(17)
-    print(ip, addresses[0], network_id)
+    print(ip, addresses[0], network_id, ps_id, endpoint_id)
 except (ValueError, KeyError, TypeError, AttributeError, IndexError):
     sys.exit(17)
 PY
         then
-            read -r health_ip health_port network_id < "$tmp/health-target"
+            read -r health_ip health_port network_id container_id endpoint_id < "$tmp/health-target"
             if ! docker network inspect -f '{{json .}}' "$network_id" > "$tmp/network.json" 2>/dev/null; then
                 stage=verify_health_inspect_failed
-            elif ! python3 - "$tmp/network.json" "$network_id" "$health_ip" 2>/dev/null <<'PY'
+            elif ! python3 - "$tmp/network.json" "$network_id" "$health_ip" "$container_id" "$endpoint_id" 2>/dev/null <<'PY'
 import ipaddress, json, sys
 try:
     network = json.load(open(sys.argv[1]))
     ip = ipaddress.IPv4Address(sys.argv[3])
+    endpoint = network['Containers'][sys.argv[4]]
+    assigned = ipaddress.IPv4Interface(endpoint['IPv4Address'])
     if (network['Id'] != sys.argv[2] or network['Driver'] != 'bridge' or
-            not any(ip in ipaddress.IPv4Network(entry['Subnet'])
+            endpoint['EndpointID'] != sys.argv[5] or assigned.ip != ip or
+            not any(assigned.network == ipaddress.IPv4Network(entry['Subnet'])
                     for entry in network['IPAM']['Config'])):
         sys.exit(1)
 except (ValueError, KeyError, TypeError, IndexError):
@@ -140,15 +147,36 @@ PY
             else
                 # No host publication: query the validated new container's bridge IP.
                 # Never include response body, URL or curl diagnostics in output.
-                if health_code=$(curl --silent --noproxy '*' --connect-timeout 2 --max-time 3 \
+                stage=verify_health_http_unhealthy
+                if health_code=$(curl -q --silent --noproxy '*' --connect-timeout 2 --max-time 3 \
                     --output /dev/null --write-out '%{http_code}' \
                     "http://${health_ip}:${health_port}/health" 2>/dev/null); then
                     if [[ "$health_code" == 200 ]]; then
-                        echo 'Server migration verified (image, live health, mounts)'
-                        exit 0
+                        # Recheck ownership and running state after the HTTP round trip.
+                        if ! docker "${full[@]}" ps -q netbird-server > "$tmp/post-container" 2>/dev/null ||
+                           ! docker inspect -f '{{json .}}' "$container_id" > "$tmp/post-inspect.json" 2>/dev/null; then
+                            stage=verify_health_inspect_failed
+                        elif python3 - "$tmp/new-container" "$tmp/post-container" "$tmp/new-inspect.json" "$tmp/post-inspect.json" 2>/dev/null <<'PY'
+import json, sys
+try:
+    before_ps, after_ps = (open(p).read().strip() for p in sys.argv[1:3])
+    before, after = (json.load(open(p)) for p in sys.argv[3:5])
+    if (before_ps != after_ps or after['Id'] != before_ps or
+            not after['State']['Running'] or
+            (after['State'].get('Health') is not None and after['State']['Health']['Status'] != 'healthy') or
+            any(before[k] != after[k] for k in ('Config', 'Mounts', 'NetworkSettings'))):
+        sys.exit(1)
+except (ValueError, KeyError, TypeError, IndexError):
+    sys.exit(1)
+PY
+                        then
+                            echo 'Server migration verified (image, live health, mounts)'
+                            exit 0
+                        else
+                            stage=verify_health_network_invalid
+                        fi
                     fi
                 fi
-                stage=verify_health_http_unhealthy
             fi
         else
             case $? in
@@ -157,6 +185,7 @@ PY
                 13) stage=verify_health_not_running ;;
                 14) stage=verify_health_unhealthy ;;
                 17) stage=verify_health_malformed_json ;;
+                18) stage=verify_health_network_invalid ;;
             esac
         fi
     fi
