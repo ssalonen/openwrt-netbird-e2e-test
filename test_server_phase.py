@@ -98,6 +98,36 @@ def test_client_marker_gates_server_migration_and_reference_continuity(tmp_path)
     assert partial is None
 
 
+def test_crlf_client_ready_record_releases_server_only_after_valid_prefix(tmp_path):
+    # The hosted QEMU console uses CRLF for every complete marker record.
+    transcript = ('\r\n'.join(CLIENT_PREFIX) + '\r\n').encode('ascii')
+    result, calls, state, partial = phase(tmp_path, transcript=transcript)
+    assert result.returncode == 0, result.stderr
+    assert calls.index('reference-peer-id') < calls.index('upgrade ')
+    assert (state / 'config' / 'continue-server-upgrade').exists()
+    assert partial is None
+
+
+def test_fake_or_unterminated_client_ready_record_never_migrates(tmp_path):
+    prefix = ('\n'.join(CLIENT_PREFIX[:-1]) + '\n').encode('ascii')
+    invalid = {
+        'prefixed': b'noise UPGRADE-CLIENT-PHASE-READY\n',
+        'embedded_cr': b'noise\rUPGRADE-CLIENT-PHASE-READY\n',
+        'double_cr': b'UPGRADE-CLIENT-PHASE-READY\r\r\n',
+        'unterminated': b'UPGRADE-CLIENT-PHASE-READY',
+    }
+    for name, suffix in invalid.items():
+        location = tmp_path / name
+        location.mkdir()
+        result, calls, state, partial = phase(location, transcript=prefix + suffix,
+                                              serial_pid=str(os.getpid()))
+        assert result.returncode != 0, name
+        assert 'upgrade ' not in calls, name
+        assert not (state / 'config' / 'continue-server-upgrade').exists(), name
+        assert partial == {'version_upgrade': True, 'server_migration': False,
+                           'server_migration_reason': 'client_phase_timeout'}, name
+
+
 def test_missing_marker_never_migrates_or_resumes(tmp_path):
     # A live collector with no ready marker is an exhausted wait, not an exit.
     result, calls, state, partial = phase(tmp_path, marker=False, serial_pid=str(os.getpid()))
