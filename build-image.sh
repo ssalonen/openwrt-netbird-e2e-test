@@ -138,7 +138,12 @@ fi
 cp "$ib/repositories" "$ib/repositories.upstream"
 { printf 'file://%s/packages.adb\n' "$repo_dir"; cat "$ib/repositories.upstream"; } > "$ib/repositories"
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-image_packages='netbird wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio'
+# Select the package built above, not a newer NetBird from the upstream feed.
+image_version=$pkg_version image_release=$pkg_release
+if [[ "$version_upgrade" == true || -n "$base_packages_ref" ]]; then
+  image_version=$base_version image_release=$base_release
+fi
+image_packages="netbird=$image_version-r$image_release wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio"
 if [[ "$version_upgrade" == true ]]; then image_packages+=' jsonfilter'; fi
 image_args=(
   image
@@ -150,6 +155,9 @@ image_args=(
 if [[ "$version_upgrade" == true ]]; then image_args+=(ROOTFS_PARTSIZE=512)
 elif [[ -n "$base_packages_ref" ]]; then image_args+=(ROOTFS_PARTSIZE=256); fi
 make -C "$ib" "${image_args[@]}"
+# tmp/image_manifest is generated from the installed APK database by ImageBuilder.
+# Reject a stale/missing/wrong package before publishing the image or provenance.
+python3 "$root/verify-image-manifest.py" "$ib/tmp/image_manifest" "$image_version" "$image_release"
 image=$(find "$ib/bin/targets" -type f -name "$pattern" -print -quit)
 test -s "$image"
 cp "$image" "$output/guest.img.gz"
