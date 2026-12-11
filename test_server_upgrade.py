@@ -12,7 +12,7 @@ def run(tmp_path, *, owner=True, healthy=True, image=True, mounts=True,
         override_write_block=False, verify_fault='', recover=False,
         missing_health=False, endpoint='200', bridge_ip='172.19.0.3',
         health_address=':9000', network_driver='bridge', binding_fault='',
-        post_curl_fault=''):
+        post_curl_fault='', health_body=b''):
     work = tmp_path / 'nbfixture-test'
     work.mkdir()
     (work / 'owner-marker').write_text(str(work) if owner else 'different')
@@ -101,6 +101,12 @@ calls = Path(os.environ['WORK']) / 'curl-attempts'
 n = int(calls.read_text()) + 1 if calls.exists() else 1
 calls.write_text(str(n))
 (Path(os.environ['WORK']) / 'curl-called').touch()
+if '--output' in args:
+    payload = Path(os.environ['HEALTH_BODY_FILE']).read_bytes()
+    Path(args[args.index('--output') + 1]).write_bytes(payload[:4096])
+    if len(payload) > 4096:
+        print('503', end='')
+        sys.exit(63)
 if os.environ['ENDPOINT'] in ('recover', 'recover_503', 'recover_error_200') and n > 1:
     (Path(os.environ['WORK']) / 'post-check-pending').touch()
     print('200', end='')
@@ -123,8 +129,10 @@ else:
 ''')
     curl_stub.chmod(0o755)
     diagnostic = tmp_path / 'state' / 'server-transition-stage'
+    body_file = tmp_path / 'health-fixture'
+    body_file.write_bytes(health_body)
     diagnostic.parent.mkdir()
-    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), CURL_LOG=str(curl_log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), CONFIG_DRIFT=str(int(config_drift)), CONFIG_MISSING_MOUNT=str(int(config_missing_mount)), DOCKER_FAIL=docker_fail, SECRET=secret, OVERRIDE_WRITE_BLOCK=str(int(override_write_block)), VERIFY_FAULT=verify_fault, RECOVER=str(int(recover)), MISSING_HEALTH=str(int(missing_health)), ENDPOINT=endpoint, BRIDGE_IP=bridge_ip, NETWORK_DRIVER=network_driver, BINDING_FAULT=binding_fault, POST_CURL_FAULT=post_curl_fault, SERVER_HEALTH_ATTEMPTS='2' if recover else '1')
+    env = dict(os.environ, PATH=f'{bindir}:{os.environ["PATH"]}', DOCKER_LOG=str(log), CURL_LOG=str(curl_log), WORK=str(work), HEALTHY=str(int(healthy)), IMAGE_OK=str(int(image)), MOUNTS_OK=str(int(mounts)), CONFIG_DRIFT=str(int(config_drift)), CONFIG_MISSING_MOUNT=str(int(config_missing_mount)), DOCKER_FAIL=docker_fail, SECRET=secret, OVERRIDE_WRITE_BLOCK=str(int(override_write_block)), VERIFY_FAULT=verify_fault, RECOVER=str(int(recover)), MISSING_HEALTH=str(int(missing_health)), ENDPOINT=endpoint, BRIDGE_IP=bridge_ip, NETWORK_DRIVER=network_driver, BINDING_FAULT=binding_fault, POST_CURL_FAULT=post_curl_fault, HEALTH_BODY_FILE=str(body_file), SERVER_HEALTH_ATTEMPTS='2' if recover else '1')
     result = subprocess.run(['bash', str(SCRIPT), str(work), '0.82.0', '0.84.0', str(diagnostic)], env=env, capture_output=True, text=True, timeout=15)
     return result, log.read_text() if log.exists() else '', work
 
@@ -275,6 +283,60 @@ def test_real_upgrade_http_subreasons_cross_host_allowlist_without_secret(tmp_pa
         assert partial == {'version_upgrade': True, 'server_migration': False,
                            'server_migration_reason': 'server_transition_failed'}
         assert 'SYNTHETIC_CURL_SECRET' not in host_result.stdout + host_result.stderr
+
+
+def test_503_body_classification_is_fixed_private_and_fail_closed(tmp_path):
+    from test_server_phase import phase
+
+    def body(listeners, **extra):
+        return json.dumps(dict(status='unhealthy', timestamp='2026-12-11T12:00:00Z',
+                               listeners=listeners, certificate_valid=False,
+                               **extra)).encode()
+
+    cases = (
+        ('nil_listeners', body(None), 'verify_health_503_no_listener'),
+        ('empty_listeners', body([]), 'verify_health_503_no_listener'),
+        ('selfdial', body(['rels']), 'verify_health_503_selfdial'),
+        ('selfdial_certificate_false', body(['rel']), 'verify_health_503_selfdial'),
+        ('malformed', b'{"status":"unhealthy","secret":"SYNTHETIC_BODY_SECRET"', 'verify_health_http_503'),
+        ('unexpected', body(['rels'], secret='SYNTHETIC_BODY_SECRET'), 'verify_health_http_503'),
+        ('wrong_status', body(['rels']).replace(b'unhealthy', b'healthy'), 'verify_health_http_503'),
+        ('wrong_listeners', body([42]), 'verify_health_http_503'),
+        ('duplicate', body(['rels'])[:-1] + b',"listeners":[]}', 'verify_health_http_503'),
+        ('oversize', body(['rels']) + b' ' * 5000 + b'SYNTHETIC_BODY_SECRET', 'verify_health_http_503'),
+    )
+    for name, response, expected in cases:
+        location = tmp_path / name
+        location.mkdir()
+        result, _, work = run(location, missing_health=True, endpoint='503', health_body=response,
+                              secret='SYNTHETIC_CURL_SECRET')
+        assert result.returncode != 0, name
+        stage = (location / 'state' / 'server-transition-stage').read_text().strip()
+        assert stage == expected, name
+        assert len(stage.encode()) <= 32
+        assert not list(work.glob('.server-check.*')), name
+        host = tmp_path / ('host_' + name)
+        host.mkdir()
+        host_result, _, state, partial = phase(host, upgrade_ok=False, stage_code=stage)
+        assert host_result.returncode != 0
+        assert host_result.stderr.strip() == f'server migration failed: server_transition_failed (stage: {expected})'
+        assert not (state / 'config' / 'continue-server-upgrade').exists()
+        assert partial == {'version_upgrade': True, 'server_migration': False,
+                           'server_migration_reason': 'server_transition_failed'}
+        for output in (result.stdout, result.stderr, host_result.stdout, host_result.stderr,
+                       (location / 'state' / 'server-transition-stage').read_text()):
+            assert 'SYNTHETIC_BODY_SECRET' not in output and 'SYNTHETIC_CURL_SECRET' not in output
+            assert 'http://' not in output
+
+
+def test_503_body_retry_success_has_no_stage_or_private_body(tmp_path):
+    response = b'{"status":"unhealthy","timestamp":"2026-12-11T12:00:00Z","listeners":["rels"],"certificate_valid":false}'
+    result, _, work = run(tmp_path, missing_health=True, endpoint='recover_503',
+                          recover=True, health_body=response)
+    assert result.returncode == 0, result.stderr
+    assert (work / 'curl-attempts').read_text() == '2'
+    assert not (tmp_path / 'state' / 'server-transition-stage').exists()
+    assert not list(work.glob('.server-check.*'))
 
 
 def test_refuses_unowned_fixture_before_docker(tmp_path):

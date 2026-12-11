@@ -148,8 +148,11 @@ PY
                 # No host publication: query the validated new container's bridge IP.
                 # Never include response body, URL or curl diagnostics in output.
                 stage=verify_health_http_curl_failed
+                # Private 4 KiB ceiling, including responses without Content-Length.
+                # The per-attempt file is under the EXIT-trapped 0700 directory.
+                rm -f -- "$tmp/health-body"
                 if health_code=$(curl -q --silent --noproxy '*' --connect-timeout 2 --max-time 3 \
-                    --output /dev/null --write-out '%{http_code}' \
+                    --max-filesize 4096 --output "$tmp/health-body" --write-out '%{http_code}' \
                     "http://${health_ip}:${health_port}/health" 2>/dev/null); then
                     if [[ "$health_code" == 200 ]]; then
                         # Recheck ownership and running state after the HTTP round trip.
@@ -177,8 +180,52 @@ PY
                         fi
                     elif [[ "$health_code" == 503 ]]; then
                         stage=verify_health_http_503
+                        # Only a complete, exact upstream HealthStatus can refine 503.
+                        if [[ -f "$tmp/health-body" ]] &&
+                           [[ $(stat -c %s -- "$tmp/health-body" 2>/dev/null) -le 4096 ]]; then
+                            stage=$(python3 - "$tmp/health-body" <<'PY' || printf '%s' verify_health_http_503
+import json, sys
+
+def unique(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError('duplicate key')
+        obj[key] = value
+    return obj
+
+try:
+    with open(sys.argv[1], 'rb') as f:
+        body = f.read(4097)
+    if not body or len(body) > 4096:
+        raise ValueError('invalid length')
+    value = json.loads(body, object_pairs_hook=unique)
+    if (type(value) is not dict or set(value) !=
+            {'status', 'timestamp', 'listeners', 'certificate_valid'} or
+            value['status'] != 'unhealthy' or
+            type(value['timestamp']) is not str or not value['timestamp'] or
+            type(value['certificate_valid']) is not bool):
+        raise ValueError('unexpected health schema')
+    listeners = value['listeners']
+    if listeners is None or listeners == []:
+        print('verify_health_503_no_listener')
+    elif (type(listeners) is list and all(type(item) is str and item
+                                         for item in listeners)):
+        print('verify_health_503_selfdial')
+    else:
+        raise ValueError('unexpected listeners')
+except (OSError, ValueError, TypeError, UnicodeError):
+    print('verify_health_http_503')
+PY
+)
+                        fi
                     else
                         stage=verify_health_http_status
+                    fi
+                else
+                    curl_status=$?
+                    if [[ $curl_status -eq 63 && "$health_code" == 503 ]]; then
+                        stage=verify_health_http_503
                     fi
                 fi
             fi
