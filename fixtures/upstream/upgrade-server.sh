@@ -147,7 +147,7 @@ PY
             else
                 # No host publication: query the validated new container's bridge IP.
                 # Never include response body, URL or curl diagnostics in output.
-                stage=verify_health_http_unhealthy
+                stage=verify_health_http_curl_failed
                 if health_code=$(curl -q --silent --noproxy '*' --connect-timeout 2 --max-time 3 \
                     --output /dev/null --write-out '%{http_code}' \
                     "http://${health_ip}:${health_port}/health" 2>/dev/null); then
@@ -175,6 +175,10 @@ PY
                         else
                             stage=verify_health_network_invalid
                         fi
+                    elif [[ "$health_code" == 503 ]]; then
+                        stage=verify_health_http_503
+                    else
+                        stage=verify_health_http_status
                     fi
                 fi
             fi

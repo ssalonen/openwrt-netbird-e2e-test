@@ -101,9 +101,16 @@ calls = Path(os.environ['WORK']) / 'curl-attempts'
 n = int(calls.read_text()) + 1 if calls.exists() else 1
 calls.write_text(str(n))
 (Path(os.environ['WORK']) / 'curl-called').touch()
-if os.environ['ENDPOINT'] == 'recover' and n > 1:
+if os.environ['ENDPOINT'] in ('recover', 'recover_503', 'recover_error_200') and n > 1:
     (Path(os.environ['WORK']) / 'post-check-pending').touch()
     print('200', end='')
+elif os.environ['ENDPOINT'] == 'recover_503':
+    print('503', end='')
+elif os.environ['ENDPOINT'] == 'recover_error_200':
+    print('200', end='')
+    sys.exit(7)
+elif os.environ['ENDPOINT'] == '503_then_404':
+    print('503' if n == 1 else '404', end='')
 elif os.environ['ENDPOINT'] == 'error':
     print(os.environ['SECRET'], file=sys.stderr)
     sys.exit(7)
@@ -186,14 +193,19 @@ def test_post_curl_container_swap_or_stop_cannot_release(tmp_path):
 
 
 def test_missing_health_rejects_unhealthy_or_unreachable_endpoint(tmp_path):
-    for endpoint in ('503', 'error', 'error_200'):
+    for endpoint, expected in (('503', 'verify_health_http_503'),
+                               ('404', 'verify_health_http_status'),
+                               ('error', 'verify_health_http_curl_failed'),
+                               ('error_200', 'verify_health_http_curl_failed')):
         location = tmp_path / endpoint
         location.mkdir()
         result, _, _ = run(location, missing_health=True, endpoint=endpoint,
                            secret='SYNTHETIC_CURL_SECRET')
         assert result.returncode != 0
-        assert (location / 'state' / 'server-transition-stage').read_text() == 'verify_health_http_unhealthy\n'
+        assert (location / 'state' / 'server-transition-stage').read_text() == expected + '\n'
         assert 'SYNTHETIC_CURL_SECRET' not in result.stderr + result.stdout
+        assert 'SYNTHETIC_CURL_SECRET' not in (location / 'state' / 'server-transition-stage').read_text()
+        assert len(expected.encode()) <= 32
 
 
 def test_unhealthy_docker_health_rejects_even_when_endpoint_returns_200(tmp_path):
@@ -206,7 +218,7 @@ def test_unhealthy_docker_health_rejects_even_when_endpoint_returns_200(tmp_path
 def test_healthy_docker_health_does_not_replace_live_http_check(tmp_path):
     result, _, _ = run(tmp_path, endpoint='503')
     assert result.returncode != 0
-    assert (tmp_path / 'state' / 'server-transition-stage').read_text() == 'verify_health_http_unhealthy\n'
+    assert (tmp_path / 'state' / 'server-transition-stage').read_text() == 'verify_health_http_503\n'
 
 
 def test_invalid_bridge_ip_or_configured_port_rejected_without_curl(tmp_path):
@@ -224,9 +236,45 @@ def test_invalid_bridge_ip_or_configured_port_rejected_without_curl(tmp_path):
 
 
 def test_endpoint_recovers_on_retry(tmp_path):
-    result, _, work = run(tmp_path, missing_health=True, endpoint='recover', recover=True)
-    assert result.returncode == 0, result.stderr
+    for endpoint in ('recover_503', 'recover_error_200'):
+        location = tmp_path / endpoint
+        location.mkdir()
+        result, _, work = run(location, missing_health=True, endpoint=endpoint, recover=True)
+        assert result.returncode == 0, result.stderr
+        assert (work / 'curl-attempts').read_text() == '2'
+        assert not (location / 'state' / 'server-transition-stage').exists()
+
+
+def test_exhausted_http_retries_report_only_final_attempt(tmp_path):
+    result, _, work = run(tmp_path, missing_health=True, endpoint='503_then_404',
+                          recover=True)
+    assert result.returncode != 0
     assert (work / 'curl-attempts').read_text() == '2'
+    assert (tmp_path / 'state' / 'server-transition-stage').read_text() == 'verify_health_http_status\n'
+
+
+def test_real_upgrade_http_subreasons_cross_host_allowlist_without_secret(tmp_path):
+    from test_server_phase import phase
+
+    for endpoint, expected in (('error_200', 'verify_health_http_curl_failed'),
+                               ('503', 'verify_health_http_503'),
+                               ('418', 'verify_health_http_status')):
+        location = tmp_path / endpoint
+        location.mkdir()
+        result, _, _ = run(location, missing_health=True, endpoint=endpoint,
+                           secret='SYNTHETIC_CURL_SECRET')
+        assert result.returncode != 0
+        stage = (location / 'state' / 'server-transition-stage').read_text().strip()
+        assert stage == expected
+        host = tmp_path / ('host_' + endpoint)
+        host.mkdir()
+        host_result, _, state, partial = phase(host, upgrade_ok=False, stage_code=stage)
+        assert host_result.returncode != 0
+        assert host_result.stderr.strip() == f'server migration failed: server_transition_failed (stage: {expected})'
+        assert not (state / 'config' / 'continue-server-upgrade').exists()
+        assert partial == {'version_upgrade': True, 'server_migration': False,
+                           'server_migration_reason': 'server_transition_failed'}
+        assert 'SYNTHETIC_CURL_SECRET' not in host_result.stdout + host_result.stderr
 
 
 def test_refuses_unowned_fixture_before_docker(tmp_path):
