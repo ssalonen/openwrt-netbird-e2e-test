@@ -124,6 +124,14 @@ def verify_client_prefix(path, baseline, candidate):
     return 0
 
 
+def has_fixed_failure(path):
+    # Exact complete lines only: untrusted console text must not certify a guest failure.
+    try:
+        return any(line.rstrip('\r') in FAILURES for line in Path(path).read_text(errors='replace').splitlines())
+    except OSError:
+        return False
+
+
 def main(path):
     lines = Path(path).read_text(errors='replace').splitlines()
     markers = STAGES | FAILURES | {'E2E-FETCH-DIAG: ' + reason for reason in FETCH_REASONS}
@@ -135,7 +143,7 @@ def main(path):
     for line in safe[-8:]:
         print(line)
     if not safe:
-        print('guest baseline failed without a recognized safe marker')
+        print('guest failed without a recognized safe marker')
 
 
 if __name__ == '__main__':
@@ -143,4 +151,6 @@ if __name__ == '__main__':
         sys.exit(verify_phases(sys.argv[2]))
     if len(sys.argv) == 5 and sys.argv[1] == '--verify-client-prefix':
         sys.exit(verify_client_prefix(*sys.argv[2:]))
+    if len(sys.argv) == 3 and sys.argv[1] == '--has-failure':
+        sys.exit(0 if has_fixed_failure(sys.argv[2]) else 1)
     main(sys.argv[1])

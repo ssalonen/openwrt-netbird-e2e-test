@@ -391,6 +391,16 @@ class PackageInventoryTests(unittest.TestCase):
 
 
 class GuestFailureDiagnosticsTests(unittest.TestCase):
+    def test_unknown_phase_fallback_is_neutral_and_secret_free(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            log.write_text('secret=SyntheticNeverShow\nFAIL: arbitrary secret=SyntheticNeverShow\n')
+            result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout.strip(), 'guest failed without a recognized safe marker')
+            self.assertNotIn('SyntheticNeverShow', result.stdout + result.stderr)
+
     def test_intermediate_client_checkpoints_are_reported_without_untrusted_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / 'console.log'

@@ -96,20 +96,42 @@ def test_client_marker_gates_server_migration_and_reference_continuity(tmp_path)
 
 
 def test_missing_marker_never_migrates_or_resumes(tmp_path):
-    result, calls, state, partial = phase(tmp_path, marker=False)
+    # A live collector with no ready marker is an exhausted wait, not an exit.
+    result, calls, state, partial = phase(tmp_path, marker=False, serial_pid=str(os.getpid()))
     assert result.returncode != 0 and 'upgrade ' not in calls
     assert not (state/'config'/'continue-server-upgrade').exists()
     assert partial == {'version_upgrade': True, 'server_migration': False, 'server_migration_reason': 'client_phase_timeout'}
 
 
 def test_exited_serial_collector_is_guest_failure_not_timeout(tmp_path):
-    # A nonexistent PID represents a collector that already exited; no migration is allowed.
-    result, calls, state, partial = phase(tmp_path, marker=False, serial_pid='99999999')
+    # A recognized, complete guest FAIL marker is needed in addition to the exited PID.
+    result, calls, state, partial = phase(tmp_path, serial_pid='99999999',
+        transcript=('UPGRADE-BASELINE-READY', 'secret=SyntheticNeverShow',
+                    'FAIL: P2P target-peer transport or upgrade-p2p-nonce payload mismatch\r'))
     assert result.returncode != 0 and 'upgrade ' not in calls
     assert not (state/'config'/'continue-server-upgrade').exists()
     assert partial == {'version_upgrade': True, 'server_migration': False,
                        'server_migration_reason': 'client_guest_failure'}
     assert result.stderr.strip() == 'server migration failed: client_guest_failure'
+
+
+def test_exited_collector_without_fixed_guest_failure_is_unknown_not_guest_failure(tmp_path):
+    # Socket close, collector deadline, and an unrecognized/partial FAIL line all leave no fixed marker.
+    for name, transcript in {
+        'socket_close': ('UPGRADE-BASELINE-READY', 'secret=SyntheticNeverShow'),
+        'collector_deadline': ('UPGRADE-P2P-PASS', 'FAIL: arbitrary secret=SyntheticNeverShow'),
+        'partial_marker': ('FAIL: P2P target-peer transport or upgrade-p2p-nonce',),
+        'embedded_marker': ('secret=SyntheticNeverShow FAIL: candidate APK unavailable',),
+    }.items():
+        location = tmp_path / name
+        location.mkdir()
+        result, calls, state, partial = phase(location, serial_pid='99999999', transcript=transcript)
+        assert result.returncode != 0 and 'upgrade ' not in calls, name
+        assert not (state/'config'/'continue-server-upgrade').exists(), name
+        assert partial == {'version_upgrade': True, 'server_migration': False,
+                           'server_migration_reason': 'client_collector_exit'}, name
+        assert result.stderr.strip() == 'server migration failed: client_collector_exit', name
+        assert 'SyntheticNeverShow' not in result.stdout + result.stderr, name
 
 
 def test_malformed_client_prefix_never_mutates_server(tmp_path):

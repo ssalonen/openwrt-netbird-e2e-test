@@ -17,7 +17,8 @@ UPGRADE_GATES = [('baseline_enrolled', 'Baseline enrollment'), ('in_place_apk', 
 STAGES = [('baseline_phase', 'Baseline (old guest / old server / old reference)'),
           ('client_phase', 'Client-only (new guest / old server / old reference)'),
           ('server_phase', 'Server-only (new guest / new server / old reference)')]
-MIGRATION_REASONS = frozenset(('client_phase_timeout', 'client_guest_failure', 'client_phase_invalid',
+MIGRATION_REASONS = frozenset(('client_phase_timeout', 'client_guest_failure', 'client_collector_exit',
+                               'client_phase_invalid',
                                'reference_before_invalid', 'guest_identity_changed',
                                'server_transition_failed', 'reference_after_changed',
                                'reference_final_changed', 'resume_signal_failed'))

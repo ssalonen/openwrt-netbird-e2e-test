@@ -291,7 +291,8 @@ class ReportTests(unittest.TestCase):
 
     def test_allowlisted_partial_server_failure_is_visible_without_guest_result(self):
         self.staged()
-        for reason in ('client_phase_timeout', 'client_guest_failure', 'client_phase_invalid',
+        for reason in ('client_phase_timeout', 'client_guest_failure', 'client_collector_exit',
+                       'client_phase_invalid',
                        'reference_before_invalid', 'guest_identity_changed',
                        'server_transition_failed', 'reference_after_changed',
                        'reference_final_changed', 'resume_signal_failed'):
