@@ -223,6 +223,7 @@ run)
         if ! SERVER_SERIAL_PID="$serial_pid" bash "$root/server-phase.sh" "$state" "$baseline_ip"; then
             kill "$serial_pid" 2>/dev/null || true
             wait "$serial_pid" 2>/dev/null || true
+            python3 "$root/guest-failure.py" "$state/console.log" >&2
             exit 1
         fi
         wait "$serial_pid" || serial_rc=$?

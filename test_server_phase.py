@@ -14,7 +14,7 @@ CLIENT_PREFIX = ('E2E-BASELINE-VERSION: 0.82.0', 'UPGRADE-BASELINE-P2P-PASS',
 
 
 def phase(tmp_path, *, marker=True, transcript=None, changed=False, upgrade_ok=True,
-          status_fault='', resume_failure=False, final_fault=''):
+          status_fault='', resume_failure=False, final_fault='', serial_pid=''):
     work = tmp_path / 'nbfixture-test'
     work.mkdir()
     (work / 'owner-marker').write_text(str(work))
@@ -69,7 +69,7 @@ touch "$UPGRADE_CALLED"
     upgrade_stub = fixture_bin / 'upgrade-server.sh'
     upgrade_stub.write_text((binpath / 'upgrade-server').read_text())
     upgrade_stub.chmod(0o755)
-    env = dict(os.environ, PATH=f'{binpath}:{os.environ["PATH"]}', PYTHON_REAL=sys.executable, FINAL_STAGE='0', FINAL_FAULT=final_fault, CALLS=str(log), CHANGED=str(int(changed)), UPGRADE_OK=str(int(upgrade_ok)), STATUS_FAULT=status_fault, UPGRADE_CALLED=str(tmp_path/'upgrade-called'), SERVER_PHASE_ATTEMPTS='1', E2E_RESULT_DIR=str(tmp_path/'result'), SERVER_FIXTURE_WORKDIR=str(work), SERVER_BASELINE_VERSION='0.82.0', SERVER_CANDIDATE_VERSION='0.84.0', PEER_CONTAINER='nbref-test', PEER_OVERLAY_IP='100.1.2.3', NB_MANAGEMENT_URL='http://127.0.0.1', FIXTURE_PAT=str(tmp_path/'pat'))
+    env = dict(os.environ, PATH=f'{binpath}:{os.environ["PATH"]}', PYTHON_REAL=sys.executable, FINAL_STAGE='0', FINAL_FAULT=final_fault, CALLS=str(log), CHANGED=str(int(changed)), UPGRADE_OK=str(int(upgrade_ok)), STATUS_FAULT=status_fault, UPGRADE_CALLED=str(tmp_path/'upgrade-called'), SERVER_PHASE_ATTEMPTS='1', SERVER_SERIAL_PID=serial_pid, E2E_RESULT_DIR=str(tmp_path/'result'), SERVER_FIXTURE_WORKDIR=str(work), SERVER_BASELINE_VERSION='0.82.0', SERVER_CANDIDATE_VERSION='0.84.0', PEER_CONTAINER='nbref-test', PEER_OVERLAY_IP='100.1.2.3', NB_MANAGEMENT_URL='http://127.0.0.1', FIXTURE_PAT=str(tmp_path/'pat'))
     result = subprocess.run(['bash', str(phase_script), str(state), '100.4.5.6'], env=env, capture_output=True, text=True, timeout=15)
     if final_fault:
         assert result.returncode == 0, result.stderr
@@ -100,6 +100,16 @@ def test_missing_marker_never_migrates_or_resumes(tmp_path):
     assert result.returncode != 0 and 'upgrade ' not in calls
     assert not (state/'config'/'continue-server-upgrade').exists()
     assert partial == {'version_upgrade': True, 'server_migration': False, 'server_migration_reason': 'client_phase_timeout'}
+
+
+def test_exited_serial_collector_is_guest_failure_not_timeout(tmp_path):
+    # A nonexistent PID represents a collector that already exited; no migration is allowed.
+    result, calls, state, partial = phase(tmp_path, marker=False, serial_pid='99999999')
+    assert result.returncode != 0 and 'upgrade ' not in calls
+    assert not (state/'config'/'continue-server-upgrade').exists()
+    assert partial == {'version_upgrade': True, 'server_migration': False,
+                       'server_migration_reason': 'client_guest_failure'}
+    assert result.stderr.strip() == 'server migration failed: client_guest_failure'
 
 
 def test_malformed_client_prefix_never_mutates_server(tmp_path):

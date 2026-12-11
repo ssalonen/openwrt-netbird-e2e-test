@@ -12,7 +12,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 fail_phase() {
     local reason=$1
     # Only fixed codes leave this process; never expose compose or PAT output.
-    case "$reason" in client_phase_timeout|client_phase_invalid|reference_before_invalid|guest_identity_changed|server_transition_failed|reference_after_changed|reference_final_changed|resume_signal_failed) ;; *) reason=server_transition_failed ;; esac
+    case "$reason" in client_phase_timeout|client_guest_failure|client_phase_invalid|reference_before_invalid|guest_identity_changed|server_transition_failed|reference_after_changed|reference_final_changed|resume_signal_failed) ;; *) reason=server_transition_failed ;; esac
     if [[ -n ${E2E_RESULT_DIR:-} ]]; then
         mkdir -p "$E2E_RESULT_DIR"
         (umask 022; printf '{"version_upgrade":true,"server_migration":false,"server_migration_reason":"%s"}\n' "$reason" > "$E2E_RESULT_DIR/e2e-result.json")
@@ -45,11 +45,13 @@ if [[ "$phase_mode" == final ]]; then
     exit 0
 fi
 ready=0
+serial_exited=0
 for ((i=0; i<${SERVER_PHASE_ATTEMPTS:-240}; i++)); do
     if grep -Eq '^UPGRADE-CLIENT-PHASE-READY\r?$' "$state/console.log" 2>/dev/null; then ready=1; break; fi
-    if [[ -n ${SERVER_SERIAL_PID:-} ]] && ! kill -0 "$SERVER_SERIAL_PID" 2>/dev/null; then break; fi
+    if [[ -n ${SERVER_SERIAL_PID:-} ]] && ! kill -0 "$SERVER_SERIAL_PID" 2>/dev/null; then serial_exited=1; break; fi
     sleep 2
 done
+if (( !ready && serial_exited )); then fail_phase client_guest_failure; fi
 ((ready)) || fail_phase client_phase_timeout
 python3 "$root/guest-failure.py" --verify-client-prefix "$state/console.log" "$SERVER_BASELINE_VERSION" "$SERVER_CANDIDATE_VERSION" >/dev/null 2>&1 || fail_phase client_phase_invalid
 reference_check || fail_phase reference_before_invalid

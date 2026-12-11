@@ -391,6 +391,50 @@ class PackageInventoryTests(unittest.TestCase):
 
 
 class GuestFailureDiagnosticsTests(unittest.TestCase):
+    def test_intermediate_client_checkpoints_are_reported_without_untrusted_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            log.write_text('secret=never-show\nUPGRADE-BASELINE-READY\n'
+                           'UPGRADE-IP-PASS\nUPGRADE-STATE-PASS\nUPGRADE-P2P-PASS\n'
+                           'UPGRADE-REBOOT-PASS\nUPGRADE-RELAY-PASS\n'
+                           'FAIL: arbitrary secret=never-show\n')
+            result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            for marker in ('UPGRADE-BASELINE-READY', 'UPGRADE-IP-PASS',
+                           'UPGRADE-STATE-PASS', 'UPGRADE-P2P-PASS',
+                           'UPGRADE-REBOOT-PASS', 'UPGRADE-RELAY-PASS'):
+                self.assertIn(marker, result.stdout)
+            self.assertNotIn('never-show', result.stdout + result.stderr)
+
+    def test_host_server_failure_surfaces_only_filtered_console_before_cleanup(self):
+        # Execute the real harness failure branch without privileged QEMU/network setup.
+        harness = (ROOT / 'harness.sh').read_text()
+        branch = harness.split('        if ! SERVER_SERIAL_PID="$serial_pid" bash "$root/server-phase.sh"', 1)[1]
+        branch = '        if ! SERVER_SERIAL_PID="$serial_pid" bash "$root/server-phase.sh"' + branch.split('        wait "$serial_pid" || serial_rc=$?', 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            state.mkdir()
+            (state / 'console.log').write_text('UPGRADE-BASELINE-READY\r\n'
+                'secret=never-show\r\nUPGRADE-P2P-PASS\r\n'
+                'E2E-FETCH-DIAG: required-transport-not-in-status\r\n'
+                'FAIL: P2P target-peer transport or upgrade-p2p-nonce payload mismatch\r\n'
+                'FAIL: arbitrary secret=never-show\r\n')
+            (root / 'guest-failure.py').write_text((ROOT / 'guest-failure.py').read_text())
+            server = root / 'server-phase.sh'
+            server.write_text('#!/bin/sh\necho "server migration failed: client_guest_failure" >&2\nexit 1\n')
+            shell = ('set -euo pipefail\nstate="$1"\nroot="$2"\nbaseline_ip=100.4.5.6\n'
+                     'sleep 30 & serial_pid=$!\ntrap "kill $serial_pid 2>/dev/null || true" EXIT\n'
+                     + branch + '\n')
+            result = subprocess.run(['bash', '-c', shell, 'test', str(state), str(root)],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('UPGRADE-P2P-PASS', result.stderr)
+            self.assertIn('E2E-FETCH-DIAG: required-transport-not-in-status', result.stderr)
+            self.assertIn('FAIL: P2P target-peer transport or upgrade-p2p-nonce payload mismatch', result.stderr)
+            self.assertNotIn('never-show', result.stdout + result.stderr)
+
     def test_baseline_failure_excerpt_omits_untrusted_console_lines(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / 'console.log'
