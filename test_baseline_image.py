@@ -11,7 +11,8 @@ ROOT = Path(__file__).resolve().parent
 
 
 class ImageInventoryTests(unittest.TestCase):
-    def check_inventory(self, db, version='0.82.0', release='1', python=True):
+    def check_inventory(self, db, version='0.82.0', release='1', python=True,
+                        bytecode_only=False, missing_module=None):
         with tempfile.TemporaryDirectory() as directory:
             ib = Path(directory) / 'imagebuilder'
             root = ib / 'build_dir/target-test/root-x86'
@@ -26,14 +27,32 @@ class ImageInventoryTests(unittest.TestCase):
                 binary.write_bytes(b'ELF fixture')
                 library = root / 'usr/lib/python3.13'
                 library.mkdir(parents=True)
-                for name in ('json', 'pathlib', 're', 'subprocess', 'dataclasses', 'enum', 'typing', 'stat'):
-                    (library / (name + '.py')).write_text('# fixture\n')
+                packages = ('json', 'pathlib', 're')
+                for name in (*packages, 'subprocess', 'dataclasses', 'enum', 'typing', 'stat'):
+                    if name == missing_module:
+                        continue
+                    if bytecode_only and name in packages:
+                        entry = library / name / '__init__.pyc'
+                        entry.parent.mkdir()
+                    else:
+                        entry = library / (name + ('.pyc' if bytecode_only else '.py'))
+                    entry.write_bytes(b'bytecode fixture' if bytecode_only else b'# fixture\n')
             return subprocess.run([sys.executable, str(ROOT / 'verify-image-inventory.py'),
                                    str(ib), str(root), version, release], capture_output=True, text=True)
 
     def test_exact_installed_netbird_is_accepted_without_snapshot_manifest(self):
         result = self.check_inventory('P:base-files\nV:1-r1\n\nP:netbird\nV:0.82.0-r1\n\nP:wget\nV:1-r2\n')
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_bytecode_only_installed_modules_are_accepted(self):
+        result = self.check_inventory('P:netbird\nV:0.82.0-r1\n', bytecode_only=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_bytecode_only_root_missing_required_module_is_rejected(self):
+        result = self.check_inventory('P:netbird\nV:0.82.0-r1\n',
+                                      bytecode_only=True, missing_module='json')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('installed interpreter module unavailable: json', result.stderr)
 
     def test_missing_python_install_is_rejected(self):
         self.assertNotEqual(self.check_inventory('P:netbird\nV:0.82.0-r1\n', python=False).returncode, 0)

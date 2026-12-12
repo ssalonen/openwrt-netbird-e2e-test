@@ -26,7 +26,9 @@ def verify(imagebuilder, target_dir, version, release):
         raise ValueError('installed interpreter unavailable')
     libraries = list((root / 'usr/lib').glob('python3.*'))
     for module in ('json', 'pathlib', 're', 'subprocess', 'dataclasses', 'enum', 'typing', 'stat'):
-        if not any((library / (module + '.py')).exists() or (library / module / '__init__.py').exists()
+        if not any((library / (module + '.py')).exists() or (library / (module + '.pyc')).exists()
+                   or (library / module / '__init__.py').exists()
+                   or (library / module / '__init__.pyc').exists()
                    or list(library.glob(module + '.*.so')) for library in libraries):
             raise ValueError(f'installed interpreter module unavailable: {module}')
 
