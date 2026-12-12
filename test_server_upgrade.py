@@ -12,13 +12,13 @@ def run(tmp_path, *, owner=True, healthy=True, image=True, mounts=True,
         override_write_block=False, verify_fault='', recover=False,
         missing_health=False, endpoint='200', bridge_ip='172.19.0.3',
         health_address=':9000', network_driver='bridge', binding_fault='',
-        post_curl_fault='', health_body=b''):
+        post_curl_fault='', health_body=b'{"setup_required":false}'):
     work = tmp_path / 'nbfixture-test'
     work.mkdir()
     (work / 'owner-marker').write_text(str(work) if owner else 'different')
     (work / 'docker-compose.yml').write_text('services:\n  netbird-server:\n    image: netbirdio/netbird-server:0.82.0\n    volumes:\n      - netbird_data:/var/lib/netbird\n      - ./config.yaml:/etc/netbird/config.yaml\n')
     (work / 'compose.ci.yml').write_text('services:\n  netbird-server:\n    ports: ["80:80"]\n')
-    (work / 'config.yaml').write_text(f'server:\n  healthcheckAddress: "{health_address}"\n')
+    (work / 'config.yaml').write_text(f'server:\n  listenAddress: "{health_address}"\n  healthcheckAddress: ":9001"\n')
     bindir = tmp_path / 'bin'
     bindir.mkdir()
     log = tmp_path / 'docker.log'
@@ -144,19 +144,49 @@ def test_scoped_upgrade_preserves_compose_and_uses_server_only_recreate(tmp_path
     assert (work / 'compose.upgrade.yml').read_text() == 'services:\n  netbird-server:\n    image: netbirdio/netbird-server:0.84.0\n'
     assert 'up -d --no-deps --force-recreate netbird-server' in log
     assert 'down' not in log and 'netbird-peer' not in log
-    assert (work / 'config.yaml').read_text() == 'server:\n  healthcheckAddress: ":9000"\n'
+    assert (work / 'config.yaml').read_text() == 'server:\n  listenAddress: ":9000"\n  healthcheckAddress: ":9001"\n'
 
 
 def test_missing_docker_health_with_live_endpoint_succeeds(tmp_path):
     result, _, work = run(tmp_path, missing_health=True)
     assert result.returncode == 0, result.stderr
     invocation = (tmp_path / 'curl.log').read_text()
-    assert 'http://172.19.0.3:9000/health' in invocation
+    assert 'http://172.19.0.3:9000/api/instance' in invocation
     assert '--max-time 3' in invocation and '--connect-timeout 2' in invocation
     assert '--noproxy *' in invocation
     assert invocation.startswith('-q ')
     assert (work / 'curl-called').exists()
     assert not (tmp_path / 'state' / 'server-transition-stage').exists()
+
+
+def test_management_api_must_report_exactly_bootstrapped_instance(tmp_path):
+    cases = (
+        ('true', b'{"setup_required":true}', 'verify_health_api_not_ready'),
+        ('missing', b'{}', 'verify_health_api_invalid'),
+        ('string', b'{"setup_required":"false"}', 'verify_health_api_invalid'),
+        ('extra', b'{"setup_required":false,"secret":"SYNTHETIC_BODY_SECRET"}', 'verify_health_api_invalid'),
+        ('duplicate', b'{"setup_required":true,"setup_required":false}', 'verify_health_api_invalid'),
+        ('malformed', b'{"setup_required":false', 'verify_health_api_invalid'),
+        ('array', b'[false]', 'verify_health_api_invalid'),
+        ('empty', b'', 'verify_health_api_invalid'),
+        ('oversize', b'{"setup_required":false}' + b' ' * 5000, 'verify_health_api_invalid'),
+    )
+    for name, body, expected in cases:
+        location = tmp_path / name
+        location.mkdir()
+        result, _, work = run(location, missing_health=True, health_body=body,
+                              secret='SYNTHETIC_CURL_SECRET')
+        assert result.returncode != 0, name
+        assert (location / 'state/server-transition-stage').read_text() == expected + '\n', name
+        assert not list(work.glob('.server-check.*'))
+        assert 'SYNTHETIC_BODY_SECRET' not in result.stdout + result.stderr
+
+
+def test_bootstrapped_instance_accepts_exact_size_ceiling(tmp_path):
+    body = b'{"setup_required":false}'
+    result, _, _ = run(tmp_path, missing_health=True,
+                       health_body=body + b' ' * (4096 - len(body)))
+    assert result.returncode == 0, result.stderr
 
 
 def test_same_subnet_wrong_container_cannot_release_on_http_200(tmp_path):
@@ -202,7 +232,7 @@ def test_post_curl_container_swap_or_stop_cannot_release(tmp_path):
 
 
 def test_missing_health_rejects_unhealthy_or_unreachable_endpoint(tmp_path):
-    for endpoint, expected in (('503', 'verify_health_http_503'),
+    for endpoint, expected in (('503', 'verify_health_http_status'),
                                ('404', 'verify_health_http_status'),
                                ('error', 'verify_health_http_curl_failed'),
                                ('error_200', 'verify_health_http_curl_failed')):
@@ -227,7 +257,7 @@ def test_unhealthy_docker_health_rejects_even_when_endpoint_returns_200(tmp_path
 def test_healthy_docker_health_does_not_replace_live_http_check(tmp_path):
     result, _, _ = run(tmp_path, endpoint='503')
     assert result.returncode != 0
-    assert (tmp_path / 'state' / 'server-transition-stage').read_text() == 'verify_health_http_503\n'
+    assert (tmp_path / 'state' / 'server-transition-stage').read_text() == 'verify_health_http_status\n'
 
 
 def test_invalid_bridge_ip_or_configured_port_rejected_without_curl(tmp_path):
@@ -266,7 +296,7 @@ def test_real_upgrade_http_subreasons_cross_host_allowlist_without_secret(tmp_pa
     from test_server_phase import phase
 
     for endpoint, expected in (('error_200', 'verify_health_http_curl_failed'),
-                               ('503', 'verify_health_http_503'),
+                               ('503', 'verify_health_http_status'),
                                ('418', 'verify_health_http_status')):
         location = tmp_path / endpoint
         location.mkdir()
@@ -284,93 +314,6 @@ def test_real_upgrade_http_subreasons_cross_host_allowlist_without_secret(tmp_pa
         assert partial == {'version_upgrade': True, 'server_migration': False,
                            'server_migration_reason': 'server_transition_failed'}
         assert 'SYNTHETIC_CURL_SECRET' not in host_result.stdout + host_result.stderr
-
-
-def test_503_body_classification_is_fixed_private_and_fail_closed(tmp_path):
-    from test_server_phase import phase
-
-    def body(listeners, **extra):
-        return json.dumps(dict(status='unhealthy', timestamp='2026-12-11T12:00:00Z',
-                               listeners=listeners, certificate_valid=False,
-                               **extra)).encode()
-
-    cases = (
-        ('nil_listeners', body(None), 'verify_health_503_no_listener'),
-        ('empty_listeners', body([]), 'verify_health_503_no_listener'),
-        ('selfdial', body(['rels']), 'verify_health_503_selfdial'),
-        ('selfdial_certificate_false', body(['rel']), 'verify_health_503_selfdial'),
-        ('malformed', b'{"status":"unhealthy","secret":"SYNTHETIC_BODY_SECRET"', 'verify_health_http_503'),
-        ('unexpected', body(['rels'], secret='SYNTHETIC_BODY_SECRET'), 'verify_health_http_503'),
-        ('wrong_status', body(['rels']).replace(b'unhealthy', b'healthy'), 'verify_health_http_503'),
-        ('wrong_listeners', body([42]), 'verify_health_http_503'),
-        ('duplicate', body(['rels'])[:-1] + b',"listeners":[]}', 'verify_health_http_503'),
-        ('oversize_chunked', body(['rels']) + b' ' * 5000 + b'SYNTHETIC_BODY_SECRET', 'verify_health_http_503'),
-        ('exact_limit', body(['rels']) + b' ' * (4096 - len(body(['rels']))), 'verify_health_503_selfdial'),
-    )
-    for name, response, expected in cases:
-        location = tmp_path / name
-        location.mkdir()
-        result, _, work = run(location, missing_health=True, endpoint='503', health_body=response,
-                              secret='SYNTHETIC_CURL_SECRET')
-        assert result.returncode != 0, name
-        stage = (location / 'state' / 'server-transition-stage').read_text().strip()
-        assert stage == expected, name
-        assert len(stage.encode()) <= 32
-        assert '--max-filesize 4096' in (location / 'curl.log').read_text(), name
-        assert not list(work.glob('.server-check.*')), name
-        host = tmp_path / ('host_' + name)
-        host.mkdir()
-        host_result, _, state, partial = phase(host, upgrade_ok=False, stage_code=stage)
-        assert host_result.returncode != 0
-        assert host_result.stderr.strip() == f'server migration failed: server_transition_failed (stage: {expected})'
-        assert not (state / 'config' / 'continue-server-upgrade').exists()
-        assert partial == {'version_upgrade': True, 'server_migration': False,
-                           'server_migration_reason': 'server_transition_failed'}
-        for output in (result.stdout, result.stderr, host_result.stdout, host_result.stderr,
-                       (location / 'state' / 'server-transition-stage').read_text()):
-            assert 'SYNTHETIC_BODY_SECRET' not in output and 'SYNTHETIC_CURL_SECRET' not in output
-            assert 'http://' not in output
-
-
-def test_503_timestamp_must_be_valid_rfc3339_not_just_nonempty(tmp_path):
-    timestamps = (
-        ('invalid_text', 'not-a-time', 'verify_health_http_503'),
-        ('invalid_month', '2026-13-11T12:00:00Z', 'verify_health_http_503'),
-        ('invalid_offset', '2026-12-11T12:00:00+25:00', 'verify_health_http_503'),
-        ('invalid_missing_timezone', '2026-12-11T12:00:00', 'verify_health_http_503'),
-        ('invalid_fraction', '2026-12-11T12:00:00.1234567890Z', 'verify_health_http_503'),
-        ('valid_z', '2026-12-11T12:00:00Z', 'verify_health_503_selfdial'),
-        ('valid_nano_zone', '2026-12-11T12:00:00.123456789+02:30', 'verify_health_503_selfdial'),
-        ('valid_negative_zone', '2026-12-11T12:00:00.1-05:00', 'verify_health_503_selfdial'),
-    )
-    for name, timestamp, expected in timestamps:
-        location = tmp_path / name
-        location.mkdir()
-        body = json.dumps({'status': 'unhealthy', 'timestamp': timestamp,
-                           'listeners': ['rels'], 'certificate_valid': False}).encode()
-        result, _, work = run(location, missing_health=True, endpoint='503', health_body=body)
-        assert result.returncode != 0, name
-        assert (location / 'state' / 'server-transition-stage').read_text() == expected + '\n', name
-        assert not list(work.glob('.server-check.*')), name
-
-
-def test_503_deep_json_falls_back_without_traceback(tmp_path):
-    body = b'[' * 1100 + b'0' + b']' * 1100
-    result, _, work = run(tmp_path, missing_health=True, endpoint='503', health_body=body)
-    assert result.returncode != 0
-    assert (tmp_path / 'state' / 'server-transition-stage').read_text() == 'verify_health_http_503\n'
-    assert 'Traceback' not in result.stderr + result.stdout
-    assert not list(work.glob('.server-check.*'))
-
-
-def test_503_body_retry_success_has_no_stage_or_private_body(tmp_path):
-    response = b'{"status":"unhealthy","timestamp":"2026-12-11T12:00:00Z","listeners":["rels"],"certificate_valid":false}'
-    result, _, work = run(tmp_path, missing_health=True, endpoint='recover_503',
-                          recover=True, health_body=response)
-    assert result.returncode == 0, result.stderr
-    assert (work / 'curl-attempts').read_text() == '2'
-    assert not (tmp_path / 'state' / 'server-transition-stage').exists()
-    assert not list(work.glob('.server-check.*'))
 
 
 def test_refuses_unowned_fixture_before_docker(tmp_path):

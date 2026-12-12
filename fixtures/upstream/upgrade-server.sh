@@ -101,8 +101,8 @@ try:
             server = True
         elif line and not line.startswith((' ', '#')):
             server = False
-        if server and line.startswith('  healthcheckAddress:'):
-            match = re.fullmatch(r'  healthcheckAddress: "(:[0-9]{1,5})"', line)
+        if server and line.startswith('  listenAddress:'):
+            match = re.fullmatch(r'  listenAddress: "(:[0-9]{1,5})"', line)
             if not match:
                 sys.exit(17)
             addresses.append(match.group(1)[1:])
@@ -153,46 +153,11 @@ PY
                 rm -f -- "$tmp/health-body"
                 if health_code=$(curl -q --silent --noproxy '*' --connect-timeout 2 --max-time 3 \
                     --max-filesize 4096 --output "$tmp/health-body" --write-out '%{http_code}' \
-                    "http://${health_ip}:${health_port}/health" 2>/dev/null); then
+                    "http://${health_ip}:${health_port}/api/instance" 2>/dev/null); then
                     if [[ "$health_code" == 200 ]]; then
-                        # Recheck ownership and running state after the HTTP round trip.
-                        if ! docker "${full[@]}" ps -q netbird-server > "$tmp/post-container" 2>/dev/null ||
-                           ! docker inspect -f '{{json .}}' "$container_id" > "$tmp/post-inspect.json" 2>/dev/null; then
-                            stage=verify_health_inspect_failed
-                        elif python3 - "$tmp/new-container" "$tmp/post-container" "$tmp/new-inspect.json" "$tmp/post-inspect.json" 2>/dev/null <<'PY'
+                        stage=verify_health_api_invalid
+                        if [[ -f "$tmp/health-body" ]] && python3 - "$tmp/health-body" 2>/dev/null <<'PY'
 import json, sys
-try:
-    before_ps, after_ps = (open(p).read().strip() for p in sys.argv[1:3])
-    before, after = (json.load(open(p)) for p in sys.argv[3:5])
-    if (before_ps != after_ps or after['Id'] != before_ps or
-            not after['State']['Running'] or
-            (after['State'].get('Health') is not None and after['State']['Health']['Status'] != 'healthy') or
-            any(before[k] != after[k] for k in ('Config', 'Mounts', 'NetworkSettings'))):
-        sys.exit(1)
-except (ValueError, KeyError, TypeError, IndexError):
-    sys.exit(1)
-PY
-                        then
-                            echo 'Server migration verified (image, live health, mounts)'
-                            exit 0
-                        else
-                            stage=verify_health_network_invalid
-                        fi
-                    elif [[ "$health_code" == 503 ]]; then
-                        stage=verify_health_http_503
-                        # Only a complete, exact upstream HealthStatus can refine 503.
-                        if [[ -f "$tmp/health-body" ]] &&
-                           [[ $(stat -c %s -- "$tmp/health-body" 2>/dev/null) -le 4096 ]]; then
-                            stage=$(python3 - "$tmp/health-body" 2>/dev/null <<'PY' || printf '%s' verify_health_http_503
-import json, re, sys
-from datetime import datetime
-
-# Go's time.Time JSON encoding: RFC3339 with optional 1-9 fractional digits.
-# Parse calendar/time ranges without comparing against the current clock.
-RFC3339 = re.compile(
-    r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
-    r'(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z'
-)
 
 def unique(pairs):
     obj = {}
@@ -208,35 +173,46 @@ try:
     if not body or len(body) > 4096:
         raise ValueError('invalid length')
     value = json.loads(body, object_pairs_hook=unique)
-    if (type(value) is not dict or set(value) !=
-            {'status', 'timestamp', 'listeners', 'certificate_valid'} or
-            value['status'] != 'unhealthy' or
-            type(value['timestamp']) is not str or
-            not RFC3339.fullmatch(value['timestamp']) or
-            type(value['certificate_valid']) is not bool):
-        raise ValueError('unexpected health schema')
-    datetime.fromisoformat(value['timestamp'].replace('Z', '+00:00'))
-    listeners = value['listeners']
-    if listeners is None or listeners == []:
-        print('verify_health_503_no_listener')
-    elif (type(listeners) is list and all(type(item) is str and item
-                                         for item in listeners)):
-        print('verify_health_503_selfdial')
-    else:
-        raise ValueError('unexpected listeners')
+    if type(value) is not dict or set(value) != {'setup_required'} or type(value['setup_required']) is not bool:
+        raise ValueError('unexpected instance schema')
+    sys.exit(0 if value['setup_required'] is False else 3)
 except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
-    print('verify_health_http_503')
+    sys.exit(2)
 PY
-)
+                        then
+                            # Recheck ownership and running state after the HTTP round trip.
+                            if ! docker "${full[@]}" ps -q netbird-server > "$tmp/post-container" 2>/dev/null ||
+                               ! docker inspect -f '{{json .}}' "$container_id" > "$tmp/post-inspect.json" 2>/dev/null; then
+                                stage=verify_health_inspect_failed
+                            elif python3 - "$tmp/new-container" "$tmp/post-container" "$tmp/new-inspect.json" "$tmp/post-inspect.json" 2>/dev/null <<'PY'
+import json, sys
+try:
+    before_ps, after_ps = (open(p).read().strip() for p in sys.argv[1:3])
+    before, after = (json.load(open(p)) for p in sys.argv[3:5])
+    if (before_ps != after_ps or after['Id'] != before_ps or
+            not after['State']['Running'] or
+            (after['State'].get('Health') is not None and after['State']['Health']['Status'] != 'healthy') or
+            any(before[k] != after[k] for k in ('Config', 'Mounts', 'NetworkSettings'))):
+        sys.exit(1)
+except (ValueError, KeyError, TypeError, IndexError):
+    sys.exit(1)
+PY
+                            then
+                                echo 'Server migration verified (image, management API, mounts)'
+                                exit 0
+                            else
+                                stage=verify_health_network_invalid
+                            fi
+                        else
+                            api_status=$?
+                            if [[ $api_status -eq 3 ]]; then stage=verify_health_api_not_ready; fi
                         fi
                     else
                         stage=verify_health_http_status
                     fi
                 else
                     curl_status=$?
-                    if [[ $curl_status -eq 63 && "$health_code" == 503 ]]; then
-                        stage=verify_health_http_503
-                    fi
+                    if [[ $curl_status -eq 63 ]]; then stage=verify_health_api_invalid; fi
                 fi
             fi
         else

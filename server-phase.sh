@@ -73,7 +73,7 @@ if ! "$root/fixtures/upstream/upgrade-server.sh" "$SERVER_FIXTURE_WORKDIR" "$SER
     stage=''
     if [[ -f "$stage_file" && ! -L "$stage_file" && $(stat -c %s -- "$stage_file" 2>/dev/null) -le 32 ]]; then
         # Compare bytes, not command substitution (which silently strips NUL).
-        for allowed in preflight compose_before inspect_before override_write compose_after config_invariant recreate verify_health verify_health_no_container verify_health_inspect_failed verify_health_image_mismatch verify_health_mounts_changed verify_health_not_running verify_health_unhealthy verify_health_http_curl_failed verify_health_http_503 verify_health_503_no_listener verify_health_503_selfdial verify_health_http_status verify_health_network_invalid verify_health_malformed_json; do
+        for allowed in preflight compose_before inspect_before override_write compose_after config_invariant recreate verify_health verify_health_no_container verify_health_inspect_failed verify_health_image_mismatch verify_health_mounts_changed verify_health_not_running verify_health_unhealthy verify_health_http_curl_failed verify_health_api_invalid verify_health_api_not_ready verify_health_http_status verify_health_network_invalid verify_health_malformed_json; do
             if cmp -s -- "$stage_file" <(printf '%s\n' "$allowed"); then stage=$allowed; break; fi
         done
     fi
