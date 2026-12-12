@@ -13,11 +13,11 @@ The workflow needs no prebuilt image, APK URL, or long-lived credentials:
 1. On x86_64 GitHub-hosted build runners, cross-compile the NetBird package from the resolved PR head using the matching checksum-verified release or snapshot x86/64 and armsr/armv8 SDKs.
 2. Re-sign only temporary copies of the built APKs into signed local APK v3 repositories; build x86_64 and arm64 OpenWrt images with matching ImageBuilders.
 3. Upload architecture-specific images and SHA-256 manifests as workflow artifacts. Download and verify the manifest on each target-architecture GitHub-hosted runner.
-4. Boot the upstream combined NetBird server fixture, create an ephemeral owner/PAT and a two-use setup key, and enroll a known-good Docker peer.
+4. Boot the upstream combined NetBird server fixture, create an ephemeral owner/PAT and a two-use setup key, and enroll a known-good Docker peer. In fresh/conffile modes the fixture and reference use the candidate package version; in version-upgrade mode they start at the selected baseline version. Only the server moves to the candidate version in the final historical stage; the reference stays at baseline.
 5. Boot the OpenWrt guest with **only one TAP NIC**, enroll it, require P2P plus a fresh overlay nonce, restart with `NB_FORCE_RELAY=true`, and require `Relayed` plus a second, distinct nonce.
 6. Read back cleanup: no named namespace, host TAP/bridge/gateway, fixture container, peer, payload server, firewall rule, temporary image, or fixture credential directory.
 
-The control-plane fixture and Docker reference peer use the version from the PR's NetBird Makefile; the report checks the guest's runtime daemon version against that package version. The fixture uses HTTP on an ephemeral CI runner and synthetic credentials only; do not expose it on a non-disposable host. The guest receives its disposable key through a temporary **read-only 9p share**, never as a serial-console command or QEMU argument. The runner's IP forwarding and tagged iptables rules are restored/removed in the harness exit trap.
+In fresh and conffile modes, the control-plane fixture and Docker reference peer use the PR Makefile's NetBird version; in version-upgrade mode both start at the selected before-state version and only the server subsequently upgrades. The report checks measured guest and reference daemon versions at the relevant stages. The fixture uses HTTP on an ephemeral CI runner and synthetic credentials only; do not expose it on a non-disposable host. The guest receives its disposable key through a temporary **read-only 9p share**, never as a serial-console command or QEMU argument. `run-e2e.sh` only launches `run_e2e.py`; Python resource contexts own reverse-order cleanup, including forwarding/firewall restoration, followed by the independent `verify-cleanup.sh` read-back gate.
 
 ## Optional upgrade modes
 
@@ -35,14 +35,22 @@ These boolean inputs are mutually exclusive. Leave both unset for the ordinary f
 
 ## Local checks
 
+Run from the repository root with `pytest`, `shellcheck` and `yamllint` installed (for example, `uv run --no-project --with pytest python -m pytest` if `pytest` is not installed in the current Python environment):
+
 ```sh
-python3 test_harness.py
-python3 test_serial_console.py
 python3 -m unittest discover
-bash -n build-image.sh run-e2e.sh harness.sh verify-cleanup.sh fixtures/upstream/*.sh
-sh -n guest-e2e.sh guest-version-upgrade.sh guest-status.sh guest-fetch.sh guest-state.sh guest-apk-error.sh
-shellcheck build-image.sh run-e2e.sh harness.sh verify-cleanup.sh guest-e2e.sh guest-version-upgrade.sh guest-status.sh guest-fetch.sh guest-state.sh guest-apk-error.sh fixtures/upstream/*.sh
-yamllint -d '{extends: default, rules: {line-length: disable}}' .github/workflows/e2e.yml
+python3 -m pytest
+python3 test_harness.py
+python3 -m compileall -q .
+bash -n build-image.sh run-e2e.sh harness.sh server-phase.sh verify-cleanup.sh fixtures/upstream/*.sh
+sh -n image-overlay/etc/rc.local guest-*.sh
+shellcheck build-image.sh run-e2e.sh harness.sh server-phase.sh verify-cleanup.sh image-overlay/etc/rc.local guest-*.sh fixtures/upstream/*.sh
+yamllint -d '{extends: default, rules: {line-length: disable}}' .github/workflows/*.yml
+git diff --check
 ```
 
-`build-image.sh x86_64|arm64 OUTPUT_DIR` requires an x86_64 Linux host and the official OpenWrt release downloads. `run-e2e.sh x86_64|arm64 IMAGE` requires a disposable root-capable host with Docker, TUN and the architecture's QEMU binary. The x86 guest requests KVM (the GitHub-hosted x86 preflight found `/dev/kvm`); the GitHub-hosted ARM runner lacks `/dev/kvm`, so its arm64 guest uses TCG. The full workflow, not the preflight, proves the overlay gate.
+The active runtime is the `run-e2e.sh` → `run_e2e.py` launcher and `rc.local` → `guest_e2e.py` bootstrap, with Python helpers delivered over read-only 9p. `harness.sh run`, `server-phase.sh`, and the old guest scenario scripts are **legacy test fixtures**, not active scenario entrypoints: their standalone negative/contract tests still use them. `harness.sh build-image` remains a build adapter. Do not treat passing legacy shell tests as proof of the active Python scenario.
+
+The ImageBuilder requests feed-resolved `python3-light` for every disposable mode. `verify-image-inventory.py` rejects an installed root missing `python3-light`, `python3-base`, `/usr/bin/python3` or its required module files; `rc.local` additionally fails closed if the actual guest cannot import the required modules and Python entrypoints. This is not a claim that both built images have been booted here. The historical image retains a 512 MiB rootfs; the guest measures available space before `apk add`. No Python is installed on a user's router.
+
+`build-image.sh x86_64|arm64 OUTPUT_DIR` requires an x86_64 Linux host and the official OpenWrt release downloads. `run-e2e.sh x86_64|arm64 IMAGE` requires a disposable root-capable host with Docker, TUN and the architecture's QEMU binary. The x86 guest requests KVM (the GitHub-hosted x86 preflight found `/dev/kvm`); the GitHub-hosted ARM runner lacks `/dev/kvm`, so its arm64 guest uses TCG. The new Python runtime remains **unverified on both architectures** until a full hosted historical run at the refactored head passes all three stages and cleanup.

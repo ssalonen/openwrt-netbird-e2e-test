@@ -1,5 +1,5 @@
 #!/bin/sh
-# Distinct in-place version upgrade; invoked by guest-e2e.sh on each boot.
+# Legacy standalone version-upgrade scenario retained for negative contract tests; not installed in the guest.
 set -eu
 fw=/mnt/e2e
 state=/root/.config/netbird
