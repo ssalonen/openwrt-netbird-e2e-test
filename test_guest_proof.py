@@ -1,5 +1,7 @@
 """Behavioral contract for fresh, target-specific overlay nonce proofs."""
 import unittest
+from typing import cast
+from urllib.parse import urlsplit
 
 from guest_checks import GuestFailure
 from guest_proof import Transport, prove_nonce
@@ -72,6 +74,15 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(runner.events, ['status', ('fetch', WARMUP), 'status',
                                          ('fetch', PATH), 'status'])
 
+    def test_invalid_peer_ip_is_fixed_failure_before_any_io(self):
+        for peer_ip in (123, None, SECRET, PEER + SECRET):
+            with self.subTest(peer_ip=peer_ip):
+                runner = Runner([status(), status()])
+                self.failure(lambda: prove_nonce(runner, peer_ip=cast(str, peer_ip), path=PATH,
+                                                 expected=NONCE, transport=Transport.P2P),
+                             'status-transport-invalid')
+                self.assertEqual(runner.events, [])
+
     def test_wrong_peer_never_receives_proof_request(self):
         runner = Runner([status(peer_ip='100.99.1.5')] * 3)
         self.failure(lambda: self.prove(runner, attempts=3), 'status-transport-invalid')
@@ -93,6 +104,13 @@ class ProofTests(unittest.TestCase):
         self.failure(lambda: self.prove(runner, Transport.Relayed), 'status-transport-invalid')
         self.assertEqual(runner.events, ['status', ('fetch', PATH), 'status'])
 
+    def test_later_idle_after_wrong_transport_does_not_trigger_warmup(self):
+        runner = Runner([status('Relayed'), status('Idle'), status('P2P'), status('P2P')])
+        self.prove(runner, attempts=3)
+        self.assertEqual(runner.events, ['status', ('sleep', 1), 'status',
+                                         ('sleep', 1), 'status', ('fetch', PATH), 'status'])
+        self.assertNotIn(('fetch', WARMUP), runner.events)
+
     def test_idle_after_proof_fetch_fails_instead_of_warming_up(self):
         runner = Runner([status('P2P'), status('Idle')])
         self.failure(lambda: self.prove(runner), 'status-transport-invalid')
@@ -111,6 +129,41 @@ class ProofTests(unittest.TestCase):
                                                  expected=expected, transport=Transport.P2P),
                              'payload-invalid')
                 self.assertEqual(runner.events, [])
+
+    def test_fragment_alias_cannot_fetch_warmup_as_proof(self):
+        class URLRunner(Runner):
+            def fetch(self, path):
+                # URL clients do not transmit the fragment to the HTTP server.
+                self.events.append(('http-path', urlsplit('http://100.99.1.3:18080' + path).path))
+                return NONCE
+        runner = URLRunner([status(), status()])
+        self.assertEqual(urlsplit('http://100.99.1.3:18080' + WARMUP + '#proof').path, WARMUP)
+        self.failure(lambda: prove_nonce(runner, peer_ip=PEER, path=WARMUP + '#proof',
+                                         expected=NONCE, transport=Transport.P2P),
+                     'payload-invalid')
+        self.assertEqual(runner.events, [])
+
+    def test_noncanonical_proof_paths_are_rejected_before_io(self):
+        invalid = ('/warmup-nonce#proof', '/warmup-nonce?proof', '/warmup-nonce%23proof',
+                   '/proof//fresh-7', '/proof/../warmup-nonce', '/./proof', '/proof/',
+                   '/Proof/fresh-7', '/proof/fresh_7', '/proof/fresh%2d7',
+                   '/proof/fresh-7?x=1', '/proof/fresh-7#x', '/proof/frésh-7',
+                   '//proof', '/proof/ fresh-7')
+        for path in invalid:
+            with self.subTest(path=path):
+                runner = Runner([status(), status()])
+                self.failure(lambda: prove_nonce(runner, peer_ip=PEER, path=path,
+                                                 expected=NONCE, transport=Transport.P2P),
+                             'payload-invalid')
+                self.assertEqual(runner.events, [])
+
+    def test_canonical_existing_proof_paths_still_work(self):
+        for path in ('/p2p-nonce', '/upgrade-p2p-nonce', '/server-relay-nonce', PATH):
+            with self.subTest(path=path):
+                runner = Runner([status(), status()])
+                prove_nonce(runner, peer_ip=PEER, path=path, expected=NONCE,
+                            transport=Transport.P2P)
+                self.assertEqual(runner.events, ['status', ('fetch', path), 'status'])
 
     def test_attempts_bound_idle_warmup_and_status_checks(self):
         runner = Runner([status('Idle')] * 5)

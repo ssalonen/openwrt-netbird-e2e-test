@@ -23,6 +23,7 @@ class GuestRunner(Protocol):
 
 
 _WARMUP_PATH = '/warmup-nonce'
+_PROOF_PATH = re.compile(r'/(?:[a-z0-9-]+)(?:/[a-z0-9-]+)*')
 _IDLE_LINE = re.compile(r'(?m)^([ \t]*Connection type: )Idle(\r?)$')
 
 
@@ -62,13 +63,15 @@ def _sleep(runner: GuestRunner) -> bool:
 def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
                 transport: Transport, attempts: int = 30) -> None:
     """Require strict target transport directly around the exact fresh fetch."""
-    if (not isinstance(path, str) or not path.startswith('/') or path == _WARMUP_PATH
-            or not isinstance(expected, str) or not expected):
+    if (not isinstance(path, str) or _PROOF_PATH.fullmatch(path) is None
+            or path == _WARMUP_PATH or not isinstance(expected, str) or not expected):
         raise GuestFailure('payload-invalid')
+    if (not isinstance(peer_ip, str)
+            or re.fullmatch(r'100\.[0-9]+\.[0-9]+\.[0-9]+', peer_ip) is None):
+        raise GuestFailure('status-transport-invalid')
     if not isinstance(transport, Transport) or not isinstance(attempts, int) or attempts < 1:
         raise GuestFailure('status-transport-invalid')
 
-    warmed = False
     for index in range(attempts):
         before = _status(runner)
         if not isinstance(before, str):
@@ -79,8 +82,7 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
             actual = None
         if actual == transport.value:
             break
-        if not warmed and actual is None and _target_idle(before, peer_ip):
-            warmed = True
+        if index == 0 and actual is None and _target_idle(before, peer_ip):
             _fetch(runner, _WARMUP_PATH)  # Best effort; discard even matching payload.
         elif index + 1 < attempts and not _sleep(runner):
             raise GuestFailure('status-transport-invalid')
