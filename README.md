@@ -35,7 +35,7 @@ These boolean inputs are mutually exclusive. Leave both unset for the ordinary f
 
 ## Local checks
 
-Run from the repository root with `pytest`, `PyYAML`, `shellcheck` and `yamllint` installed (for example, `uv run --no-project --with pytest --with pyyaml python -m pytest` if the Python packages are not installed in the current environment). The runner preflight provisions an isolated Python venv with both pytest and PyYAML, then runs the full pytest suite (including Python host and serial-capture tests) in addition to the unittest and harness contracts:
+Run from the repository root with `pytest`, `PyYAML`, `shellcheck` and `yamllint` installed (for example, `uv run --no-project --with pytest --with pyyaml python -m pytest` if the Python packages are not installed in the current environment). The runner preflight provisions an isolated Python venv with both pytest and PyYAML, then runs the full pytest suite (including Python host and serial-capture tests), unittest and harness contracts **with that same venv interpreter** rather than assuming system Python has PyYAML:
 
 ```sh
 python3 -m unittest discover
