@@ -1,5 +1,4 @@
 """Behavior tests for the scoped, state-preserving fixture server transition."""
-import json
 import os
 import subprocess
 from pathlib import Path
@@ -180,6 +179,12 @@ def test_management_api_must_report_exactly_bootstrapped_instance(tmp_path):
         assert (location / 'state/server-transition-stage').read_text() == expected + '\n', name
         assert not list(work.glob('.server-check.*'))
         assert 'SYNTHETIC_BODY_SECRET' not in result.stdout + result.stderr
+
+
+def test_success_diagnostic_binds_verified_container_id(tmp_path):
+    result, _, _ = run(tmp_path, missing_health=True)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == 'SERVER-CONTAINER-ID: ' + 'b'*64
 
 
 def test_bootstrapped_instance_accepts_exact_size_ceiling(tmp_path):

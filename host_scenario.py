@@ -255,13 +255,18 @@ def migrate_server(config, fixture, evidence, guest_ip, *, collector=None, pause
     await_client_prefix(evidence, config.fixture_version, config.candidate_version,
                         collector=collector, attempts=1, pause=pause)
     try:
-        run_checked([str(ROOT / 'fixtures/upstream/upgrade-server.sh'), str(config.fixture_work),
-                     config.fixture_version, config.candidate_version, str(stage_file)],
-                    timeout=300, capture_private=False)
+        helper_result = run_checked([str(ROOT / 'fixtures/upstream/upgrade-server.sh'), str(config.fixture_work),
+                                     config.fixture_version, config.candidate_version, str(stage_file)],
+                                    timeout=300)
     except HostGateError:
         raise HostGateError('server_transition_failed', _stage(stage_file)) from None
+    helper_match = re.fullmatch(
+        r'Server migration verified \(image, management API, mounts\)\nSERVER-CONTAINER-ID: ([a-f0-9]{64})\n',
+        helper_result)
+    if helper_match is None:
+        raise HostGateError('server_image_invalid')
     server_after, new_id = _server_image(config, config.candidate_version, upgraded=True)
-    if new_id == old_id:
+    if new_id == old_id or new_id != helper_match[1]:
         raise HostGateError('server_image_invalid')
     after = _peer_status(config, fixture, 'reference_after_changed')
     _identity(config, fixture, fixture.peer_ip, 'reference-peer-id', 'compare', 'reference_after_changed')

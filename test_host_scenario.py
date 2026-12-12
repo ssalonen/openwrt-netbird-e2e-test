@@ -235,16 +235,42 @@ def test_server_image_mismatch_or_reused_container_blocks_resume():
             ([(NEW, 'a'*64)], 'server_image_invalid', 0),
             ([(BASE, 'a'*64), (BASE, 'b'*64)], 'server_image_invalid', 1),
             ([(BASE, 'a'*64), (NEW, 'a'*64)], 'server_image_invalid', 1)):
+            def cli(argv, **kwargs):
+                if argv[0].endswith('upgrade-server.sh'):
+                    return 'Server migration verified (image, management API, mounts)\nSERVER-CONTAINER-ID: ' + 'b'*64 + '\n'
+                return status
             with patch('host_scenario._server_image', side_effect=(
                     [HostGateError(reason)] if helper_calls == 0 else
                     [observations[0], HostGateError(reason) if observations[1][0] == BASE else observations[1]])), \
                  patch('host_scenario._container_owned', return_value='b'*64), \
-                 patch('host_scenario.run_checked', return_value=status) as command:
+                 patch('host_scenario.run_checked', side_effect=cli) as command:
                 with unittest.TestCase().assertRaises(HostGateError) as error:
                     migrate_server(c, fixture, SerialEvidence(c.state / 'console.log'), '100.4.5.6')
                 assert error.exception.reason == reason
                 assert sum(call.args[0][0].endswith('upgrade-server.sh') for call in command.call_args_list) == helper_calls
                 assert not (c.state / 'config/continue-server-upgrade').exists()
+
+
+def test_server_helper_verified_id_must_match_measured_new_container():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c.state.mkdir()
+        (c.state / 'config').mkdir()
+        (c.state / 'console.log').write_bytes(PREFIX)
+        fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
+                                        'peer_token': 'owned'})()
+        status = 'Management: Connected\nSignal: Connected\nNetBird IP: 100.4.5.7\nDaemon version: 0.82.0\n'
+        def cli(argv, **kwargs):
+            if argv[0].endswith('upgrade-server.sh'):
+                return 'Server migration verified (image, management API, mounts)\nSERVER-CONTAINER-ID: ' + 'c'*64 + '\n'
+            return status
+        with patch('host_scenario._server_image', side_effect=[(BASE, 'a'*64), (NEW, 'b'*64)]), \
+             patch('host_scenario._container_owned', return_value='b'*64), \
+             patch('host_scenario.run_checked', side_effect=cli):
+            with unittest.TestCase().assertRaises(HostGateError) as error:
+                migrate_server(c, fixture, SerialEvidence(c.state / 'console.log'), '100.4.5.6')
+            assert error.exception.reason == 'server_image_invalid'
+        assert not (c.state / 'config/continue-server-upgrade').exists()
 
 
 def test_server_migration_runs_after_real_prefix_and_stages_are_fixed():
@@ -264,7 +290,7 @@ def test_server_migration_runs_after_real_prefix_and_stages_are_fixed():
         def cli(argv, **kwargs):
             if argv[0].endswith('upgrade-server.sh'):
                 assert not (c.state / 'config/continue-server-upgrade').exists()
-                return ''
+                return 'Server migration verified (image, management API, mounts)\nSERVER-CONTAINER-ID: ' + 'b'*64 + '\n'
             return status
         with patch('host_scenario._server_image', side_effect=[(BASE, 'a'*64), (NEW, 'b'*64)]) as images, \
              patch('host_scenario._container_owned', return_value='b'*64), \
@@ -398,9 +424,13 @@ def test_failed_resume_signal_yields_fixed_reason_after_migration():
         fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
                                         'peer_token': 'owned'})()
         status = 'Management: Connected\nSignal: Connected\nNetBird IP: 100.4.5.7\nDaemon version: 0.82.0\n'
+        def cli(argv, **kwargs):
+            if argv[0].endswith('upgrade-server.sh'):
+                return 'Server migration verified (image, management API, mounts)\nSERVER-CONTAINER-ID: ' + 'b'*64 + '\n'
+            return status
         with patch('host_scenario._server_image', side_effect=[(BASE, 'a'*64), (NEW, 'b'*64)]), \
              patch('host_scenario._container_owned', return_value='b'*64), \
-             patch('host_scenario.run_checked', return_value=status):
+             patch('host_scenario.run_checked', side_effect=cli):
             with unittest.TestCase().assertRaises(HostGateError) as error:
                 migrate_server(c, fixture, SerialEvidence(c.state / 'console.log'), '100.4.5.6')
             assert error.exception.reason == 'resume_signal_failed'

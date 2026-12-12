@@ -199,6 +199,7 @@ except (ValueError, KeyError, TypeError, IndexError):
 PY
                             then
                                 echo 'Server migration verified (image, management API, mounts)'
+                                printf 'SERVER-CONTAINER-ID: %s\n' "$container_id"
                                 exit 0
                             else
                                 stage=verify_health_network_invalid
