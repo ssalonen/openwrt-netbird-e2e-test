@@ -58,6 +58,30 @@ class FailureFilterTests(unittest.TestCase):
                                                  MARKERS[3], MARKERS[4], MARKERS[5],
                                                  MARKERS[6], MARKERS[0], MARKERS[1])][-8:])
 
+    def test_outside_section_filter_requires_first_terminal_paired_failure(self):
+        for phase in ('pre', 'post'):
+            diag = ('E2E-TRANSPORT-DIAG: ' + phase + '-parser-rejected').encode()
+            category = ('E2E-PARSER-CATEGORY: ' + phase + '-outside-section').encode()
+            section = ('E2E-OUTSIDE-SECTION: ' + phase + '-events').encode()
+            fail = b'FAIL: status-transport-invalid'
+            valid = b'\n'.join((diag, category, section, fail)) + b'\n'
+            for data, expected in (
+                (valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                (section + b'\n', False),
+                (valid.replace(diag, b'E2E-TRANSPORT-DIAG: pre-target-missing'), False),
+                (valid.replace(category, b'E2E-PARSER-CATEGORY: pre-peer-field'), False),
+                (valid.replace(section, section + b'\r\r'), False),
+                (valid.replace(section, section + SECRET), False),
+                (valid.replace(section, b'prefix' + section), False),
+                (valid.replace(section, section + b'\x00'), False),
+                (valid.replace(section + b'\n', section + b'\nnoise\n'), False),
+                (b'FAIL: package-invalid\n' + valid, False),
+                (valid[:-1], False),
+            ):
+                with self.subTest(phase=phase, data=data):
+                    result = self.run_filter(b'password=' + SECRET + b'\n' + data)
+                    self.assertEqual(section.decode() in result, expected)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -255,6 +255,47 @@ def test_post_parser_category_pairs_only_with_post_parser_diagnostic():
                                      'E2E-PARSER-CATEGORY: post-outside-section\n'
                                      'FAIL: status-transport-invalid\n')
 
+def test_outside_section_requires_exact_adjacent_matching_category_and_first_failure():
+    pre = b'E2E-TRANSPORT-DIAG: pre-parser-rejected'
+    category = b'E2E-PARSER-CATEGORY: pre-outside-section'
+    section = b'E2E-OUTSIDE-SECTION: pre-events'
+    fail = b'FAIL: status-transport-invalid'
+    valid = b'\n'.join((pre, category, section, fail)) + b'\n'
+    cases = ((valid, True), (valid.replace(b'\n', b'\r\n'), True),
+             (valid.replace(section, b'E2E-OUTSIDE-SECTION: post-events'), False),
+             (valid.replace(pre, b'E2E-TRANSPORT-DIAG: post-parser-rejected'), False),
+             (valid.replace(category, b'E2E-PARSER-CATEGORY: pre-outside-field'), False),
+             (valid.replace(section, section + b' SYNTHETIC_SECRET'), False),
+             (valid.replace(section, section + b'\r\r'), False),
+             (valid.replace(section, section + b'\x00'), False),
+             (valid.replace(section, section + b'\v'), False),
+             (valid.replace(section, b'SYNTHETIC_SECRET ' + section), False),
+             (valid.replace(section + b'\n', b''), False),
+             (valid.replace(section + b'\n', section + b'\nnoise\n'), False),
+             (valid.replace(fail + b'\n', b'FAIL: package-invalid\n' + fail + b'\n'), False),
+             (b'FAIL: unknown\n' + valid, False), (valid[:-1], False))
+    for data, expected in cases:
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'log'
+            log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
+            evidence = SerialEvidence(log)
+            assert evidence.outside_section_record() == (section.decode() if expected else None)
+            output = StringIO()
+            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+            assert (section.decode() + '\n' in output.getvalue()) == expected
+            assert 'SYNTHETIC_SECRET' not in output.getvalue()
+    with TemporaryDirectory() as tmp:
+        log = Path(tmp) / 'log'
+        log.write_bytes(valid.replace(b'pre-', b'post-'))
+        output = StringIO()
+        with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+            await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
+        assert output.getvalue() == ('E2E-TRANSPORT-DIAG: post-parser-rejected\n'
+                                     'E2E-PARSER-CATEGORY: post-outside-section\n'
+                                     'E2E-OUTSIDE-SECTION: post-events\n'
+                                     'FAIL: status-transport-invalid\n')
+
 def test_outside_label_requires_exact_adjacent_matching_category_and_first_terminal_failure():
     pre = b'E2E-TRANSPORT-DIAG: pre-parser-rejected'
     category = b'E2E-PARSER-CATEGORY: pre-outside-field'

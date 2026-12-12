@@ -103,6 +103,11 @@ OUTSIDE_LABELS = {
                   'quantum-resistance', 'lazy-connection', 'ssh-server',
                   'networks', 'session-expires', 'peers-count', 'unknown')
 }
+OUTSIDE_SECTIONS = {
+    'E2E-OUTSIDE-SECTION: ' + phase + '-' + section
+    for phase in ('pre', 'post')
+    for section in ('events', 'relays', 'nameservers', 'ssh', 'heading', 'unknown')
+}
 FETCH_REASONS = {
     'management-not-connected', 'signal-not-connected',
     'target-ip-not-in-status', 'required-transport-not-in-status',
@@ -183,10 +188,24 @@ def has_fixed_failure(path):
 def main(path):
     markers = STAGES | FAILURES | {'E2E-FETCH-DIAG: ' + reason for reason in FETCH_REASONS}
     fixed = {entry.encode('ascii') for entry in markers | TRANSPORT_DIAGNOSTICS | PARSER_CATEGORIES | OUTSIDE_LABELS}
+    sections = {entry.encode('ascii') for entry in OUTSIDE_SECTIONS}
     candidate = re.compile(rb'E2E-CANDIDATE-ACTUAL: (?:unavailable|[0-9]+\.[0-9]+\.[0-9]+ [0-9]+\.[0-9]+\.[0-9]+)')
     safe = []
-    for raw in lf_records(path):
-        record = raw.removesuffix(b'\r')
+    records = [raw.removesuffix(b'\r') for raw in lf_records(path)]
+    first_failure = next((index for index, record in enumerate(records)
+                          if record.startswith(b'FAIL: ')), None)
+    paired_section = None
+    if first_failure is not None and first_failure >= 3 and records[first_failure] == b'FAIL: status-transport-invalid':
+        diag, category, section = records[first_failure - 3:first_failure]
+        for phase in (b'pre', b'post'):
+            if (diag == b'E2E-TRANSPORT-DIAG: ' + phase + b'-parser-rejected'
+                    and category == b'E2E-PARSER-CATEGORY: ' + phase + b'-outside-section'
+                    and section in sections and section.startswith(b'E2E-OUTSIDE-SECTION: ' + phase + b'-')):
+                paired_section = first_failure - 1
+    for index, record in enumerate(records):
+        if index == paired_section:
+            safe.append(record.decode('ascii'))
+            continue
         if record in fixed or candidate.fullmatch(record):
             safe.append(record.decode('ascii'))
     for line in safe[-8:]:

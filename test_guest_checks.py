@@ -16,6 +16,7 @@ from guest_checks import (
     target_state,
     ParserRejection,
     OutsideFieldLabel,
+    OutsideSection,
     outside_field_label,
 )
 
@@ -66,6 +67,41 @@ def assert_failure(case, action):
 
 class GuestChecksTests(unittest.TestCase):
     failure = assert_failure
+
+    def test_outside_section_tracks_source_boundary_without_status_content(self):
+        base = full_detail_status('P2P')
+        cases = (
+            (base.replace('Events: No events recorded', 'Events:\n  malformed ' + SECRET), 'events'),
+            (base.replace('Events: No events recorded', 'Events: ' + SECRET), 'heading'),
+            (base.replace('Events: No events recorded', 'Events:\nOS: linux/amd64'), 'events'),
+            (base.replace('  [stun:relay.example.invalid:3478] is Available', '  malformed ' + SECRET), 'relays'),
+            (base.replace('  [192.0.2.53:53] for [.] is Available', '  malformed ' + SECRET), 'nameservers'),
+            (base.replace('SSH Server: Disabled', 'SSH Server: Enabled\n  malformed ' + SECRET), 'ssh'),
+            (base.replace('Relays: \n', 'Relays: ' + SECRET + '\n'), 'heading'),
+            (base.replace('  [stun:relay.example.invalid:3478] is Available',
+                          'Nameservers: ' + SECRET), 'relays'),
+            (base.replace('  [192.0.2.53:53] for [.] is Available',
+                          'SSH Server: ' + SECRET), 'nameservers'),
+            (base + 'Events: No events recorded\n', 'unknown'),
+        )
+        for sample, expected in cases:
+            for newline in ('\n', '\r\n'):
+                with self.subTest(section=expected, newline=repr(newline)):
+                    with self.assertRaises(GuestFailure) as caught:
+                        target_state(sample.replace('\n', newline), '100.99.1.3')
+                    error = caught.exception
+                    self.assertEqual(error.category, ParserRejection.OUTSIDE_SECTION)
+                    self.assertEqual(error.outside_section.value, expected)
+                    self.assertIsNone(error.outside_label)
+                    self.assertNotIn(SECRET, repr(error))
+        with self.assertRaises(ValueError):
+            GuestFailure('status-transport-invalid', ParserRejection.OUTSIDE_SECTION,
+                         outside_section=SECRET)
+        with self.assertRaises(ValueError):
+            GuestFailure('status-transport-invalid', ParserRejection.OUTSIDE_FIELD,
+                         outside_section=OutsideSection.EVENTS)
+        with self.assertRaises(ValueError):
+            GuestFailure('payload-invalid', outside_section=OutsideSection.UNKNOWN)
 
     def test_outside_field_label_is_closed_and_only_attached_at_actual_rejection(self):
         base = full_detail_status('P2P')

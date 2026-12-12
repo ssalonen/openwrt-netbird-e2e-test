@@ -137,6 +137,35 @@ class ProofTests(unittest.TestCase):
             self.assertEqual(markers, ['E2E-OUTSIDE-LABEL: ' + expected] if expected else [])
             self.assertNotIn(SECRET, output.getvalue())
 
+    def test_terminal_outside_section_is_fixed_phase_paired_and_not_stale(self):
+        bad = full_detail_status('P2P').replace(
+            '  [stun:relay.example.invalid:3478] is Available', '  malformed ' + SECRET)
+        for statuses, expected in (([bad], 'pre-relays'),
+                                   ([status(), bad], 'post-relays'),
+                                   ([bad, status('Relayed')], None)):
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                self.failure(lambda: self.prove(Runner(statuses), attempts=2 if expected is None else 1),
+                             'status-transport-invalid')
+            markers = [line for line in output.getvalue().splitlines()
+                       if line.startswith('E2E-OUTSIDE-SECTION: ')]
+            self.assertEqual(markers, ['E2E-OUTSIDE-SECTION: ' + expected] if expected else [])
+            self.assertNotIn(SECRET, output.getvalue())
+
+    def test_outside_section_allowlist_parity(self):
+        import importlib.util
+        from pathlib import Path
+        from guest_checks import OutsideSection
+        from host_scenario import _outside_sections
+        spec = importlib.util.spec_from_file_location('guest_failure', Path(__file__).with_name('guest-failure.py'))
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.OUTSIDE_SECTIONS,
+                         {'E2E-OUTSIDE-SECTION: ' + phase + '-' + section.value
+                          for phase in ('pre', 'post') for section in OutsideSection})
+        self.assertEqual(_outside_sections(), {entry.encode('ascii') for entry in module.OUTSIDE_SECTIONS})
+
     def test_outside_label_filter_allowlist_matches_closed_guest_enum(self):
         import importlib.util
         from pathlib import Path

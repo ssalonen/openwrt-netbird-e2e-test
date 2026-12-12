@@ -23,6 +23,15 @@ class ParserRejection(str, Enum):
     OUTSIDE_SECTION = 'outside-section'
 
 
+class OutsideSection(str, Enum):
+    EVENTS = 'events'
+    RELAYS = 'relays'
+    NAMESERVERS = 'nameservers'
+    SSH = 'ssh'
+    HEADING = 'heading'
+    UNKNOWN = 'unknown'
+
+
 class OutsideFieldLabel(str, Enum):
     OS = 'os'
     DAEMON_VERSION = 'daemon-version'
@@ -78,7 +87,8 @@ class GuestFailure(Exception):
                         'package-invalid', 'state-invalid', 'payload-invalid'))
 
     def __init__(self, code, category: ParserRejection | None = None,
-                 outside_label: OutsideFieldLabel | None = None):
+                 outside_label: OutsideFieldLabel | None = None,
+                 outside_section: OutsideSection | None = None):
         if code not in self._CODES:
             raise ValueError('invalid-guest-failure-code')
         if category is not None and (code != 'status-transport-invalid' or not isinstance(category, ParserRejection)):
@@ -86,9 +96,13 @@ class GuestFailure(Exception):
         if outside_label is not None and (category is not ParserRejection.OUTSIDE_FIELD
                                           or not isinstance(outside_label, OutsideFieldLabel)):
             raise ValueError('invalid-outside-label')
+        if outside_section is not None and (category is not ParserRejection.OUTSIDE_SECTION
+                                            or not isinstance(outside_section, OutsideSection)):
+            raise ValueError('invalid-outside-section')
         self.code = code
         self.category = category
         self.outside_label = outside_label
+        self.outside_section = outside_section
         super().__init__(code)
 
 
@@ -186,9 +200,11 @@ def target_state(status: str, peer_ip: str) -> str | None:
     """Parse all peer records strictly; return exact target state or None if absent."""
     if not re.fullmatch(r'100\.[0-9]+\.[0-9]+\.[0-9]+', peer_ip):
         raise GuestFailure('status-transport-invalid')
-    def reject(category: ParserRejection, line: str | None = None):
+    def reject(category: ParserRejection, line: str | None = None,
+               boundary: OutsideSection | None = None):
         raise GuestFailure('status-transport-invalid', category,
-                           outside_field_label(line) if category is ParserRejection.OUTSIDE_FIELD and line is not None else None)
+                           outside_field_label(line) if category is ParserRejection.OUTSIDE_FIELD and line is not None else None,
+                           boundary)
 
     management = signal = False
     peers = False
@@ -229,7 +245,8 @@ def target_state(status: str, peer_ip: str) -> str | None:
         if not peers:
             if line.startswith('Events:'):
                 if events_seen or line not in ('Events:', 'Events: No events recorded'):
-                    reject(ParserRejection.OUTSIDE_SECTION)
+                    reject(ParserRejection.OUTSIDE_SECTION, boundary=(
+                        OutsideSection.UNKNOWN if events_seen else OutsideSection.HEADING))
                 events_seen = True
                 section = 'events' if line == 'Events:' else None
                 event_phase = 'entry' if section else None
@@ -237,7 +254,7 @@ def target_state(status: str, peer_ip: str) -> str | None:
             if section == 'events':
                 if line.startswith('OS:'):
                     if event_phase not in ('time', 'metadata'):
-                        reject(ParserRejection.OUTSIDE_SECTION)
+                        reject(ParserRejection.OUTSIDE_SECTION, boundary=OutsideSection.EVENTS)
                     section = None
                 elif _EVENT_HEADER.fullmatch(line) and event_phase in ('entry', 'time', 'metadata'):
                     event_phase = 'message'
@@ -252,8 +269,9 @@ def target_state(status: str, peer_ip: str) -> str | None:
                     event_phase = 'metadata'
                     continue
                 else:
-                    reject(ParserRejection.OUTSIDE_SECTION)
+                    reject(ParserRejection.OUTSIDE_SECTION, boundary=OutsideSection.EVENTS)
             if section in ('relays', 'nameservers', 'ssh'):
+                previous_section = OutsideSection(section)
                 detail_section = True
                 if section == 'relays' and _RELAY_DETAIL.fullmatch(line):
                     continue
@@ -267,6 +285,7 @@ def target_state(status: str, peer_ip: str) -> str | None:
                         continue
                 section = None
             else:
+                previous_section = OutsideSection.UNKNOWN
                 detail_section = False
             for label in ('NetBird IP', 'NetBird IPv6'):
                 if line.startswith(label + ': '):
@@ -275,7 +294,7 @@ def target_state(status: str, peer_ip: str) -> str | None:
                     outer_ips.add(label)
             if line.startswith('NetBird IPv6: '):
                 if detail_section:
-                    reject(ParserRejection.OUTSIDE_SECTION)
+                    reject(ParserRejection.OUTSIDE_SECTION, boundary=previous_section)
                 if not _status_ipv6(line[len('NetBird IPv6: '):]):
                     reject(ParserRejection.OUTSIDE_FIELD, line)
                 continue
@@ -283,7 +302,11 @@ def target_state(status: str, peer_ip: str) -> str | None:
                 category = (ParserRejection.OUTSIDE_SECTION if detail_section or section is not None or
                             line.startswith(('Relays:', 'Nameservers:', 'SSH Server:', 'Events:')) else
                             ParserRejection.OUTSIDE_FIELD)
-                reject(category, line)
+                boundary = (previous_section if detail_section else
+                            OutsideSection.EVENTS if section == 'events' else
+                            OutsideSection.HEADING if line.startswith(('Relays:', 'Nameservers:', 'SSH Server:', 'Events:')) else
+                            OutsideSection.UNKNOWN)
+                reject(category, line, boundary if category is ParserRejection.OUTSIDE_SECTION else None)
             if line.startswith('Relays: '):
                 section = 'relays'
             elif line.startswith('Nameservers: '):
