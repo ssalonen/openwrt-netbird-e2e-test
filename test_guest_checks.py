@@ -1,5 +1,7 @@
 """Synthetic, private-data-safe tests of guest-only proof primitives."""
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,13 +20,16 @@ def status(kind='P2P'):
             'Management: Connected to http://192.0.2.1\nSignal: Connected to http://192.0.2.1\n')
 
 
+def assert_failure(case, action):
+    with case.assertRaises(GuestFailure) as caught:
+        action()
+    case.assertRegex(str(caught.exception), r'^[a-z][a-z0-9_-]+$')
+    case.assertNotIn(SECRET, str(caught.exception))
+    case.assertNotIn('100.99.1', str(caught.exception))
+
+
 class GuestChecksTests(unittest.TestCase):
-    def failure(self, action):
-        with self.assertRaises(GuestFailure) as caught:
-            action()
-        self.assertRegex(str(caught.exception), r'^[a-z][a-z0-9_-]+$')
-        self.assertNotIn(SECRET, str(caught.exception))
-        self.assertNotIn('100.99.1', str(caught.exception))
+    failure = assert_failure
 
     def test_versions_are_exact_and_unique(self):
         self.assertEqual(parse_versions(status()), ('0.82.0', '0.84.0'))
@@ -33,6 +38,18 @@ class GuestChecksTests(unittest.TestCase):
                           status().replace('CLI version: 0.84.0', 'CLI version: 0.84.0\nCLI version: 0.84.0')):
             with self.subTest(malformed=malformed):
                 self.failure(lambda: parse_versions(malformed + SECRET))
+
+    def test_status_records_reject_embedded_controls_but_accept_crlf(self):
+        self.assertEqual(parse_versions(status().replace('\n', '\r\n')), ('0.82.0', '0.84.0'))
+        self.assertEqual(target_transport(status().replace('\n', '\r\n'), '100.99.1.3'), 'P2P')
+        for control in ('\r', '\v', '\f', '\x00', '\x1b', '\x7f', '\x85', '\u2028'):
+            with self.subTest(control=repr(control)):
+                self.failure(lambda: parse_versions(status().replace('Daemon version: 0.82.0',
+                                    'Daemon version:' + control + ' 0.82.0')))
+                self.failure(lambda: target_transport(status().replace('NetBird IP: 100.99.1.3',
+                                    'NetBird IP:' + control + ' 100.99.1.3'), '100.99.1.3'))
+        self.failure(lambda: parse_versions(status().replace('CLI version: 0.84.0',
+                                    'CLI version: 0.84.0\rX')))
 
     def test_transport_requires_one_connected_target_and_control_plane(self):
         self.assertEqual(target_transport(status(), '100.99.1.3'), 'P2P')
@@ -48,6 +65,17 @@ class GuestChecksTests(unittest.TestCase):
                 self.failure(lambda: target_transport(malformed + SECRET, '100.99.1.3'))
         self.failure(lambda: target_transport(status() + SECRET, '100.*.1.3'))
 
+    def test_malformed_peer_header_and_duplicate_even_invalid_fields_fail(self):
+        for bad in (status().replace('reference.example.invalid:', 'reference malformed:'),
+                    status().replace('Status: Connected -- detail --\n  Connection type: P2P\nOS:',
+                                     'Status: Disconnected\n  Status: Connected\n  Connection type: P2P\nOS:'),
+                    status().replace('Connection type: P2P\nOS:',
+                                     'Connection type: Idle\n  Connection type: P2P\nOS:'),
+                    status().replace('NetBird IP: 100.99.1.3/16',
+                                     'NetBird IP: invalid\n  NetBird IP: 100.99.1.3/16')):
+            with self.subTest(bad=bad):
+                self.failure(lambda: target_transport(bad, '100.99.1.3'))
+
     def test_apk_inventory_requires_one_exact_name_version_release(self):
         db = 'P:netbird\nV:0.82.0-r1\nA:x86_64\n\nP:other\nV:1-r1\n'
         self.assertEqual(installed_package(db, 'netbird'), ('0.82.0', '1'))
@@ -62,7 +90,8 @@ class GuestChecksTests(unittest.TestCase):
         self.failure(lambda: installed_package(db + SECRET, 'missing'))
 
 
-class StateTests(GuestChecksTests):
+class StateTests(unittest.TestCase):
+    failure = assert_failure
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -133,6 +162,95 @@ class StateTests(GuestChecksTests):
         profiles.rename(self.root / 'actual-profiles')
         profiles.symlink_to(self.root / 'actual-profiles', target_is_directory=True)
         self.failure(lambda: StateSnapshot.capture(self.root))
+
+    def test_duplicate_private_json_keys_are_rejected(self):
+        for bad in ('{"PrivateKey":"wrong", "PrivateKey":"' + SECRET + '",'
+                    '"ManagementURL":{"Scheme":"http","Host":"x"}}',
+                    '{"PrivateKey":"' + SECRET + '","ManagementURL":{"Scheme":"ftp",'
+                    '"Scheme":"http","Host":"x"}}',
+                    '{"PrivateKey":"' + SECRET + '","ManagementURL":{"Scheme":"http",'
+                    '"Host":"bad","Host":"x"}}'):
+            (self.root / 'default.json').write_text(bad)
+            self.failure(lambda: StateSnapshot.capture(self.root))
+
+    def test_state_root_and_ancestor_symlinks_are_rejected(self):
+        link = self.root.parent / (self.root.name + '-link')
+        link.symlink_to(self.root, target_is_directory=True)
+        self.addCleanup(link.unlink)
+        self.failure(lambda: StateSnapshot.capture(link))
+        ancestor = self.root / 'ancestor'
+        ancestor.mkdir()
+        (ancestor / 'state').mkdir()
+        (ancestor / 'state' / 'default.json').write_text(json.dumps(self.config))
+        link2 = self.root / 'ancestor-link'
+        link2.symlink_to(ancestor, target_is_directory=True)
+        self.failure(lambda: StateSnapshot.capture(link2 / 'state'))
+
+    def test_state_errors_have_no_private_exception_context(self):
+        self.config.pop('PrivateKey')
+        self.save()
+        with self.assertRaises(GuestFailure) as caught:
+            StateSnapshot.capture(self.root)
+        self.assertIsNone(caught.exception.__context__)
+
+    def test_private_checkpoint_survives_new_process_and_migration(self):
+        checkpoint = self.root / 'checkpoint'
+        snapshot = StateSnapshot.capture(self.root)
+        snapshot.save(checkpoint)
+        self.assertEqual(checkpoint.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(SECRET, checkpoint.read_text())
+        subprocess.run([sys.executable, '-c',
+                        'from pathlib import Path; from guest_checks import StateSnapshot; '
+                        'StateSnapshot.load(Path(__import__("sys").argv[1])).verify('
+                        'Path(__import__("sys").argv[2]), migrated=False)',
+                        str(checkpoint), str(self.root)], check=True)
+        (self.root / 'profiles.v1').mkdir()
+        loaded = StateSnapshot.load(checkpoint)
+        loaded.verify(self.root, migrated=True)
+        loaded.save(checkpoint)
+        replaced = self.root / 'profiles.old'
+        (self.root / 'profiles.v1').rename(replaced)
+        (self.root / 'profiles.v1').mkdir()
+        self.failure(lambda: StateSnapshot.load(checkpoint).verify(self.root, migrated=True))
+
+    def test_checkpoint_rejects_malformed_duplicate_symlink_and_tamper(self):
+        checkpoint = self.root / 'checkpoint'
+        StateSnapshot.capture(self.root).save(checkpoint)
+        valid = checkpoint.read_text()
+        for bad in (valid + valid, valid.replace('v1', 'v2', 1),
+                    valid.replace('absent', 'nonsense', 1), valid.replace('a', 'Z', 1),
+                    valid + SECRET):
+            with self.subTest(bad=bad):
+                checkpoint.write_text(bad)
+                self.failure(lambda: StateSnapshot.load(checkpoint))
+        checkpoint.write_text(valid)
+        digest = valid.splitlines()[1].split(' ')[0]
+        changed = ('0' if digest[0] != '0' else '1') + digest[1:]
+        checkpoint.write_text(valid.replace(digest, changed, 1))
+        self.failure(lambda: StateSnapshot.load(checkpoint).verify(self.root, migrated=False))
+        checkpoint.write_text(valid)
+        checkpoint.chmod(0o644)
+        self.failure(lambda: StateSnapshot.load(checkpoint))
+        checkpoint.chmod(0o600)
+        original = self.root / 'original'
+        checkpoint.rename(original)
+        checkpoint.symlink_to(original)
+        self.failure(lambda: StateSnapshot.load(checkpoint))
+        self.failure(lambda: StateSnapshot.capture(self.root).save(checkpoint))
+
+    def test_checkpoint_parent_symlink_and_existing_profile_inode(self):
+        profiles = self.root / 'profiles.v1'
+        profiles.mkdir()
+        checkpoint = self.root / 'checkpoint'
+        StateSnapshot.capture(self.root).save(checkpoint)
+        StateSnapshot.load(checkpoint).verify(self.root, migrated=True)
+        alias = self.root / 'alias'
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.failure(lambda: StateSnapshot.load(alias / 'checkpoint'))
+        self.failure(lambda: StateSnapshot.capture(self.root).save(alias / 'checkpoint'))
+        profiles.rename(self.root / 'old-profiles')
+        profiles.mkdir()
+        self.failure(lambda: StateSnapshot.load(checkpoint).verify(self.root, migrated=True))
 
 
 if __name__ == '__main__':

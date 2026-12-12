@@ -5,7 +5,9 @@ exception. The guest's sha256sum utility avoids OpenWrt's split _hashlib/ssl.
 """
 
 import json
+import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 
@@ -29,10 +31,23 @@ _PEER = re.compile(r'^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+:$')
 _PACKAGE_VERSION = re.compile(r'^([0-9]+\.[0-9]+\.[0-9]+)-r([0-9]+)$')
 
 
+def _status_lines(status, code):
+    # Complete LF records, with at most one optional CR immediately before LF.
+    if not status.endswith('\n'):
+        raise GuestFailure(code)
+    lines = []
+    for raw in status.split('\n')[:-1]:
+        line = raw[:-1] if raw.endswith('\r') else raw
+        if any(not c.isprintable() and c != '\t' for c in line):
+            raise GuestFailure(code)
+        lines.append(line)
+    return lines
+
+
 def parse_versions(status: str) -> tuple[str, str]:
     """Require one exact measured daemon and CLI version, independently."""
     found = {}
-    for line in status.splitlines():
+    for line in _status_lines(status, 'status-versions-invalid'):
         if re.match(r'^\s*(?:Daemon version|CLI version):', line):
             match = _VERSION.fullmatch(line)
             if match is None or match[1] in found:
@@ -56,7 +71,7 @@ def target_transport(status: str, peer_ip: str) -> str:
         if current is not None and current['ip'] == peer_ip:
             matches.append(current)
 
-    for line in status.splitlines():
+    for line in _status_lines(status, 'status-transport-invalid'):
         if re.match(r'^\s*Management:\s*Connected(?:\s|$)', line):
             management = True
         if re.match(r'^\s*Signal:\s*Connected(?:\s|$)', line):
@@ -76,27 +91,32 @@ def target_transport(status: str, peer_ip: str) -> str:
         item = line.strip()
         if _PEER.fullmatch(item):
             finish()
-            current = {'ip': None, 'connected': False, 'transport': None, 'duplicate': False}
+            current = {'ip': None, 'connected': False, 'transport': None, 'seen': set()}
             continue
+        if item.endswith(':') and not item.startswith(('NetBird IP:', 'Status:', 'Connection type:')):
+            raise GuestFailure('status-transport-invalid')
         if current is None:
             continue
         if item.startswith('NetBird IP:'):
             ip = _IP.fullmatch(item)
-            if current['ip'] is not None:
-                current['duplicate'] = True
+            if 'ip' in current['seen']:
+                raise GuestFailure('status-transport-invalid')
+            current['seen'].add('ip')
             current['ip'] = ip[1] if ip else None
         elif item.startswith('Status:'):
-            if current['connected']:
-                current['duplicate'] = True
+            if 'connected' in current['seen']:
+                raise GuestFailure('status-transport-invalid')
+            current['seen'].add('connected')
             current['connected'] = bool(re.match(r'^Status:\s*Connected(?:\s|$)', item))
         elif item.startswith('Connection type:'):
-            if current['transport'] is not None:
-                current['duplicate'] = True
+            if 'transport' in current['seen']:
+                raise GuestFailure('status-transport-invalid')
+            current['seen'].add('transport')
             value = re.fullmatch(r'Connection type:\s*(P2P|Relayed)\s*', item)
             current['transport'] = value[1] if value else None
     if peers:
         finish()
-    if (not management or not signal or len(matches) != 1 or matches[0]['duplicate']
+    if (not management or not signal or len(matches) != 1
             or not matches[0]['connected'] or matches[0]['transport'] is None):
         raise GuestFailure('status-transport-invalid')
     return matches[0]['transport']
@@ -122,12 +142,31 @@ def installed_package(db: str, name: str) -> tuple[str, str]:
     return version[1], version[2]
 
 
+def _unique_pairs(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError('duplicate-json-key')
+        value[key] = item
+    return value
+
+
+def _safe_ancestry(path):
+    if '..' in Path(path).parts:
+        raise GuestFailure('state-invalid')
+    path = Path(os.path.abspath(path))
+    for part in (path, *path.parents):
+        if part.is_symlink():
+            raise GuestFailure('state-invalid')
+    return path
+
+
 def _json_file(path):
     value = None
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
             raise GuestFailure('state-invalid')
-        value = json.loads(path.read_text())
+        value = json.loads(path.read_text(), object_pairs_hook=_unique_pairs)
     except (OSError, UnicodeError, ValueError, TypeError):
         valid = False
     else:
@@ -139,22 +178,25 @@ def _json_file(path):
 
 
 def _digest(value):
+    digest = None
     try:
         result = subprocess.run(['sha256sum'], input=value.encode(), stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, check=True)
         digest = result.stdout.split(b' ', 1)[0].decode('ascii')
-        if not re.fullmatch(r'[0-9a-f]{64}', digest):
-            raise GuestFailure('state-invalid')
-        return digest
     except (OSError, UnicodeError, subprocess.SubprocessError, ValueError):
-        raise GuestFailure('state-invalid') from None
+        pass
+    if digest is None or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise GuestFailure('state-invalid')
+    return digest
 
 
 def _state(root):
+    root = _safe_ancestry(root)
     default = _json_file(root / 'default.json')
     if not isinstance(default, dict):
         raise GuestFailure('state-invalid')
     profiles = root / 'profiles.v1'
+    outcome = None
     try:
         if profiles.is_symlink() or (profiles.exists() and not profiles.is_dir()):
             raise GuestFailure('state-invalid')
@@ -169,13 +211,16 @@ def _state(root):
         if (not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9+/=]+', key)
                 or scheme not in ('http', 'https') or not isinstance(host, str) or not host):
             raise GuestFailure('state-invalid')
-        return _digest(key), _digest(scheme + '|' + host), inode
+        outcome = (_digest(key), _digest(scheme + '|' + host), inode)
     except (OSError, KeyError, TypeError, ValueError):
-        raise GuestFailure('state-invalid') from None
+        pass
+    if outcome is None:
+        raise GuestFailure('state-invalid')
+    return outcome
 
 
 class StateSnapshot:
-    """In-memory high-entropy identity digests and directory continuity."""
+    """Digest-only identity checkpoint, persistent across guest process restarts."""
 
     def __init__(self, key_digest, url_digest, inode):
         self._key_digest = key_digest
@@ -198,3 +243,81 @@ class StateSnapshot:
             if inode is None or (self._migrated_inode is not None and inode != self._migrated_inode):
                 raise GuestFailure('state-invalid')
             self._migrated_inode = inode
+
+    def save(self, path: Path) -> None:
+        """Atomically replace a private 0600 digest-only checkpoint."""
+        path = _safe_ancestry(path.parent) / path.name
+        temporary = path.with_name('.checkpoint-' + os.urandom(16).hex())
+        fd = None
+        try:
+            if path.is_symlink():
+                raise GuestFailure('state-invalid')
+            if path.exists():
+                old = path.stat()
+                if not stat.S_ISREG(old.st_mode) or old.st_nlink != 1 or stat.S_IMODE(old.st_mode) != 0o600:
+                    raise GuestFailure('state-invalid')
+            fields = (self._key_digest, self._url_digest,
+                      str(self._inode) if self._inode is not None else 'absent',
+                      str(self._migrated_inode) if self._migrated_inode is not None else 'absent')
+            content = ('v1\n' + ' '.join(fields) + '\n').encode('ascii')
+            if _CHECKPOINT.fullmatch(content) is None:
+                raise GuestFailure('state-invalid')
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, 'wb') as stream:
+                fd = None
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        except (OSError, UnicodeError, ValueError):
+            failed = True
+        else:
+            failed = False
+        finally:
+            if fd is not None:
+                os.close(fd)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if failed:
+            raise GuestFailure('state-invalid')
+
+    @classmethod
+    def load(cls, path: Path) -> 'StateSnapshot':
+        """Reject noncanonical, duplicated or non-private checkpoints."""
+        path = _safe_ancestry(path.parent) / path.name
+        fields = None
+        fd = None
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_nlink != 1 or info.st_size > 256):
+                raise GuestFailure('state-invalid')
+            with os.fdopen(fd, 'rb') as stream:
+                fd = None
+                content = stream.read(257)
+            fields = _CHECKPOINT.fullmatch(content)
+        except (OSError, ValueError):
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if fields is None:
+            raise GuestFailure('state-invalid')
+        original = None if fields[3] == b'absent' else int(fields[3])
+        migrated = None if fields[4] == b'absent' else int(fields[4])
+        if original is not None and migrated is not None:
+            raise GuestFailure('state-invalid')
+        snapshot = cls(fields[1].decode('ascii'), fields[2].decode('ascii'), original)
+        snapshot._migrated_inode = migrated
+        return snapshot
+
+
+_CHECKPOINT = re.compile(rb'v1\n([0-9a-f]{64}) ([0-9a-f]{64}) (absent|[1-9][0-9]*) (absent|[1-9][0-9]*)\n')
