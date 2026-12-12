@@ -13,6 +13,8 @@ from guest_checks import (
     parse_versions,
     target_idle,
     target_transport,
+    target_state,
+    ParserRejection,
 )
 
 SECRET = 'SyntheticPrivateKeyNeverShow1234='
@@ -62,6 +64,35 @@ def assert_failure(case, action):
 
 class GuestChecksTests(unittest.TestCase):
     failure = assert_failure
+
+    def test_strict_rejection_categories_do_not_expose_status(self):
+        base = full_detail_status('P2P')
+        cases = (
+            (base.replace('Status: Connected', 'Status: Connected\x00' + SECRET), 'record-control'),
+            (base[:-1], 'record-control'),
+            (base.replace('Signal: Connected', 'Signal: Disconnected'), 'control-plane'),
+            (base.replace('Management: Connected to management.example.invalid:443\n', ''), 'control-plane'),
+            (base.replace('reference.example.invalid:', 'bad peer:'), 'peer-header-metadata'),
+            (base.replace('Public key: synthetic-public-key', 'Mystery: ' + SECRET), 'peer-header-metadata'),
+            (base.replace('NetBird IP: 100.99.1.3/16', 'NetBird IP: invalid'), 'peer-field'),
+            (base.replace('Connection type: P2P', 'Connection type: ' + SECRET), 'peer-field'),
+            (base.replace('Status: Connected', 'Status: Idle'), 'target-state'),
+            (base.replace('OS: linux/amd64', 'OS: ' + SECRET), 'outside-field'),
+            (base.replace('  [stun:relay.example.invalid:3478] is Available', '  malformed ' + SECRET), 'outside-section'),
+            (base.replace('  [192.0.2.53:53] for [.] is Available', '  malformed ' + SECRET), 'outside-section'),
+            (base.replace('Events: No events recorded', 'Events:\n  malformed ' + SECRET), 'outside-section'),
+            (base.replace('SSH Server: Disabled', 'SSH Server: Enabled\n  malformed ' + SECRET), 'outside-section'),
+        )
+        for sample, category in cases:
+            with self.subTest(category=category, sample=sample):
+                with self.assertRaises(GuestFailure) as caught:
+                    target_transport(sample, '100.99.1.3')
+                self.assertEqual(caught.exception.code, 'status-transport-invalid')
+                self.assertIsInstance(caught.exception.category, ParserRejection)
+                self.assertEqual(caught.exception.category.value, category)
+                self.assertNotIn(SECRET, repr(caught.exception))
+        missing = base.replace('NetBird IP: 100.99.1.3/16', 'NetBird IP: 100.99.1.8/16')
+        self.assertIsNone(target_state(missing, '100.99.1.3'))
 
     def test_upstream_full_detail_accepts_idle_and_connected_target(self):
         for kind in ('Idle', 'P2P', 'Relayed'):

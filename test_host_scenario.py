@@ -210,6 +210,51 @@ def test_transport_diagnostic_must_immediately_precede_matching_terminal_failure
                 await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
             assert output.getvalue() == ((expected + '\n') if expected else '') + failure.decode() + '\n'
 
+def test_parser_category_requires_exact_adjacent_phase_and_first_terminal_failure():
+    pre = b'E2E-TRANSPORT-DIAG: pre-parser-rejected'
+    post = b'E2E-TRANSPORT-DIAG: post-parser-rejected'
+    category = b'E2E-PARSER-CATEGORY: pre-peer-field'
+    fail = b'FAIL: status-transport-invalid'
+    for data, expected in (
+        (pre + b'\n' + category + b'\n' + fail + b'\n', True),
+        (pre + b'\r\n' + category + b'\r\n' + fail + b'\r\n', True),
+        (post + b'\n' + category + b'\n' + fail + b'\n', False),
+        (category + b'\n' + fail + b'\n', False),
+        (pre + b'\n' + category + b'\nFAIL: package-invalid\n' + fail + b'\n', False),
+        (pre + b'\n' + category + b'\nnoise\n' + fail + b'\n', False),
+        (pre + b'\n' + category + b'\n' + fail + b'\r\r\n', False),
+        (pre + b'\n' + category + b'\r\r\n' + fail + b'\n', False),
+        (pre + b'\n' + category + b'\x00\n' + fail + b'\n', False),
+        (pre + b'\n' + category + b'\rX\n' + fail + b'\n', False),
+        (pre + b'\n' + category + b' SECRET\n' + fail + b'\n', False),
+        (pre + b'\nSECRET ' + category + b'\n' + fail + b'\n', False),
+        (pre + b'\n' + category + b'\n' + fail, False),
+    ):
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'log'
+            log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
+            evidence = SerialEvidence(log)
+            assert evidence.parser_category_record() == (category.decode() if expected else None)
+            output = StringIO()
+            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+            assert (category.decode() + '\n' in output.getvalue()) == expected
+            assert output.getvalue().count('E2E-PARSER-CATEGORY:') == int(expected)
+            assert 'SYNTHETIC_SECRET' not in output.getvalue()
+
+def test_post_parser_category_pairs_only_with_post_parser_diagnostic():
+    with TemporaryDirectory() as tmp:
+        log = Path(tmp) / 'log'
+        log.write_bytes(b'E2E-TRANSPORT-DIAG: post-parser-rejected\n'
+                        b'E2E-PARSER-CATEGORY: post-outside-section\n'
+                        b'FAIL: status-transport-invalid\n')
+        output = StringIO()
+        with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+            await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
+        assert output.getvalue() == ('E2E-TRANSPORT-DIAG: post-parser-rejected\n'
+                                     'E2E-PARSER-CATEGORY: post-outside-section\n'
+                                     'FAIL: status-transport-invalid\n')
+
 def test_guest_failure_filter_does_not_substring_print_transport_diagnostic():
     import subprocess
     import sys

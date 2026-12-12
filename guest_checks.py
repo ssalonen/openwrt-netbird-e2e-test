@@ -9,7 +9,18 @@ import os
 import re
 import stat
 import subprocess
+from enum import Enum
 from pathlib import Path
+
+
+class ParserRejection(str, Enum):
+    RECORD_CONTROL = 'record-control'
+    CONTROL_PLANE = 'control-plane'
+    PEER_HEADER_METADATA = 'peer-header-metadata'
+    PEER_FIELD = 'peer-field'
+    TARGET_STATE = 'target-state'
+    OUTSIDE_FIELD = 'outside-field'
+    OUTSIDE_SECTION = 'outside-section'
 
 
 class GuestFailure(Exception):
@@ -18,10 +29,13 @@ class GuestFailure(Exception):
     _CODES = frozenset(('status-versions-invalid', 'status-transport-invalid',
                         'package-invalid', 'state-invalid', 'payload-invalid'))
 
-    def __init__(self, code):
+    def __init__(self, code, category: ParserRejection | None = None):
         if code not in self._CODES:
             raise ValueError('invalid-guest-failure-code')
+        if category is not None and (code != 'status-transport-invalid' or not isinstance(category, ParserRejection)):
+            raise ValueError('invalid-parser-category')
         self.code = code
+        self.category = category
         super().__init__(code)
 
 
@@ -70,13 +84,14 @@ _PACKAGE_VERSION = re.compile(r'^([0-9]+\.[0-9]+\.[0-9]+)-r([0-9]+)$')
 
 def _status_lines(status, code):
     # Complete LF records, with at most one optional CR immediately before LF.
+    category = ParserRejection.RECORD_CONTROL if code == 'status-transport-invalid' else None
     if not status.endswith('\n'):
-        raise GuestFailure(code)
+        raise GuestFailure(code, category)
     lines = []
     for raw in status.split('\n')[:-1]:
         line = raw[:-1] if raw.endswith('\r') else raw
         if any(not c.isprintable() and c != '\t' for c in line):
-            raise GuestFailure(code)
+            raise GuestFailure(code, category)
         lines.append(line)
     return lines
 
@@ -99,6 +114,9 @@ def target_state(status: str, peer_ip: str) -> str | None:
     """Parse all peer records strictly; return exact target state or None if absent."""
     if not re.fullmatch(r'100\.[0-9]+\.[0-9]+\.[0-9]+', peer_ip):
         raise GuestFailure('status-transport-invalid')
+    def reject(category: ParserRejection):
+        raise GuestFailure('status-transport-invalid', category)
+
     management = signal = False
     peers = False
     peer_section_seen = False
@@ -116,17 +134,17 @@ def target_state(status: str, peer_ip: str) -> str | None:
     for line in _status_lines(status, 'status-transport-invalid'):
         if re.match(r'^\s*Management\s*:', line):
             if peers or management or re.fullmatch(r'Management: Connected(?: to \S.*)?', line) is None:
-                raise GuestFailure('status-transport-invalid')
+                reject(ParserRejection.CONTROL_PLANE)
             management = True
             continue
         if re.match(r'^\s*Signal\s*:', line):
             if peers or signal or re.fullmatch(r'Signal: Connected(?: to \S.*)?', line) is None:
-                raise GuestFailure('status-transport-invalid')
+                reject(ParserRejection.CONTROL_PLANE)
             signal = True
             continue
         if line.startswith('Peers detail:'):
             if peer_section_seen or line != 'Peers detail:':
-                raise GuestFailure('status-transport-invalid')
+                reject(ParserRejection.PEER_HEADER_METADATA)
             peer_section_seen = True
             peers = True
             continue
@@ -137,7 +155,7 @@ def target_state(status: str, peer_ip: str) -> str | None:
         if not peers:
             if line.startswith('Events:'):
                 if events_seen or line not in ('Events:', 'Events: No events recorded'):
-                    raise GuestFailure('status-transport-invalid')
+                    reject(ParserRejection.OUTSIDE_SECTION)
                 events_seen = True
                 section = 'events' if line == 'Events:' else None
                 event_phase = 'entry' if section else None
@@ -145,7 +163,7 @@ def target_state(status: str, peer_ip: str) -> str | None:
             if section == 'events':
                 if line.startswith('OS:'):
                     if event_phase not in ('time', 'metadata'):
-                        raise GuestFailure('status-transport-invalid')
+                        reject(ParserRejection.OUTSIDE_SECTION)
                     section = None
                 elif _EVENT_HEADER.fullmatch(line) and event_phase in ('entry', 'time', 'metadata'):
                     event_phase = 'message'
@@ -160,8 +178,9 @@ def target_state(status: str, peer_ip: str) -> str | None:
                     event_phase = 'metadata'
                     continue
                 else:
-                    raise GuestFailure('status-transport-invalid')
+                    reject(ParserRejection.OUTSIDE_SECTION)
             if section in ('relays', 'nameservers', 'ssh'):
+                detail_section = True
                 if section == 'relays' and _RELAY_DETAIL.fullmatch(line):
                     continue
                 if section == 'nameservers' and _NAMESERVER_DETAIL.fullmatch(line):
@@ -173,8 +192,12 @@ def target_state(status: str, peer_ip: str) -> str | None:
                     if ssh_session and re.fullmatch(r'    [^\r\n]+', line):
                         continue
                 section = None
+            else:
+                detail_section = False
             if line and _STATUS_OUTSIDE_PEERS.fullmatch(line) is None:
-                raise GuestFailure('status-transport-invalid')
+                reject(ParserRejection.OUTSIDE_SECTION if detail_section or section is not None or
+                       line.startswith(('Relays:', 'Nameservers:', 'SSH Server:', 'Events:')) else
+                       ParserRejection.OUTSIDE_FIELD)
             if line.startswith('Relays: '):
                 section = 'relays'
             elif line.startswith('Nameservers: '):
@@ -190,38 +213,38 @@ def target_state(status: str, peer_ip: str) -> str | None:
             continue
         if current is None:
             if item:
-                raise GuestFailure('status-transport-invalid')
+                reject(ParserRejection.PEER_HEADER_METADATA)
             continue
         if item.startswith('NetBird IP:'):
             ip = _IP.fullmatch(item)
             if 'ip' in current['seen']:
-                raise GuestFailure('status-transport-invalid')
+                reject(ParserRejection.PEER_FIELD)
             current['seen'].add('ip')
             if ip is None:
-                raise GuestFailure('status-transport-invalid')
+                reject(ParserRejection.PEER_FIELD)
             current['ip'] = ip[1]
         elif item.startswith('Status:'):
             if 'state' in current['seen']:
-                raise GuestFailure('status-transport-invalid')
+                reject(ParserRejection.PEER_FIELD)
             current['seen'].add('state')
             value = re.fullmatch(r'Status: (Connected(?: -- detail --)?|Idle)', item)
             if value is None:
-                raise GuestFailure('status-transport-invalid')
+                reject(ParserRejection.PEER_FIELD)
             current['state'] = value[1].split(' ', 1)[0]
         elif item.startswith('Connection type:'):
             if 'transport' in current['seen']:
-                raise GuestFailure('status-transport-invalid')
+                reject(ParserRejection.PEER_FIELD)
             current['seen'].add('transport')
             value = re.fullmatch(r'Connection type: (P2P|Relayed|-)', item)
             if value is None:
-                raise GuestFailure('status-transport-invalid')
+                reject(ParserRejection.PEER_FIELD)
             current['transport'] = value[1]
         elif item and item != '-- detail --' and not _PEER_METADATA.fullmatch(item):
-            raise GuestFailure('status-transport-invalid')
+            reject(ParserRejection.PEER_HEADER_METADATA)
     if peers:
         finish()
     if not management or not signal or len(matches) > 1:
-        raise GuestFailure('status-transport-invalid')
+        reject(ParserRejection.CONTROL_PLANE if not management or not signal else ParserRejection.TARGET_STATE)
     if not matches:
         return None
     target = matches[0]
@@ -229,7 +252,7 @@ def target_state(status: str, peer_ip: str) -> str | None:
         return 'Idle'
     if target['state'] == 'Connected' and target['transport'] in ('P2P', 'Relayed'):
         return target['transport']
-    raise GuestFailure('status-transport-invalid')
+    reject(ParserRejection.TARGET_STATE)
 
 
 def target_idle(status: str, peer_ip: str) -> bool:

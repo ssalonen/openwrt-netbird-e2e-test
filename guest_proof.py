@@ -9,7 +9,7 @@ import sys
 from enum import Enum
 from typing import Protocol
 
-from guest_checks import GuestFailure, target_state
+from guest_checks import GuestFailure, ParserRejection, target_state
 
 
 class Transport(str, Enum):
@@ -33,22 +33,25 @@ _DIAGNOSTICS = frozenset((
 ))
 
 
-def _transport_failure(reason: str) -> None:
+def _transport_failure(reason: str, category: ParserRejection | None = None) -> None:
     if reason not in _DIAGNOSTICS:
         raise ValueError('invalid-transport-diagnostic')
     print('E2E-TRANSPORT-DIAG: ' + reason, file=sys.stderr, flush=True)
+    if reason in ('pre-parser-rejected', 'post-parser-rejected') and isinstance(category, ParserRejection):
+        print('E2E-PARSER-CATEGORY: ' + reason.split('-', 1)[0] + '-' + category.value,
+              file=sys.stderr, flush=True)
     raise GuestFailure('status-transport-invalid')
 
 
-def _observation(status: str | None, peer_ip: str) -> str:
+def _observation(status: str | None, peer_ip: str) -> tuple[str, ParserRejection | None]:
     if not isinstance(status, str):
-        return 'status-read-failed'
+        return 'status-read-failed', None
     try:
         state = target_state(status, peer_ip)
-    except GuestFailure:
-        return 'parser-rejected'
+    except GuestFailure as error:
+        return 'parser-rejected', error.category
     return {'Idle': 'target-idle', 'P2P': 'P2P',
-            'Relayed': 'Relayed', None: 'target-missing'}[state]
+            'Relayed': 'Relayed', None: 'target-missing'}[state], None
 
 
 def _status(runner: GuestRunner) -> str | None:
@@ -90,7 +93,7 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
     actual = 'target-missing'
     for index in range(attempts):
         before = _status(runner)
-        actual = _observation(before, peer_ip)
+        actual, category = _observation(before, peer_ip)
         if actual == 'status-read-failed':
             _transport_failure('pre-status-read-failed')
         if actual == transport.value:
@@ -100,21 +103,21 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
             _fetch(runner, _WARMUP_PATH)  # Best effort; discard even matching payload.
         elif index + 1 < attempts and not _sleep(runner):
             _transport_failure('pre-' + (actual if actual in ('parser-rejected', 'target-missing', 'target-idle')
-                                         else 'target-mismatch'))
+                                         else 'target-mismatch'), category)
     else:
         _transport_failure('pre-' + ('initial-idle' if initially_idle and actual == 'target-idle' else
                                    actual if actual in ('parser-rejected', 'target-missing', 'target-idle')
-                                   else 'target-mismatch'))
+                                   else 'target-mismatch'), category)
 
     payload = _fetch(runner, path)
     if payload is None:
         raise GuestFailure('payload-invalid')
     # No sleep/warm-up/other observation between proof fetch and post-status.
     after = _status(runner)
-    actual = _observation(after, peer_ip)
+    actual, category = _observation(after, peer_ip)
     if actual != transport.value:
         _transport_failure('post-' + (actual if actual in ('status-read-failed', 'parser-rejected',
                                                            'target-missing', 'target-idle')
-                                      else 'target-mismatch'))
+                                      else 'target-mismatch'), category)
     if payload != expected:
         raise GuestFailure('payload-invalid')

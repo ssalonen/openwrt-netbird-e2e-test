@@ -51,6 +51,15 @@ def _transport_diagnostics():
     spec.loader.exec_module(module)
     return {entry.encode('ascii') for entry in module.TRANSPORT_DIAGNOSTICS}
 
+@lru_cache(maxsize=1)
+def _parser_categories():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('guest_failure', ROOT / 'guest-failure.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {entry.encode('ascii') for entry in module.PARSER_CATEGORIES}
+
 
 class SerialEvidence:
     def __init__(self, path: Path):
@@ -124,6 +133,24 @@ class SerialEvidence:
                 if (record == b'FAIL: status-transport-invalid' and index > 0
                         and records[index - 1] in _transport_diagnostics()):
                     return records[index - 1].decode('ascii')
+                if (record == b'FAIL: status-transport-invalid' and index > 1
+                        and self.parser_category_record(records) is not None):
+                    return records[index - 2].decode('ascii')
+                break
+        return None
+
+    def parser_category_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
+        """Only a phase-matched category adjacent to the first terminal FAIL."""
+        records = self.records(strict=False) if records is None else records
+        for index, record in enumerate(records):
+            if record.startswith(b'FAIL: '):
+                if record == b'FAIL: status-transport-invalid' and index > 1:
+                    diag, category = records[index - 2:index]
+                    if (diag in (b'E2E-TRANSPORT-DIAG: pre-parser-rejected',
+                                 b'E2E-TRANSPORT-DIAG: post-parser-rejected')
+                            and category in _parser_categories()
+                            and category.startswith(b'E2E-PARSER-CATEGORY: ' + diag.split(b': ', 1)[1][:3])):
+                        return category.decode('ascii')
                 break
         return None
 
@@ -143,6 +170,9 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
                 diagnostic = evidence.transport_diagnostic_record(records)
                 if diagnostic is not None:
                     print(diagnostic, file=sys.stderr)
+                category = evidence.parser_category_record(records)
+                if category is not None and fixed == 'FAIL: status-transport-invalid':
+                    print(category, file=sys.stderr)
                 print(fixed, file=sys.stderr)
                 raise HostGateError(reason + '_guest_failure')
             raise HostGateError(reason + ('_collector_exit' if status is not None else '_phase_invalid'))

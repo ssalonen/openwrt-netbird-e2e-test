@@ -13,6 +13,8 @@ MARKERS = (
     b'FAIL: status-transport-invalid',
     b'E2E-FETCH-DIAG: required-transport-not-in-status',
     b'E2E-TRANSPORT-DIAG: pre-initial-idle',
+    b'E2E-PARSER-CATEGORY: pre-peer-field',
+    b'E2E-PARSER-CATEGORY: post-outside-section',
     b'E2E-CANDIDATE-ACTUAL: unavailable',
     b'E2E-CANDIDATE-ACTUAL: 0.82.0 0.84.0',
 )

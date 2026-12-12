@@ -85,7 +85,9 @@ class ProofTests(unittest.TestCase):
                 output = io.StringIO()
                 with contextlib.redirect_stderr(output):
                     self.failure(lambda runner=runner: self.prove(runner, attempts=1), 'status-transport-invalid')
-                self.assertEqual(output.getvalue(), 'E2E-TRANSPORT-DIAG: ' + reason + '\n')
+                category = ('E2E-PARSER-CATEGORY: pre-peer-header-metadata\n' if reason == 'pre-parser-rejected'
+                            else 'E2E-PARSER-CATEGORY: post-peer-field\n' if reason == 'post-parser-rejected' else '')
+                self.assertEqual(output.getvalue(), 'E2E-TRANSPORT-DIAG: ' + reason + '\n' + category)
                 self.assertNotIn(SECRET, output.getvalue())
                 if reason.startswith('pre-'):
                     self.assertNotIn(('fetch', PATH), runner.events)
@@ -98,6 +100,27 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), 'E2E-TRANSPORT-DIAG: pre-initial-idle\n')
         self.assertEqual(runner.events.count(('fetch', WARMUP)), 1)
         self.assertNotIn(('fetch', PATH), runner.events)
+
+    def test_parser_category_is_only_from_terminal_observation(self):
+        invalid = status().replace('Connection type: P2P', 'Connection type: ' + SECRET)
+        runner = Runner([invalid, status('Relayed')])
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            self.failure(lambda: self.prove(runner, attempts=2), 'status-transport-invalid')
+        self.assertEqual(output.getvalue(), 'E2E-TRANSPORT-DIAG: pre-target-mismatch\n')
+        self.assertNotIn(('fetch', PATH), runner.events)
+
+    def test_all_parser_enum_codes_have_fixed_filter_allowlist_parity(self):
+        import importlib.util
+        from pathlib import Path
+        from guest_checks import ParserRejection
+        spec = importlib.util.spec_from_file_location('guest_failure', Path(__file__).with_name('guest-failure.py'))
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        expected = {'E2E-PARSER-CATEGORY: ' + phase + '-' + category.value
+                    for phase in ('pre', 'post') for category in ParserRejection}
+        self.assertEqual(module.PARSER_CATEGORIES, expected)
 
     def test_idle_warmup_is_discarded_before_fresh_p2p_proof(self):
         runner = Runner([upstream_idle(), status('P2P'), status('P2P')])

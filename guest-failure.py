@@ -88,6 +88,12 @@ TRANSPORT_DIAGNOSTICS = {
         'post-parser-rejected', 'post-status-read-failed',
     )
 }
+PARSER_CATEGORIES = {
+    'E2E-PARSER-CATEGORY: ' + phase + '-' + category
+    for phase in ('pre', 'post')
+    for category in ('record-control', 'control-plane', 'peer-header-metadata',
+                     'peer-field', 'target-state', 'outside-field', 'outside-section')
+}
 FETCH_REASONS = {
     'management-not-connected', 'signal-not-connected',
     'target-ip-not-in-status', 'required-transport-not-in-status',
@@ -167,7 +173,7 @@ def has_fixed_failure(path):
 
 def main(path):
     markers = STAGES | FAILURES | {'E2E-FETCH-DIAG: ' + reason for reason in FETCH_REASONS}
-    fixed = {entry.encode('ascii') for entry in markers | TRANSPORT_DIAGNOSTICS}
+    fixed = {entry.encode('ascii') for entry in markers | TRANSPORT_DIAGNOSTICS | PARSER_CATEGORIES}
     candidate = re.compile(rb'E2E-CANDIDATE-ACTUAL: (?:unavailable|[0-9]+\.[0-9]+\.[0-9]+ [0-9]+\.[0-9]+\.[0-9]+)')
     safe = []
     for raw in lf_records(path):
