@@ -66,8 +66,8 @@ def parse_versions(status: str) -> tuple[str, str]:
     return found['Daemon version'], found['CLI version']
 
 
-def target_transport(status: str, peer_ip: str) -> str:
-    """Measure the one connected target peer, with both control links up."""
+def target_state(status: str, peer_ip: str) -> str | None:
+    """Parse all peer records strictly; return exact target state or None if absent."""
     if not re.fullmatch(r'100\.[0-9]+\.[0-9]+\.[0-9]+', peer_ip):
         raise GuestFailure('status-transport-invalid')
     management = signal = False
@@ -99,7 +99,7 @@ def target_transport(status: str, peer_ip: str) -> str:
         item = line.strip()
         if _PEER.fullmatch(item):
             finish()
-            current = {'ip': None, 'connected': False, 'transport': None, 'seen': set()}
+            current = {'ip': None, 'state': None, 'transport': None, 'seen': set()}
             continue
         if current is None:
             if item:
@@ -110,26 +110,52 @@ def target_transport(status: str, peer_ip: str) -> str:
             if 'ip' in current['seen']:
                 raise GuestFailure('status-transport-invalid')
             current['seen'].add('ip')
-            current['ip'] = ip[1] if ip else None
-        elif item.startswith('Status:'):
-            if 'connected' in current['seen']:
+            if ip is None:
                 raise GuestFailure('status-transport-invalid')
-            current['seen'].add('connected')
-            current['connected'] = bool(re.match(r'^Status:\s*Connected(?:\s|$)', item))
+            current['ip'] = ip[1]
+        elif item.startswith('Status:'):
+            if 'state' in current['seen']:
+                raise GuestFailure('status-transport-invalid')
+            current['seen'].add('state')
+            value = re.fullmatch(r'Status: (Connected(?: -- detail --)?|Idle)', item)
+            if value is None:
+                raise GuestFailure('status-transport-invalid')
+            current['state'] = value[1].split(' ', 1)[0]
         elif item.startswith('Connection type:'):
             if 'transport' in current['seen']:
                 raise GuestFailure('status-transport-invalid')
             current['seen'].add('transport')
-            value = re.fullmatch(r'Connection type:\s*(P2P|Relayed)\s*', item)
-            current['transport'] = value[1] if value else None
+            value = re.fullmatch(r'Connection type: (P2P|Relayed|-)', item)
+            if value is None:
+                raise GuestFailure('status-transport-invalid')
+            current['transport'] = value[1]
         elif item and item != '-- detail --' and not _PEER_METADATA.fullmatch(item):
             raise GuestFailure('status-transport-invalid')
     if peers:
         finish()
-    if (not management or not signal or len(matches) != 1
-            or not matches[0]['connected'] or matches[0]['transport'] is None):
+    if not management or not signal or len(matches) > 1:
         raise GuestFailure('status-transport-invalid')
-    return matches[0]['transport']
+    if not matches:
+        return None
+    target = matches[0]
+    if target['state'] == 'Idle' and target['transport'] == '-':
+        return 'Idle'
+    if target['state'] == 'Connected' and target['transport'] in ('P2P', 'Relayed'):
+        return target['transport']
+    raise GuestFailure('status-transport-invalid')
+
+
+def target_idle(status: str, peer_ip: str) -> bool:
+    """Recognize only a strictly parsed Idle target, never a proof transport."""
+    return target_state(status, peer_ip) == 'Idle'
+
+
+def target_transport(status: str, peer_ip: str) -> str:
+    """Measure the one connected target peer, with both control links up."""
+    state = target_state(status, peer_ip)
+    if state not in ('P2P', 'Relayed'):
+        raise GuestFailure('status-transport-invalid')
+    return state
 
 
 def installed_package(db: str, name: str) -> tuple[str, str]:

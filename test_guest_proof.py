@@ -1,11 +1,12 @@
 """Behavioral contract for fresh, target-specific overlay nonce proofs."""
+import contextlib
+import io
 import unittest
 from typing import cast
 from urllib.parse import urlsplit
 
 from guest_checks import GuestFailure
 from guest_proof import Transport, prove_nonce
-
 
 SECRET = 'SYNTHETIC_SECRET_DO_NOT_LOG'
 PEER = '100.99.1.3'
@@ -20,6 +21,11 @@ def status(target='P2P', other='Relayed', peer_ip=PEER):
             ' reference.example.invalid:\n  NetBird IP: ' + peer_ip + '/16\n'
             '  Status: Connected -- detail --\n  Connection type: ' + target + '\n'
             'OS: linux/amd64\nManagement: Connected\nSignal: Connected\n')
+
+def upstream_idle(other='Idle'):
+    raw = status(target='-', other='-' if other == 'Idle' else other)
+    return raw.replace('Status: Connected -- detail --\n  Connection type: -',
+                       'Status: Idle\n  Connection type: -')
 
 
 class Runner:
@@ -55,21 +61,93 @@ class ProofTests(unittest.TestCase):
         self.assertIsNone(caught.exception.__context__)
         self.assertNotIn(SECRET, str(caught.exception))
 
+    def test_terminal_transport_diagnostic_is_fixed_and_phase_specific(self):
+        cases = (([upstream_idle()], 'pre-initial-idle'),
+                 ([status('Relayed')], 'pre-target-mismatch'),
+                 ([status(peer_ip='100.99.1.5')], 'pre-target-missing'),
+                 ([status().replace('reference.example.invalid:', 'bad peer:')], 'pre-parser-rejected'),
+                 ([RuntimeError(SECRET)], 'pre-status-read-failed'),
+                 ([status(), upstream_idle()], 'post-target-idle'),
+                 ([status(), status('Relayed')], 'post-target-mismatch'),
+                 ([status(), status(peer_ip='100.99.1.5')], 'post-target-missing'),
+                 ([status(), status().replace('Status: Connected', 'Status: '+SECRET)], 'post-parser-rejected'),
+                 ([status(), RuntimeError(SECRET)], 'post-status-read-failed'))
+        for statuses, reason in cases:
+            with self.subTest(reason=reason):
+                class FailingRunner(Runner):
+                    def status(self):
+                        value = super().status()
+                        if isinstance(value, Exception):
+                            raise value
+                        return value
+                runner = FailingRunner(statuses)
+                output = io.StringIO()
+                with contextlib.redirect_stderr(output):
+                    self.failure(lambda runner=runner: self.prove(runner, attempts=1), 'status-transport-invalid')
+                self.assertEqual(output.getvalue(), 'E2E-TRANSPORT-DIAG: ' + reason + '\n')
+                self.assertNotIn(SECRET, output.getvalue())
+                if reason.startswith('pre-'):
+                    self.assertNotIn(('fetch', PATH), runner.events)
+
+    def test_initial_idle_is_recorded_if_later_polls_remain_idle(self):
+        runner = Runner([upstream_idle(), upstream_idle(), upstream_idle()])
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            self.failure(lambda: self.prove(runner, attempts=3), 'status-transport-invalid')
+        self.assertEqual(output.getvalue(), 'E2E-TRANSPORT-DIAG: pre-initial-idle\n')
+        self.assertEqual(runner.events.count(('fetch', WARMUP)), 1)
+        self.assertNotIn(('fetch', PATH), runner.events)
+
     def test_idle_warmup_is_discarded_before_fresh_p2p_proof(self):
-        runner = Runner([status('Idle'), status('P2P'), status('P2P')])
+        runner = Runner([upstream_idle(), status('P2P'), status('P2P')])
         self.prove(runner)
         self.assertEqual(runner.events, ['status', ('fetch', WARMUP), 'status',
                                          ('fetch', PATH), 'status'])
 
+    def test_upstream_idle_warms_only_first_exact_target_before_p2p_and_relay(self):
+        for kind in (Transport.P2P, Transport.Relayed):
+            for newline in ('\n', '\r\n'):
+                with self.subTest(kind=kind, newline=repr(newline)):
+                    runner = Runner([upstream_idle().replace('\n', newline), status(kind.value),
+                                     status(kind.value)], warmup=NONCE)
+                    self.prove(runner, kind)
+                    self.assertEqual(runner.events, ['status', ('fetch', WARMUP), 'status',
+                                                     ('fetch', PATH), 'status'])
+
+    def test_other_peer_idle_does_not_warm_target(self):
+        runner = Runner([status(target='P2P', other='-').replace(
+            'Status: Connected -- detail --\n  Connection type: -',
+            'Status: Idle\n  Connection type: -'), status()])
+        self.prove(runner)
+        self.assertEqual(runner.events, ['status', ('fetch', PATH), 'status'])
+
+    def test_idle_only_on_wrong_peer_cannot_warm_or_fetch_proof(self):
+        runner = Runner([upstream_idle().replace('100.99.1.3/16', '100.99.1.5/16')])
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            self.failure(lambda: self.prove(runner, attempts=1), 'status-transport-invalid')
+        self.assertEqual(output.getvalue(), 'E2E-TRANSPORT-DIAG: pre-target-missing\n')
+        self.assertEqual(runner.events, ['status'])
+
+    def test_malformed_idle_cannot_trigger_warmup(self):
+        for bad in (upstream_idle().replace('reference.example.invalid:', 'bad peer:'),
+                    upstream_idle().replace('Connection type: -', 'Connection type: -\n  Connection type: -'),
+                    upstream_idle().replace('Status: Idle', 'Status: Unknown'),
+                    upstream_idle().replace('Status: Idle', 'Status: Idle\x00')):
+            with self.subTest(bad=bad):
+                runner = Runner([bad], warmup=SECRET)
+                self.failure(lambda runner=runner: self.prove(runner, attempts=1), 'status-transport-invalid')
+                self.assertEqual(runner.events, ['status'])
+
     def test_idle_warmup_is_discarded_before_fresh_relay_proof(self):
-        runner = Runner([status('Idle'), status('Relayed'), status('Relayed')],
+        runner = Runner([upstream_idle(), status('Relayed'), status('Relayed')],
                         warmup=NONCE)
         self.prove(runner, Transport.Relayed)
         self.assertEqual(runner.events, ['status', ('fetch', WARMUP), 'status',
                                          ('fetch', PATH), 'status'])
 
     def test_warmup_cannot_stand_in_for_missing_proof(self):
-        runner = Runner([status('Idle'), status(), status()], payload='', warmup=NONCE)
+        runner = Runner([upstream_idle(), status(), status()], payload='', warmup=NONCE)
         self.failure(lambda: self.prove(runner), 'payload-invalid')
         self.assertEqual(runner.events, ['status', ('fetch', WARMUP), 'status',
                                          ('fetch', PATH), 'status'])
@@ -105,14 +183,14 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(runner.events, ['status', ('fetch', PATH), 'status'])
 
     def test_later_idle_after_wrong_transport_does_not_trigger_warmup(self):
-        runner = Runner([status('Relayed'), status('Idle'), status('P2P'), status('P2P')])
+        runner = Runner([status('Relayed'), upstream_idle(), status('P2P'), status('P2P')])
         self.prove(runner, attempts=3)
         self.assertEqual(runner.events, ['status', ('sleep', 1), 'status',
                                          ('sleep', 1), 'status', ('fetch', PATH), 'status'])
         self.assertNotIn(('fetch', WARMUP), runner.events)
 
     def test_idle_after_proof_fetch_fails_instead_of_warming_up(self):
-        runner = Runner([status('P2P'), status('Idle')])
+        runner = Runner([status('P2P'), upstream_idle()])
         self.failure(lambda: self.prove(runner), 'status-transport-invalid')
         self.assertEqual(runner.events, ['status', ('fetch', PATH), 'status'])
 
@@ -166,7 +244,7 @@ class ProofTests(unittest.TestCase):
                 self.assertEqual(runner.events, ['status', ('fetch', path), 'status'])
 
     def test_attempts_bound_idle_warmup_and_status_checks(self):
-        runner = Runner([status('Idle')] * 5)
+        runner = Runner([upstream_idle()] * 5)
         self.failure(lambda: self.prove(runner, attempts=2), 'status-transport-invalid')
         self.assertEqual(runner.events.count('status'), 2)
         self.assertEqual(runner.events.count(('fetch', WARMUP)), 1)

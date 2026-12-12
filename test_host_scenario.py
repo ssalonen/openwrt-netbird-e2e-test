@@ -170,6 +170,41 @@ def test_guest_failure_diagnostic_is_exact_and_phase_classification_unchanged():
                 assert output.getvalue() == (expected + '\n' if expected else '')
                 assert 'SYNTHETIC_SECRET' not in repr(error.exception) + output.getvalue()
 
+def test_transport_diagnostic_requires_complete_exact_lf_or_crlf_record():
+    code = b'E2E-TRANSPORT-DIAG: pre-initial-idle'
+    for ending, expected in ((b'\n', True), (b'\r\n', True), (b'', False),
+                             (b' SYNTHETIC_SECRET\n', False),
+                             (b'\rSYNTHETIC_SECRET\n', False),
+                             (b'\r\r\n', False)):
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'log'
+            log.write_bytes(b'password=SYNTHETIC_SECRET\n' + code + ending +
+                            (b'FAIL: status-transport-invalid\n' if ending else b''))
+            evidence = SerialEvidence(log)
+            assert evidence.transport_diagnostic_record() == (code.decode() if expected else None)
+            if ending:
+                output = StringIO()
+                with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                    await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+                assert output.getvalue() == ((code.decode() + '\n') if expected else '') + 'FAIL: status-transport-invalid\n'
+                assert 'SYNTHETIC_SECRET' not in output.getvalue()
+
+def test_guest_failure_filter_does_not_substring_print_transport_diagnostic():
+    import subprocess
+    import sys
+
+    from host_runtime import ROOT
+    code = b'E2E-TRANSPORT-DIAG: pre-initial-idle'
+    with TemporaryDirectory() as tmp:
+        log = Path(tmp) / 'log'
+        log.write_bytes(b'password=SYNTHETIC_SECRET\n' + code + b'\r\n' +
+                        code + b' SYNTHETIC_SECRET\n' + code + b'\rSYNTHETIC_SECRET\n' +
+                        code + b'\r\r\n' + code)
+        result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
+                                capture_output=True, text=True, check=True)
+        assert result.stdout.splitlines() == [code.decode()]
+        assert 'SYNTHETIC_SECRET' not in result.stdout + result.stderr
+
 
 def test_guest_diagnostic_survives_cleanup_without_changing_partial_result():
     from host_scenario import _execute

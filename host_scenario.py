@@ -42,6 +42,16 @@ def _guest_failures():
     return {entry.encode('ascii') for entry in module.FAILURES}
 
 
+@lru_cache(maxsize=1)
+def _transport_diagnostics():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('guest_failure', ROOT / 'guest-failure.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {entry.encode('ascii') for entry in module.TRANSPORT_DIAGNOSTICS}
+
+
 class SerialEvidence:
     def __init__(self, path: Path):
         self.path = path
@@ -106,6 +116,11 @@ class SerialEvidence:
         return next((record.decode('ascii') for record in self.records(strict=False)
                      if record in _guest_failures()), None)
 
+    def transport_diagnostic_record(self) -> str | None:
+        """Only a complete allowlisted serial record can reach the job log."""
+        return next((record.decode('ascii') for record in self.records(strict=False)
+                     if record in _transport_diagnostics()), None)
+
     def any_failure(self) -> bool:
         return any(record.startswith(b'FAIL: ') for record in self.records(strict=False))
 
@@ -118,6 +133,9 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
         if evidence.any_failure():
             fixed = evidence.fixed_failure_record()
             if fixed is not None:
+                diagnostic = evidence.transport_diagnostic_record()
+                if diagnostic is not None:
+                    print(diagnostic, file=sys.stderr)
                 print(fixed, file=sys.stderr)
                 raise HostGateError(reason + '_guest_failure')
             raise HostGateError(reason + ('_collector_exit' if status is not None else '_phase_invalid'))

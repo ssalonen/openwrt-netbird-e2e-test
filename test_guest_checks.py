@@ -6,7 +6,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from guest_checks import GuestFailure, StateSnapshot, installed_package, parse_versions, target_transport
+from guest_checks import (
+    GuestFailure,
+    StateSnapshot,
+    installed_package,
+    parse_versions,
+    target_idle,
+    target_transport,
+)
 
 SECRET = 'SyntheticPrivateKeyNeverShow1234='
 
@@ -30,6 +37,30 @@ def assert_failure(case, action):
 
 class GuestChecksTests(unittest.TestCase):
     failure = assert_failure
+
+    def test_upstream_idle_is_target_only_and_never_a_transport(self):
+        idle = status().replace('Status: Connected -- detail --\n  Connection type: Relayed',
+                                'Status: Idle\n  Connection type: -').replace(
+            'Status: Connected -- detail --\n  Connection type: P2P',
+            'Status: Idle\n  Connection type: -')
+        for sample in (idle, idle.replace('\n', '\r\n')):
+            self.assertTrue(target_idle(sample, '100.99.1.3'))
+            self.failure(lambda sample=sample: target_transport(sample, '100.99.1.3'))
+            self.assertFalse(target_idle(sample, '100.99.1.5'))
+
+    def test_idle_parser_rejects_malformed_duplicate_unknown_and_controls(self):
+        idle = status().replace('Status: Connected -- detail --\n  Connection type: P2P',
+                                'Status: Idle\n  Connection type: -')
+        for bad in (idle.replace('reference.example.invalid:', 'bad peer:'),
+                    idle.replace('Connection type: -', 'Connection type: -\n  Connection type: -'),
+                    idle.replace('Status: Idle', 'Status: Idle\n  Status: Idle'),
+                    idle.replace('Connection type: -', 'Connection type: -\n  Mystery: secret'),
+                    idle.replace('Status: Idle', 'Status: Idle\x00'),
+                    idle.replace('NetBird IP: 100.99.1.4', 'NetBird IP: invalid'),
+                    idle.replace('Signal: Connected', 'Signal: Disconnected'),
+                    idle.replace('Connection type: -', 'Connection type: Idle')):
+            with self.subTest(bad=bad):
+                self.failure(lambda bad=bad: target_idle(bad, '100.99.1.3'))
 
     def test_versions_are_exact_and_unique(self):
         self.assertEqual(parse_versions(status()), ('0.82.0', '0.84.0'))
