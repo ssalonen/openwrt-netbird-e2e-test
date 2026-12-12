@@ -62,7 +62,7 @@ _RELAY_DETAIL = re.compile(
 )
 _NAMESERVER_DETAIL = re.compile(
     r'^  \[[^\]\r\n]+\] for \[[^\]\r\n]+\] is '
-    r'(?:Available|Unavailable(?:, reason: [^\r\n]+)?)$'
+    r'(?:Available|Unavailable)(?:, reason: [^\r\n]+)?$'
 )
 _EVENT_HEADER = re.compile(r'^  \[[A-Za-z0-9_-]+\] [A-Za-z0-9_-]+ \([A-Za-z0-9_-]+\)$')
 _PACKAGE_VERSION = re.compile(r'^([0-9]+\.[0-9]+\.[0-9]+)-r([0-9]+)$')

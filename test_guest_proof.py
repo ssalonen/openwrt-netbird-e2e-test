@@ -127,6 +127,19 @@ class ProofTests(unittest.TestCase):
                     self.assertEqual(runner.events, ['status', ('fetch', WARMUP), 'status',
                                                      ('fetch', PATH), 'status'])
 
+    def test_available_nameserver_reason_does_not_replace_transport_proof(self):
+        def with_reason(kind):
+            return full_detail_status(kind).replace(
+                '  [192.0.2.53:53] for [.] is Available',
+                '  [192.0.2.53:53] for [.] is Available, reason: synthetic DNS warning')
+        for kind in (Transport.P2P, Transport.Relayed):
+            with self.subTest(kind=kind):
+                runner = Runner([with_reason('Idle'), with_reason(kind.value),
+                                 with_reason(kind.value)], warmup=NONCE)
+                self.prove(runner, kind)
+                self.assertEqual(runner.events, ['status', ('fetch', WARMUP), 'status',
+                                                 ('fetch', PATH), 'status'])
+
     def test_other_peer_idle_does_not_warm_target(self):
         runner = Runner([status(target='P2P', other='-').replace(
             'Status: Connected -- detail --\n  Connection type: -',

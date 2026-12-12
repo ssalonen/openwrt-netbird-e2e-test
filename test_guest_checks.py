@@ -88,6 +88,32 @@ class GuestChecksTests(unittest.TestCase):
         self.assertEqual(target_transport(sample, '100.99.1.3'), 'P2P')
         self.assertFalse(target_idle(sample, '100.99.1.3'))
 
+    def test_upstream_available_nameserver_can_have_nonempty_reason(self):
+        # status.go v0.82.0:484-506 derives enabled and error independently.
+        for kind in ('Idle', 'P2P', 'Relayed'):
+            for newline in ('\n', '\r\n'):
+                with self.subTest(kind=kind, newline=repr(newline)):
+                    sample = full_detail_status(kind).replace(
+                        '  [192.0.2.53:53] for [.] is Available',
+                        '  [192.0.2.53:53] for [.] is Available, reason: synthetic DNS warning'
+                    ).replace('\n', newline)
+                    self.assertEqual(target_idle(sample, '100.99.1.3'), kind == 'Idle')
+                    if kind == 'Idle':
+                        self.failure(lambda sample=sample: target_transport(sample, '100.99.1.3'))
+                    else:
+                        self.assertEqual(target_transport(sample, '100.99.1.3'), kind)
+
+    def test_available_nameserver_reason_still_rejects_malformed_records(self):
+        base = full_detail_status('P2P')
+        old = '  [192.0.2.53:53] for [.] is Available'
+        for replacement in (old + ', reason: ', old + ', reason: \x00secret',
+                            old + ', reason: warning\rrogue',
+                            old + ', reason: warning\n  rogue.example.invalid:',
+                            old + ', why: synthetic', old + ', reason: warning\n  Mystery: secret'):
+            with self.subTest(replacement=replacement):
+                self.failure(lambda replacement=replacement: target_transport(
+                    base.replace(old, replacement), '100.99.1.3'))
+
     def test_upstream_full_detail_events_are_structured_and_do_not_hide_rogue_lines(self):
         events = ('Events:\n  [INFO] NETWORK (synthetic-event-id)\n'
                   '    Message: connection updated\n    Time: 2 seconds ago\n'
