@@ -20,6 +20,7 @@ class FakeCLI:
         self.leak = leak
         self.qemu_pid = qemu_pid
         self.present = set()
+        self.labels = {}
 
     def __call__(self, argv, *, env=None, timeout=30, capture_private=True):
         args = tuple(str(x) for x in argv)
@@ -32,9 +33,21 @@ class FakeCLI:
         if args[:2] == ('iptables', '-A') or args[:4] == ('iptables', '-t', 'nat', '-A'):
             self.present.add(('rule', ' '.join(args).replace(' -A ', ' -D ')))
         if args[:2] == ('iptables', '-D') or args[:4] == ('iptables', '-t', 'nat', '-D'):
-            self.present.discard(('rule', ' '.join(args)))
+            if self.leak != 'forward' or ' FORWARD ' not in line:
+                self.present.discard(('rule', ' '.join(args)))
         if args == ('iptables-save',):
-            return '\n'.join(x for kind, x in self.present if kind == 'rule')
+            lines = []
+            for kind, value in self.present:
+                if kind != 'rule':
+                    continue
+                if isinstance(value, str):
+                    rule = value.replace(' -D ', ' -A ').split()
+                    if rule[:3] == ['iptables', '-t', 'nat']:
+                        rule = rule[3:]
+                    else:
+                        rule = rule[1:]
+                    lines.append(' '.join(rule))
+            return '\n'.join(lines)
         if args[:3] == ('ip', 'netns', 'add'):
             self.present.add(('namespace', args[3]))
         if args[:3] == ('ip', 'netns', 'del') and self.leak != 'namespace':
@@ -45,8 +58,11 @@ class FakeCLI:
             self.present.discard(('gateway', args[3]))
         if args[:3] == ('docker', 'rm', '-f') and self.leak != 'peer':
             self.present.discard(('peer', args[3]))
+            self.labels.pop(args[3], None)
         if args[:2] == ('docker', 'run'):
-            self.present.add(('peer', args[args.index('--name') + 1]))
+            name = args[args.index('--name') + 1]
+            self.present.add(('peer', name))
+            self.labels[name] = args[args.index('--label') + 1].split('=', 1)[1] if '--label' in args else ''
         if args[:4] == ('ip', '-o', 'link', 'show'):
             return '\n'.join(x + ': <UP>' for kind, x in self.present if kind == 'gateway')
         if args[:4] == ('docker', 'ps', '-a', '--format'):
@@ -58,6 +74,8 @@ class FakeCLI:
         if args[:3] == ('ip', 'link', 'show'):
             return 'present' if ('gateway', args[3]) in self.present else ''
         if args[:3] == ('docker', 'inspect', '-f'):
+            if 'netbird.e2e.owner' in args[3]:
+                return self.labels.get(args[-1], '')
             return 'true' if ('peer', args[-1]) in self.present else ''
         if args[:2] == ('ip', 'route'):
             return '1.1.1.1 via 10.0.0.1 dev eth0 src 10.0.0.2'
@@ -81,6 +99,9 @@ class ConfigTests(unittest.TestCase):
             patcher = patch(target, return_value=result)
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = patch('host_runtime._qemu_identity', return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         def stop_fake_process(pid, sig):
             if sig == 0:
                 raise ProcessLookupError()
@@ -102,7 +123,8 @@ class ConfigTests(unittest.TestCase):
         apk = self.root / 'new.apk'
         apk.write_bytes(b'candidate')
         self.env['VERSION_UPGRADE_APK'] = str(apk)
-        provenance = {'arch': 'x86_64', 'base_commit': 'a' * 40, 'before_source': 'explicit',
+        provenance = {'arch': 'x86_64', 'pr_commit': 'e' * 40,
+                      'base_commit': 'a' * 40, 'before_source': 'explicit',
                       'live_master_sha': 'b' * 40,
                       'base_package_version': '0.82.0', 'base_package_release': '1',
                       'baseline_apk_sha256': 'c' * 64, 'baked_baseline_apk_sha256': 'd' * 64,
@@ -111,6 +133,11 @@ class ConfigTests(unittest.TestCase):
                       'guest_image': {'sha256': hashlib.sha256(self.image.read_bytes()).hexdigest()},
                       'upgrade_apk_sha256': hashlib.sha256(b'candidate').hexdigest()}
         (self.root / 'provenance.json').write_text(json.dumps(provenance))
+        (self.root / 'selection.json').write_text(json.dumps({
+            'mode': 'version_upgrade', 'base_sha': 'a' * 40, 'head_sha': 'e' * 40,
+            'before_source': 'explicit', 'live_master_sha': 'b' * 40,
+            'base_version': '0.82.0', 'base_release': '1',
+            'candidate_version': '0.84.0', 'candidate_release': '1'}))
         config = RunConfig.from_env('x86_64', self.image, self.env)
         self.assertEqual((config.mode, config.fixture_version, config.base_commit),
                          (RunMode.VERSION, '0.82.0', 'a' * 40))
@@ -146,13 +173,17 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(cm.exception.reason, 'image_missing')
         self.assertFalse(fake.calls)
 
-    def test_nonexistent_fixture_rejected_before_io(self):
+    def test_existing_fixture_directory_rejected_before_io(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)
-        with patch('host_runtime.run_checked', FakeCLI()) as cli:
+        config.fixture_work.mkdir()
+        (config.fixture_work / 'owner-marker').write_text(str(config.fixture_work) + '\n')
+        fake = FakeCLI()
+        with patch('host_runtime.run_checked', fake):
             with self.assertRaises(HostGateError) as cm:
-                Fixture(config, existing=True).__enter__()
-            self.assertEqual(cm.exception.reason, 'fixture_not_owned')
-            self.assertFalse(cli.calls)
+                Fixture(config).__enter__()
+            self.assertEqual(cm.exception.reason, 'fixture_already_exists')
+            self.assertFalse(fake.calls)
+        self.assertTrue(config.fixture_work.exists())
 
     def test_preexisting_tunnel_rejected_without_mutation(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)
@@ -236,8 +267,13 @@ class ResourceTests(ConfigTests):
                     with self.assertRaises((HostGateError, ResourceCleanupError)):
                         with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
                             pass
-                self.assertFalse(fake.present, fake.present)
-                self.assertFalse(config.state.exists())
+                if failure == 'qemu-system-x86_64':
+                    # No trustworthy PID after a failed launch: keep recovery evidence.
+                    self.assertEqual(fake.present, {('namespace', 'nbqemu-e2e123')})
+                    self.assertTrue((config.state / 'disk.img').exists())
+                else:
+                    self.assertFalse(fake.present, fake.present)
+                    self.assertFalse(config.state.exists())
 
     def test_vm_one_tap_and_read_only_share_without_secret_in_arguments(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)

@@ -12,6 +12,7 @@ import os
 import platform
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import time
@@ -97,6 +98,15 @@ def _owned(work: Path) -> bool:
         return False
 
 
+def _unique_json(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError('duplicate JSON field')
+        obj[key] = value
+    return obj
+
+
 @dataclass(frozen=True)
 class RunConfig:
     arch: str
@@ -142,13 +152,26 @@ class RunConfig:
         base_commit = base_release = candidate_release = candidate_sha = None
         if mode == RunMode.VERSION:
             try:
-                provenance = json.loads((image.parent / 'provenance.json').read_text())
+                provenance = json.loads((image.parent / 'provenance.json').read_text(), object_pairs_hook=_unique_json)
+                selection = json.loads((image.parent / 'selection.json').read_text(), object_pairs_hook=_unique_json)
+                selected_fields = {
+                    'base_sha': 'base_commit', 'head_sha': 'pr_commit',
+                    'live_master_sha': 'live_master_sha', 'before_source': 'before_source',
+                    'base_version': 'base_package_version', 'base_release': 'base_package_release',
+                    'candidate_version': 'netbird_package_version',
+                    'candidate_release': 'netbird_package_release',
+                }
+                selection_matches = (selection['mode'] == 'version_upgrade' and
+                                     all(selection[key] == provenance[value]
+                                         for key, value in selected_fields.items()))
                 base_commit = provenance['base_commit']
                 fixture_version = provenance['base_package_version']
                 base_release = str(provenance['base_package_release'])
                 candidate_release = str(provenance['netbird_package_release'])
                 candidate_sha = provenance['upgrade_apk_sha256']
-                valid = (HEX40.fullmatch(base_commit) and VERSION.fullmatch(fixture_version)
+                valid = (selection_matches and HEX40.fullmatch(base_commit)
+                         and HEX40.fullmatch(selection['head_sha'])
+                         and VERSION.fullmatch(fixture_version)
                          and tuple(map(int, fixture_version.split('.'))) < tuple(map(int, candidate.split('.')))
                          and provenance['arch'] == arch
                          and provenance['before_source'] == 'explicit'
@@ -180,27 +203,102 @@ class RunConfig:
                    base_commit, base_release, candidate_release, candidate_sha)
 
 
+def _qemu_identity(pid: int, config: RunConfig, *, proc_root: Path = Path('/proc')) -> bool:
+    """Trust a PID only when its live executable and exact VM paths match."""
+    try:
+        proc = proc_root / str(pid)
+        executable = os.readlink(proc / 'exe')
+        data = (proc / 'cmdline').read_bytes()
+        if not data.endswith(b'\0'):
+            return False
+        args = [item.decode('utf-8') for item in data[:-1].split(b'\0')]
+        expected = 'qemu-system-x86_64' if config.arch == 'x86_64' else 'qemu-system-aarch64'
+        if Path(executable).name != expected or not args or Path(args[0]).name != expected:
+            return False
+        required = {
+            '-drive': f'file={config.state / "disk.img"},format=raw,if=virtio',
+            '-chardev': f'socket,id=s0,path={config.state / "serial.sock"},server=on,wait=off',
+            '-pidfile': str(config.state / 'qemu.pid'),
+        }
+        return all(args.count(flag) == 1 and args[args.index(flag) + 1] == value
+                   for flag, value in required.items())
+    except (OSError, UnicodeError, IndexError, ValueError):
+        return False
+
+
+def _firewall_rules(config: RunConfig) -> tuple[list[str], ...]:
+    gateway = 'gw-' + config.run_id
+    comment = 'openwrt-netbird-e2e-' + config.run_id
+    return (
+        ['iptables', '-t', 'nat', '-A', 'POSTROUTING', '-s', '192.0.2.0/24', '-m', 'comment', '--comment', comment, '-j', 'MASQUERADE'],
+        ['iptables', '-A', 'FORWARD', '-i', gateway, '-m', 'comment', '--comment', comment, '-j', 'ACCEPT'],
+        ['iptables', '-A', 'FORWARD', '-o', gateway, '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-m', 'comment', '--comment', comment, '-j', 'ACCEPT'],
+    )
+
+
+def _rule_lines(text: str) -> list[list[str]]:
+    lines = []
+    for line in text.splitlines():
+        if line.startswith('-A '):
+            try:
+                lines.append(shlex.split(line))
+            except ValueError:
+                raise HostGateError('firewall_inventory_invalid') from None
+    return lines
+
+
+def _rule_collision(text: str, config: RunConfig) -> bool:
+    lines = _rule_lines(text)
+    tag = 'openwrt-netbird-e2e-' + config.run_id
+    gateway = 'gw-' + config.run_id
+    return any(tag in rule or
+               (rule[:2] == ['-A', 'POSTROUTING'] and
+                any(rule[i:i+2] == ['-s', '192.0.2.0/24']
+                    for i in range(len(rule) - 1))
+                and rule[-2:] == ['-j', 'MASQUERADE']) or
+               (rule[:2] == ['-A', 'FORWARD'] and
+                any(rule[i:i+2] in (['-i', gateway], ['-o', gateway])
+                    for i in range(len(rule) - 1))) for rule in lines)
+
+
+def _rule_present(text: str, config: RunConfig, index: int) -> bool:
+    rule = _firewall_rules(config)[index]
+    expected = rule[4:] if rule[1:4] == ['-t', 'nat', '-A'] else rule[2:]
+    return ['-A', *expected] in _rule_lines(text)
+
+
+def _link_present(text: str, name: str) -> bool:
+    return bool(re.search(r'(?:^|\n)(?:\d+: )?' + re.escape(name) + r'[:@]', text))
+
+
+def _container_owned(name: str, token: str) -> bool:
+    names = run_checked(['docker', 'ps', '-a', '--format', '{{.Names}}'], timeout=10).splitlines()
+    if name not in names:
+        return False
+    label = run_checked(['docker', 'inspect', '-f', '{{index .Config.Labels "netbird.e2e.owner"}}', name], timeout=10)
+    if label.strip() != token:
+        raise HostGateError('container_ownership_mismatch')
+    return True
+
+
 class Fixture:
     """Own the upstream server and host-network reference peer only."""
-    def __init__(self, config: RunConfig, *, existing: bool = False):
+    def __init__(self, config: RunConfig):
         self.config = config
-        self.existing = existing
         self.started = False
         self.peer_created = False
+        self.peer_token = secrets.token_hex(16)
         self.peer_ip = ''
         self.server_ip = ''
 
     def __enter__(self) -> Fixture:
         c = self.config
-        if self.existing:
-            if not _owned(c.fixture_work):
-                raise HostGateError('fixture_not_owned')
-            self.started = True
-            return self
         if c.fixture_work.exists():
             raise HostGateError('fixture_already_exists')
         if host_link_exists('wt0'):
             raise HostGateError('preexisting_tunnel')
+        if c.peer in run_checked(['docker', 'ps', '-a', '--format', '{{.Names}}'], timeout=10).splitlines():
+            raise HostGateError('reference_peer_collision')
         failure: HostGateError | None = None
         try:
             self._acquire()
@@ -243,6 +341,7 @@ class Fixture:
         # Mark attempted creation before Docker: a failed run may leave a container.
         self.peer_created = True
         run_checked(['docker', 'run', '-d', '--name', c.peer, '--hostname', c.peer,
+                     '--label', 'netbird.e2e.owner=' + self.peer_token,
                      '--network', 'host', '--privileged', '--device', '/dev/net/tun',
                      '--mount', f'type=bind,src={state / "setup-key"},dst=/run/secrets/netbird-setup-key,readonly',
                      '--mount', f'type=bind,src={c.fixture_work / "reference-data"},dst=/var/lib/netbird',
@@ -264,20 +363,36 @@ class Fixture:
     def _cleanup(self) -> bool:
         c = self.config
         failed = False
+        preserve_fixture = False
         if self.peer_created:
-            for args in (['docker', 'exec', c.peer, 'netbird', 'down'],
-                         ['docker', 'rm', '-f', c.peer]):
+            try:
+                own_peer = _container_owned(c.peer, self.peer_token)
+            except HostGateError:
+                own_peer = False
+                failed = True
+                preserve_fixture = True
+            if own_peer:
+                for args in (['docker', 'exec', c.peer, 'netbird', 'down'],
+                             ['docker', 'rm', '-f', c.peer]):
+                    try:
+                        run_checked(args, timeout=30, capture_private=False)
+                    except HostGateError:
+                        failed = True
+                # The host tunnel can belong only to the peer we just removed:
+                # preflight rejected wt0 before this container was started.
                 try:
-                    run_checked(args, timeout=30, capture_private=False)
+                    if host_link_exists('wt0'):
+                        run_checked(['ip', 'link', 'del', 'wt0'], timeout=10, capture_private=False)
                 except HostGateError:
                     failed = True
-            # Only remove a tunnel if this run attempted to create the peer.
-            if host_link_exists('wt0'):
                 try:
-                    run_checked(['ip', 'link', 'del', 'wt0'], timeout=10, capture_private=False)
+                    if _container_owned(c.peer, self.peer_token):
+                        preserve_fixture = True
+                        failed = True
                 except HostGateError:
+                    preserve_fixture = True
                     failed = True
-        if self.started and _owned(c.fixture_work):
+        if self.started and _owned(c.fixture_work) and not preserve_fixture:
             try:
                 run_checked([str(ROOT / 'fixtures/upstream/stop.sh'), str(c.fixture_work)],
                             timeout=120, capture_private=False)
@@ -308,6 +423,7 @@ class GuestVM:
         self.management_url = management_url
         self.peer_ip = peer_ip
         self.peer_port = peer_port
+        self.payload_token = secrets.token_hex(16)
         self.owned: list[str] = []
         self.forwarding = ''
         self.serial_collector: subprocess.Popen | None = None
@@ -340,9 +456,14 @@ class GuestVM:
         ns = 'nbqemu-' + c.run_id
         gateway = 'gw-' + c.run_id
         payload = 'nbpayload-' + c.run_id
-        nat_comment = 'openwrt-netbird-e2e-' + c.run_id
         if ns in self._cmd(['ip', 'netns', 'list']).split():
             raise HostGateError('namespace_already_exists')
+        if _link_present(self._cmd(['ip', '-o', 'link', 'show']), gateway):
+            raise HostGateError('gateway_collision')
+        if payload in self._cmd(['docker', 'ps', '-a', '--format', '{{.Names}}']).splitlines():
+            raise HostGateError('payload_collision')
+        if _rule_collision(self._cmd(['iptables-save']), c):
+            raise HostGateError('firewall_collision')
         c.state.mkdir(mode=0o700)
         self.owned.append('state')
         config = c.state / 'config'
@@ -397,16 +518,13 @@ class GuestVM:
             raise HostGateError('forwarding_state_invalid')
         self.owned.append('forwarding')
         self._cmd(['sysctl', '-w', 'net.ipv4.ip_forward=1'])
-        rules = (
-            ['iptables', '-t', 'nat', '-A', 'POSTROUTING', '-s', '192.0.2.0/24', '-m', 'comment', '--comment', nat_comment, '-j', 'MASQUERADE'],
-            ['iptables', '-A', 'FORWARD', '-i', gateway, '-j', 'ACCEPT'],
-            ['iptables', '-A', 'FORWARD', '-o', gateway, '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'ACCEPT'],
-        )
+        rules = _firewall_rules(c)
         for index, rule in enumerate(rules):
             self.owned.append('rule' + str(index))  # failed CLI can leave rule installed
             self._cmd(rule)
         self.owned.append('payload')  # a failed Docker run may still create it
         self._cmd(['docker', 'run', '-d', '--rm', '--name', payload,
+                   '--label', 'netbird.e2e.owner=' + self.payload_token,
                    '--network', 'container:' + c.peer,
                    '--mount', f'type=bind,src={c.state},dst=/payload,readonly',
                    'python:3.12-alpine', 'python3', '-m', 'http.server', str(self.peer_port),
@@ -450,6 +568,7 @@ class GuestVM:
         ns = 'nbqemu-' + c.run_id
         gateway = 'gw-' + c.run_id
         failed = False
+        preserve_vm = False
         if self.serial_collector is not None:
             try:
                 self.serial_collector.terminate()
@@ -458,42 +577,42 @@ class GuestVM:
                 failed = True
         if 'qemu' in self.owned:
             pidfile = c.state / 'qemu.pid'
-            if pidfile.exists():
+            if pidfile.is_file() and not pidfile.is_symlink():
                 try:
                     pid = int(pidfile.read_text().strip())
-                    if pid <= 1:
-                        raise ValueError('invalid pid')
-                    os.kill(pid, 15)
-                    for _ in range(50):
-                        try:
-                            os.kill(pid, 0)
-                        except ProcessLookupError:
-                            break
-                        time.sleep(0.1)
+                    if pid <= 1 or not _qemu_identity(pid, c):
+                        preserve_vm = True
                     else:
-                        failed = True
+                        os.kill(pid, 15)
+                        for _ in range(50):
+                            try:
+                                os.kill(pid, 0)
+                            except ProcessLookupError:
+                                break
+                            time.sleep(0.1)
+                        else:
+                            preserve_vm = True
                 except (OSError, ValueError):
-                    failed = True
-            elif self.qemu_started:
-                # A successful daemonize without its owned PID cannot prove
-                # that its process was terminated; never report clean.
-                failed = True
-            # No broad process-name kill: the PID is exclusively this VM's pidfile.
+                    preserve_vm = True
+            else:
+                preserve_vm = True
+            if preserve_vm:
+                failed = True  # Never erase disk/namespace when VM identity is uncertain.
         if 'payload' in self.owned:
             try:
-                self._cmd(['docker', 'rm', '-f', 'nbpayload-' + c.run_id])
+                if _container_owned('nbpayload-' + c.run_id, self.payload_token):
+                    self._cmd(['docker', 'rm', '-f', 'nbpayload-' + c.run_id])
             except HostGateError:
                 failed = True
         for index in reversed(range(3)):
             if 'rule' + str(index) not in self.owned:
                 continue
-            gateway_rule = [
-                ['iptables', '-t', 'nat', '-D', 'POSTROUTING', '-s', '192.0.2.0/24', '-m', 'comment', '--comment', 'openwrt-netbird-e2e-' + c.run_id, '-j', 'MASQUERADE'],
-                ['iptables', '-D', 'FORWARD', '-i', gateway, '-j', 'ACCEPT'],
-                ['iptables', '-D', 'FORWARD', '-o', gateway, '-m', 'conntrack', '--ctstate', 'ESTABLISHED,RELATED', '-j', 'ACCEPT'],
-            ][index]
+            rule = _firewall_rules(c)[index]
+            delete = rule.copy()
+            delete[3 if rule[1] == '-t' else 1] = '-D'
             try:
-                self._cmd(gateway_rule)
+                if _rule_present(self._cmd(['iptables-save']), c, index):
+                    self._cmd(delete)
             except HostGateError:
                 failed = True
         if 'forwarding' in self.owned:
@@ -505,15 +624,17 @@ class GuestVM:
                 failed = True
         if 'gateway' in self.owned:
             try:
-                self._cmd(['ip', 'link', 'del', gateway])
+                if _link_present(self._cmd(['ip', '-o', 'link', 'show']), gateway):
+                    self._cmd(['ip', 'link', 'del', gateway])
             except HostGateError:
                 failed = True
-        if 'namespace' in self.owned:
+        if 'namespace' in self.owned and not preserve_vm:
             try:
-                self._cmd(['ip', 'netns', 'del', ns])
+                if ns in self._cmd(['ip', 'netns', 'list']).split():
+                    self._cmd(['ip', 'netns', 'del', ns])
             except HostGateError:
                 failed = True
-        if 'state' in self.owned:
+        if 'state' in self.owned and not preserve_vm:
             try:
                 shutil.rmtree(c.state)
             except OSError:
