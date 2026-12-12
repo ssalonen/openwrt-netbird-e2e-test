@@ -135,6 +135,23 @@ else: sys.exit(1)
     return result, calls, state, json.loads(partial.read_text()) if partial.exists() else None
 
 
+def test_python_guest_failure_is_not_mislabeled_collector_exit_before_client_ready(tmp_path):
+    for label, transcript in (
+        ('baseline', b'UPGRADE-STAGE: baseline-package\nFAIL: package-invalid\n'),
+        ('intermediate', b'UPGRADE-BASELINE-READY\nUPGRADE-IN-PLACE-PASS\nFAIL: state-invalid\n'),
+    ):
+        location = tmp_path / label
+        location.mkdir()
+        result, calls, state, partial = phase(location, transcript=transcript +
+            b'setup-key=SyntheticNeverShow\n', serial_pid='999999999')
+        assert result.returncode != 0
+        assert partial == {'version_upgrade': True, 'server_migration': False,
+                           'server_migration_reason': 'client_guest_failure'}
+        assert 'upgrade ' not in calls
+        assert 'SyntheticNeverShow' not in result.stdout + result.stderr
+        assert not (state / 'config' / 'continue-server-upgrade').exists()
+
+
 def test_client_marker_gates_server_migration_and_reference_continuity(tmp_path):
     result, calls, state, partial = phase(tmp_path)
     assert result.returncode == 0, result.stderr

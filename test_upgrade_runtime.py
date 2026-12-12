@@ -391,6 +391,31 @@ class PackageInventoryTests(unittest.TestCase):
 
 
 class GuestFailureDiagnosticsTests(unittest.TestCase):
+    def test_python_guest_fixed_reasons_are_classified_and_sanitized_at_every_phase(self):
+        reasons = ('package-invalid', 'state-invalid', 'status-versions-invalid',
+                   'status-transport-invalid', 'payload-invalid', 'guest-operation-invalid',
+                   'guest-python-import-invalid')
+        prefixes = (b'UPGRADE-STAGE: baseline-package\n',
+                    b'UPGRADE-BASELINE-READY\nUPGRADE-IN-PLACE-PASS\n',
+                    b'UPGRADE-CLIENT-PHASE-READY\nUPGRADE-SERVER-P2P-PASS\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'console.log'
+            for prefix in prefixes:
+                for reason in reasons:
+                    with self.subTest(prefix=prefix, reason=reason):
+                        log.write_bytes(b'setup-key=SyntheticNeverShow\n' + prefix +
+                                        b'FAIL: ' + reason.encode('ascii') + b'\r\n' +
+                                        b'FAIL: arbitrary secret=SyntheticNeverShow\n')
+                        classified = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'),
+                                                     '--has-failure', str(log)], capture_output=True, text=True)
+                        self.assertEqual(classified.returncode, 0, reason)
+                        self.assertEqual(classified.stdout + classified.stderr, '')
+                        filtered = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'),
+                                                   str(log)], capture_output=True, text=True)
+                        self.assertEqual(filtered.returncode, 0)
+                        self.assertIn('FAIL: ' + reason, filtered.stdout)
+                        self.assertNotIn('SyntheticNeverShow', filtered.stdout + filtered.stderr)
+
     def test_guest_failure_classifier_requires_lf_terminated_exact_record(self):
         marker = b'FAIL: candidate APK unavailable'
         cases = (

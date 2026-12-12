@@ -24,6 +24,14 @@ STAGES = {
     'UPGRADE-KEYLESS-PASS',
 }
 FAILURES = {
+    # Python guest and boot shim emit only these fixed, non-sensitive reasons.
+    'FAIL: package-invalid',
+    'FAIL: state-invalid',
+    'FAIL: status-versions-invalid',
+    'FAIL: status-transport-invalid',
+    'FAIL: payload-invalid',
+    'FAIL: guest-operation-invalid',
+    'FAIL: guest-python-import-invalid',
     'FAIL: baseline APK not installed',
     'FAIL: baseline NB_STATE_DIR lacks default.json',
     'FAIL: baseline daemon/CLI version unavailable',

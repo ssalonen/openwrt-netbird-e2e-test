@@ -256,11 +256,17 @@ def _resume(config, runner):
 
 
 def run_version_upgrade_guest(config, runner):
-    runner.configure_network()
     _disk(config)
     if (config.disk / 'phase').exists():
         phase, snapshot = _resume(config, runner)
+        # A server checkpoint belongs to the process holding the forced relay.
+        # After process loss its Popen handle cannot be safely reconstructed.
+        if phase == 'server' and getattr(runner, 'relay', None) is None:
+            raise GuestFailure('state-invalid')
     else:
+        phase = None
+    runner.configure_network()
+    if phase is None:
         print('UPGRADE-STAGE: baseline-package', flush=True)
         _package(config, runner, config.baseline_version, config.baseline_release)
         print('UPGRADE-STAGE: baseline-service', flush=True)
@@ -359,9 +365,10 @@ def run_version_upgrade_guest(config, runner):
     print('RELAY-OVERLAY-PASS', flush=True)
 
 
-def main(root=Path('/mnt/e2e'), runner=None):
+def main(root=Path('/mnt/e2e'), runner=None, *, disk=Path('/root/e2e-python-checkpoint'),
+         state=Path('/root/.config/netbird'), certs=Path('/etc/netbird/certs')):
     try:
-        config = GuestConfig.from_share(root)
+        config = GuestConfig.from_share(root, disk=disk, state=state, certs=certs)
         runner = runner if runner is not None else SystemRunner(config)
         {'fresh': run_fresh, 'conffile': run_conffile_upgrade,
          'version': run_version_upgrade_guest}[config.mode](config, runner)

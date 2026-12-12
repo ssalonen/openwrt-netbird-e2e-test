@@ -25,8 +25,10 @@ class Runner:
         (self.state / 'default.json').write_text(json.dumps({'PrivateKey': 'aGVsbG8=', 'ManagementURL': {'Scheme': 'https', 'Host': 'example.org'}}))
         (self.state / 'profiles.v1').mkdir(exist_ok=True)
         self.db = 'P:netbird\nV:0.82.0-r1\n'
+        self.upgrade_version = '0.84.0'
         self.available = 100000
         self.waits = set()
+        self.relay = None
         self.payload = {'/p2p-nonce':'one', '/relay-nonce':'two', '/upgrade-p2p-nonce':'three',
                         '/upgrade-relay-nonce':'four', '/server-p2p-nonce':'five', '/server-relay-nonce':'six'}
     def status(self):
@@ -40,7 +42,7 @@ class Runner:
     def command(self, *argv, input=None, env=None):
         self.events.append(' '.join(argv[:3]))
         if argv[:2] == ('apk', 'add'):
-            self.db = 'P:netbird\nV:0.84.0-r2\n'
+            self.db = f'P:netbird\nV:{self.upgrade_version}-r2\n'
         if argv[:3] == ('/etc/init.d/netbird', 'restart') or argv[:2] == ('netbird', 'up') and self.db.endswith('0.84.0-r2\n'):
             self.version = '0.84.0'
         if argv[:2] == ('netbird', 'up') and self.kind == 'Relayed' and 'force-relay' not in self.events:
@@ -56,8 +58,10 @@ class Runner:
         self.events.append('wait:' + path.name)
         if path.name not in self.waits: raise GuestFailure('payload-invalid')
     def reboot(self): self.events.append('reboot')
-    def force_relay(self, url): self.events.append('force-relay'); self.kind = 'Relayed'
-    def stop_relay(self): self.events.append('stop-relay'); self.kind = 'P2P'
+    def force_relay(self, url): self.events.append('force-relay'); self.kind = 'Relayed'; self.relay = object()
+    def stop_relay(self):
+        if self.relay is None: raise RuntimeError('relay not owned by this process')
+        self.events.append('stop-relay'); self.kind = 'P2P'; self.relay = None
     def configure_network(self): self.events.append('network')
 
 class GuestScenarioTests(unittest.TestCase):
@@ -106,6 +110,22 @@ class GuestScenarioTests(unittest.TestCase):
         self.assertEqual(final[-3:], ['E2E-GUEST-VERSION: 0.84.0', 'VERSION-UPGRADE-PASS', 'RELAY-OVERLAY-PASS'])
         self.assertLess(self.runner.events.index('fetch:/server-p2p-nonce'), self.runner.events.index('fetch:/server-relay-nonce'))
         self.assertEqual(len(set(p for p in self.runner.events if p.startswith('fetch:/'))), 5)
+    def test_new_process_server_checkpoint_rejects_before_network_or_relay_mutation(self):
+        with self.assertRaises(GuestFailure): run_version_upgrade_guest(self.config, self.runner)
+        self.runner.waits.add('continue-upgrade')
+        (self.root / 'setup-key').unlink()
+        run_version_upgrade_guest(self.config, self.runner)
+        with self.assertRaises(GuestFailure): run_version_upgrade_guest(self.config, self.runner)
+        self.assertEqual((self.config.disk / 'phase').read_text().split()[0], 'server')
+        fresh = Runner(self.root)
+        fresh.db = 'P:netbird\nV:0.84.0-r2\n'
+        fresh.version = '0.84.0'
+        fresh.waits.add('continue-server-upgrade')
+        with self.assertRaises(GuestFailure) as caught:
+            run_version_upgrade_guest(self.config, fresh)
+        self.assertEqual(caught.exception.code, 'state-invalid')
+        self.assertEqual(fresh.events, [])
+
     def test_resume_rejects_changed_private_state(self):
         (self.root / 'version-upgrade').touch()
         with self.assertRaises(GuestFailure): run_version_upgrade_guest(self.config, self.runner)
@@ -152,17 +172,48 @@ class GuestScenarioTests(unittest.TestCase):
         with self.assertRaises(GuestFailure): GuestConfig.from_share(self.root, disk=self.config.disk, state=self.runner.state)
         self.assertEqual(self.runner.events, [])
 
-    def test_fresh_payload_and_forced_relay(self):
-        lines = self.markers(lambda: run_fresh(self.config, self.runner))
-        self.assertEqual(lines[-1], 'RELAY-OVERLAY-PASS')
+    def test_fresh_share_routes_through_cli_with_measured_p2p_and_relay(self):
+        (self.root / 'version-upgrade').unlink()
+        (self.root / 'upgrade-netbird.apk').unlink()
+        for name in ('baseline-version', 'baseline-release', 'candidate-version', 'candidate-release'):
+            (self.root / name).unlink()
+        self.runner.version = '0.84.0'
+        self.runner.db = 'P:netbird\nV:0.84.0-r2\n'
+        config = GuestConfig.from_share(self.root)
+        self.assertEqual(config.mode, 'fresh')
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(self.root, self.runner, disk=self.root / 'disk',
+                        state=self.runner.state, certs=self.root / 'certs')
+        self.assertEqual(code, 0)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[-2:], ['E2E-GUEST-VERSION: 0.84.0', 'RELAY-OVERLAY-PASS'])
+        self.assertIn('P2P-OVERLAY-PASS', lines)
         self.assertLess(self.runner.events.index('fetch:/p2p-nonce'), self.runner.events.index('fetch:/relay-nonce'))
-    def test_conffile_retains_sentinels_and_modes(self):
-        (self.root / 'upgrade-netbird.apk').write_bytes(b'apk')
-        lines = self.markers(lambda: run_conffile_upgrade(self.config, self.runner))
+        self.assertNotIn('apk add', ' '.join(self.runner.events))
+
+    def test_conffile_share_routes_through_cli_preserving_sentinels(self):
+        (self.root / 'version-upgrade').unlink()
+        for name in ('baseline-version', 'baseline-release', 'candidate-version', 'candidate-release'):
+            (self.root / name).unlink()
+        self.runner.upgrade_version = '0.82.0'
+        config = GuestConfig.from_share(self.root, certs=self.root / 'certs')
+        self.assertEqual(config.mode, 'conffile')
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(self.root, self.runner, disk=self.root / 'disk',
+                        state=self.runner.state, certs=self.root / 'certs')
+        self.assertEqual(code, 0)
+        lines = output.getvalue().splitlines()
         self.assertIn('CONFFILE-UPGRADE-PASS', lines)
-        self.assertEqual((self.config.certs / 'device.pem').read_text(), 'certificate-sentinel\n')
-        self.assertEqual((self.config.certs / 'device.key').stat().st_mode & 0o777, 0o600)
-        self.assertEqual((self.config.certs).stat().st_mode & 0o777, 0o700)
+        self.assertIn('P2P-OVERLAY-PASS', lines)
+        self.assertEqual(lines[-2:], ['E2E-GUEST-VERSION: 0.82.0', 'RELAY-OVERLAY-PASS'])
+        self.assertLess(self.runner.events.index('fetch:/p2p-nonce'), self.runner.events.index('fetch:/relay-nonce'))
+        self.assertIn('apk add', ' '.join(self.runner.events))
+        self.assertEqual((self.root / 'certs' / 'device.pem').read_text(), 'certificate-sentinel\n')
+        self.assertEqual((self.root / 'certs' / 'device.key').read_text(), 'key-sentinel\n')
+        self.assertEqual((self.root / 'certs' / 'device.key').stat().st_mode & 0o777, 0o600)
+        self.assertEqual((self.root / 'certs').stat().st_mode & 0o777, 0o700)
     def test_cli_sanitizes_secret_bearing_exception(self):
         class Bad(Runner):
             def configure_network(self): raise RuntimeError('secret-token')

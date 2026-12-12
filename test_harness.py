@@ -46,6 +46,17 @@ def test_console_transport_summary_never_prints_secret_bearing_matching_records(
         assert 'Connection type: P2P' in result.stdout
         assert 'Connection type: Relayed' in result.stdout
 
+def test_final_python_guest_failure_is_sanitized_without_false_success():
+    records = (b'setup-key=SyntheticNeverShow\nUPGRADE-CLIENT-PHASE-READY\n'
+               b'UPGRADE-SERVER-P2P-PASS\nFAIL: status-transport-invalid\n'
+               b'FAIL: arbitrary secret=SyntheticNeverShow\n')
+    result = run_serial_verdict(records, mode='version_upgrade', serial_rc=1)
+    assert result.returncode != 0
+    assert 'FAIL: status-transport-invalid' in result.stderr
+    assert 'SyntheticNeverShow' not in result.stdout + result.stderr
+    assert 'RELAY-OVERLAY-PASS' not in result.stdout
+
+
 def test_failed_fresh_and_conffile_serial_gates_do_not_dump_raw_console():
     secret = 'SETUP_KEY=synthetic-secret'
     for mode in ('fresh_install', 'conffile_upgrade'):
@@ -309,6 +320,7 @@ if __name__ == '__main__':
     test_runtime_uses_ephemeral_readonly_9p_share_not_guest_fw_cfg_sysfs()
     test_guest_cli_rejects_unmounted_share_without_shell_fallback()
     test_runtime_requires_separate_p2p_and_relay_evidence()
+    test_final_python_guest_failure_is_sanitized_without_false_success()
     test_runtime_emits_machine_readable_evidence_only_after_assertions()
     test_runtime_versions_come_from_guest_and_reference_peer()
     test_conffile_upgrade_bakes_base_package_in_an_enlarged_rootfs()
