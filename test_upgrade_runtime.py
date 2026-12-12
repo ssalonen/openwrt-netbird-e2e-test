@@ -663,10 +663,35 @@ class GuestFinalPhaseTests(unittest.TestCase):
 
 
 class GuestWiringTests(unittest.TestCase):
-    def test_upgrade_console_failure_uses_safe_filter(self):
+    def test_upgrade_serial_gate_filters_original_complete_records(self):
+        # Exercise the actual post-serial failure branch, without QEMU or network.
         harness = (ROOT / 'harness.sh').read_text()
-        failed = harness.split('if (( serial_rc != 0 ))', 1)[1].split("grep -F 'Connection type: P2P'", 1)[0]
-        self.assertIn('python3 "$root/guest-failure.py" "$state/console.normalized"', failed)
+        branch = harness.split("    tr -d '\\r' < \"$state/console.log\"", 1)[1]
+        branch = "    tr -d '\\r' < \"$state/console.log\"" + branch.split(
+            "    grep -Fq 'Connection type: P2P'", 1)[0]
+        marker = b'E2E-OUTSIDE-LABEL: pre-os'
+        cases = (
+            (marker + b'\r\r\n', 'guest failed without a recognized safe marker\n'),
+            (marker + b'\n', 'E2E-OUTSIDE-LABEL: pre-os\n'),
+            (marker + b'\r\n', 'E2E-OUTSIDE-LABEL: pre-os\n'),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / 'state'
+            state.mkdir()
+            shutil.copyfile(ROOT / 'guest-failure.py', root / 'guest-failure.py')
+            shell = ('set -euo pipefail\nstate="$1"\nroot="$2"\n'
+                     'serial_rc=1\nVERSION_UPGRADE_APK=synthetic.apk\n' + branch)
+            for record, expected in cases:
+                with self.subTest(record=record):
+                    raw = b'secret=SyntheticNeverShow\n' + record + b'raw context SyntheticNeverShow\n'
+                    (state / 'console.log').write_bytes(raw)
+                    result = subprocess.run(['bash', '-c', shell, 'test', str(state), str(root)],
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, '')
+                    self.assertEqual(result.stderr, expected)
+                    self.assertEqual((state / 'console.log').read_bytes(), raw)
 
     def test_baseline_p2p_is_proved_before_in_place_upgrade(self):
         guest = (ROOT / 'guest-version-upgrade.sh').read_text()

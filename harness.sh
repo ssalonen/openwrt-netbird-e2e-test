@@ -233,7 +233,7 @@ run)
     tr -d '\r' < "$state/console.log" > "$state/console.normalized"
     if (( serial_rc != 0 )) || ! grep -Fxq 'RELAY-OVERLAY-PASS' "$state/console.normalized"; then
         if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
-            python3 "$root/guest-failure.py" "$state/console.normalized" >&2
+            python3 "$root/guest-failure.py" "$state/console.log" >&2
         else
             echo 'guest serial gate failed (fresh/conffile); raw console withheld' >&2
         fi
