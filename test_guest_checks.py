@@ -145,6 +145,50 @@ class GuestChecksTests(unittest.TestCase):
                     else:
                         self.assertEqual(target_transport(sample, '100.99.1.3'), kind)
 
+    def test_outer_ipv6_bare_and_cidr_preserve_strict_target_state(self):
+        # The renderer can print Address().IPv6String() with its /prefix.
+        for value in ('fd00::2', 'fd00:1234::1/64', '::/0',
+                      '2001:db8:0:1:2:3:4:5/128'):
+            for kind in ('Idle', 'P2P', 'Relayed'):
+                for newline in ('\n', '\r\n'):
+                    with self.subTest(value=value, kind=kind, newline=repr(newline)):
+                        sample = full_detail_status(kind).replace(
+                            'NetBird IPv6: fd00::2', 'NetBird IPv6: ' + value).replace('\n', newline)
+                        self.assertEqual(target_state(sample, '100.99.1.3'), kind)
+
+    def test_malformed_or_duplicate_outer_ips_never_certify_target(self):
+        base = full_detail_status('P2P')
+        invalid_v6 = ('fd00::2/129', 'fd00::2/-1', 'fd00::2/', 'fd00::2/1/2',
+                      'fd00::2/N/A', 'N/A', 'fd00::2%eth0', '::ffff:192.0.2.1',
+                      'fd00:::2', 'fd00::2::3', 'fd00:1:2:3:4:5:6:7:8',
+                      'fd00:1:2:3:4:5:6', '12345::', 'fd00::2 ' + SECRET,
+                      'fd00::2\r\r', 'fd00::2\x00' + SECRET)
+        for value in invalid_v6:
+            with self.subTest(value=value):
+                with self.assertRaises(GuestFailure) as caught:
+                    target_transport(base.replace('NetBird IPv6: fd00::2',
+                                                  'NetBird IPv6: ' + value), '100.99.1.3')
+                self.assertEqual(caught.exception.code, 'status-transport-invalid')
+                self.assertNotIn(SECRET, repr(caught.exception))
+        for label, value in (('NetBird IPv6', 'fd00::3/64'),
+                             ('NetBird IP', '100.99.1.9/16')):
+            for position in ('before', 'after'):
+                with self.subTest(label=label, position=position):
+                    extra = label + ': ' + value + '\n'
+                    sample = extra + base if position == 'before' else base + extra
+                    with self.assertRaises(GuestFailure) as caught:
+                        target_idle(sample.replace('Status: Connected', 'Status: Idle').replace(
+                            'Connection type: P2P', 'Connection type: -'), '100.99.1.3')
+                    self.assertEqual(caught.exception.category, ParserRejection.OUTSIDE_FIELD)
+
+        for detail in ('  [stun:relay.example.invalid:3478] is Available\n',
+                       '  [192.0.2.53:53] for [.] is Available\n'):
+            with self.subTest(detail=detail):
+                sample = base.replace('NetBird IPv6: fd00::2\n', '').replace(
+                    detail, detail + 'NetBird IPv6: fd00::9/64\n')
+                with self.assertRaises(GuestFailure):
+                    target_transport(sample, '100.99.1.3')
+
     def test_upstream_full_detail_optional_sections_keep_target_proof_strict(self):
         sample = full_detail_status('P2P').replace(
             '  [stun:relay.example.invalid:3478] is Available',

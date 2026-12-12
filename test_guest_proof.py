@@ -177,6 +177,34 @@ class ProofTests(unittest.TestCase):
                     self.assertEqual(runner.events, ['status', ('fetch', WARMUP), 'status',
                                                      ('fetch', PATH), 'status'])
 
+    def test_cidr_ipv6_status_preserves_warmup_and_both_transport_boundaries(self):
+        def with_cidr(kind):
+            return full_detail_status(kind).replace('NetBird IPv6: fd00::2',
+                                                    'NetBird IPv6: fd00:1234::1/64')
+        for kind in (Transport.P2P, Transport.Relayed):
+            for newline in ('\n', '\r\n'):
+                with self.subTest(kind=kind, newline=repr(newline)):
+                    runner = Runner([with_cidr('Idle').replace('\n', newline),
+                                     with_cidr(kind.value).replace('\n', newline),
+                                     with_cidr(kind.value).replace('\n', newline)], warmup=NONCE)
+                    self.prove(runner, kind)
+                    self.assertEqual(runner.events, ['status', ('fetch', WARMUP), 'status',
+                                                     ('fetch', PATH), 'status'])
+
+    def test_invalid_outer_ipv6_cannot_warm_or_certify_nonce(self):
+        bad = full_detail_status('Idle').replace('NetBird IPv6: fd00::2',
+                                                 'NetBird IPv6: fd00::2/129')
+        runner = Runner([bad], warmup=NONCE)
+        self.failure(lambda: self.prove(runner, attempts=1), 'status-transport-invalid')
+        self.assertEqual(runner.events, ['status'])
+        for kind in (Transport.P2P, Transport.Relayed):
+            runner = Runner([full_detail_status(kind.value),
+                             full_detail_status(kind.value).replace(
+                                 'NetBird IPv6: fd00::2', 'NetBird IPv6: fd00::2/129')])
+            self.failure(lambda runner=runner, kind=kind: self.prove(runner, kind),
+                         'status-transport-invalid')
+            self.assertEqual(runner.events, ['status', ('fetch', PATH), 'status'])
+
     def test_available_nameserver_reason_does_not_replace_transport_proof(self):
         def with_reason(kind):
             return full_detail_status(kind).replace(

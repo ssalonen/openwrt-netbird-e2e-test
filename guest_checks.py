@@ -113,7 +113,6 @@ _STATUS_OUTSIDE_PEERS = re.compile(
     r'^(?:Relays|Nameservers): (?:[0-9]+/[0-9]+ Available)?$|'
     r'^FQDN: [A-Za-z0-9._-]*$|'
     r'^NetBird IP: (?:N/A|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(?:/[0-9]+)?)$|'
-    r'^NetBird IPv6: [0-9a-fA-F:]+$|'
     r'^Interface type: (?:Kernel|Userspace|N/A)$|'
     r'^Wireguard port: (?:N/A|[0-9]+)$|'
     r'^Quantum resistance: (?:false|true(?: \(permissive\))?)$|'
@@ -133,6 +132,26 @@ _NAMESERVER_DETAIL = re.compile(
 )
 _EVENT_HEADER = re.compile(r'^  \[[A-Za-z0-9_-]+\] [A-Za-z0-9_-]+ \([A-Za-z0-9_-]+\)$')
 _PACKAGE_VERSION = re.compile(r'^([0-9]+\.[0-9]+\.[0-9]+)-r([0-9]+)$')
+
+def _status_ipv6(value: str) -> bool:
+    """Validate the renderer's bare IPv6 or IPv6/prefix without extra stdlib."""
+    if len(value) > 43 or value.count('/') > 1:
+        return False
+    address, separator, prefix = value.partition('/')
+    if separator and (re.fullmatch(r'[0-9]{1,3}', prefix) is None or int(prefix) > 128):
+        return False
+    if '::' in address:
+        if address.count('::') != 1:
+            return False
+        left, right = address.split('::')
+        groups = (left.split(':') if left else []) + (right.split(':') if right else [])
+        if len(groups) >= 8:
+            return False
+    else:
+        groups = address.split(':')
+        if len(groups) != 8:
+            return False
+    return all(re.fullmatch(r'[0-9a-fA-F]{1,4}', group) is not None for group in groups)
 
 
 def _status_lines(status, code):
@@ -178,6 +197,7 @@ def target_state(status: str, peer_ip: str) -> str | None:
     section = None
     event_phase = None
     ssh_session = False
+    outer_ips = set()
     current = None
     matches = []
 
@@ -248,6 +268,17 @@ def target_state(status: str, peer_ip: str) -> str | None:
                 section = None
             else:
                 detail_section = False
+            for label in ('NetBird IP', 'NetBird IPv6'):
+                if line.startswith(label + ': '):
+                    if label in outer_ips:
+                        reject(ParserRejection.OUTSIDE_FIELD, line)
+                    outer_ips.add(label)
+            if line.startswith('NetBird IPv6: '):
+                if detail_section:
+                    reject(ParserRejection.OUTSIDE_SECTION)
+                if not _status_ipv6(line[len('NetBird IPv6: '):]):
+                    reject(ParserRejection.OUTSIDE_FIELD, line)
+                continue
             if line and _STATUS_OUTSIDE_PEERS.fullmatch(line) is None:
                 category = (ParserRejection.OUTSIDE_SECTION if detail_section or section is not None or
                             line.startswith(('Relays:', 'Nameservers:', 'SSH Server:', 'Events:')) else
