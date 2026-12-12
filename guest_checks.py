@@ -28,6 +28,14 @@ class GuestFailure(Exception):
 _VERSION = re.compile(r'^\s*(Daemon version|CLI version):\s*([0-9]+\.[0-9]+\.[0-9]+)\s*$')
 _IP = re.compile(r'^NetBird IP:\s*(100\.[0-9]+\.[0-9]+\.[0-9]+)(?:/[0-9]+)?\s*$')
 _PEER = re.compile(r'^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+:$')
+# Only NetBird's known peer metadata may be ignored; unknown lines could be
+# malformed peer headers and must never inherit the preceding peer's fields.
+_PEER_METADATA = re.compile(
+    r'^(?:NetBird IPv6|Public key|Direct|ICE candidate \(Local/Remote\)|'
+    r'ICE candidate endpoints \(Local/Remote\)|Relay server address|'
+    r'Last connection update|Last WireGuard handshake|Quantum resistance|'
+    r'Networks|Routes|Latency):.*$|^Transfer status \(received/sent\):?\s+\S.*$'
+)
 _PACKAGE_VERSION = re.compile(r'^([0-9]+\.[0-9]+\.[0-9]+)-r([0-9]+)$')
 
 
@@ -93,9 +101,9 @@ def target_transport(status: str, peer_ip: str) -> str:
             finish()
             current = {'ip': None, 'connected': False, 'transport': None, 'seen': set()}
             continue
-        if item.endswith(':') and not item.startswith(('NetBird IP:', 'Status:', 'Connection type:')):
-            raise GuestFailure('status-transport-invalid')
         if current is None:
+            if item:
+                raise GuestFailure('status-transport-invalid')
             continue
         if item.startswith('NetBird IP:'):
             ip = _IP.fullmatch(item)
@@ -114,6 +122,8 @@ def target_transport(status: str, peer_ip: str) -> str:
             current['seen'].add('transport')
             value = re.fullmatch(r'Connection type:\s*(P2P|Relayed)\s*', item)
             current['transport'] = value[1] if value else None
+        elif item and item != '-- detail --' and not _PEER_METADATA.fullmatch(item):
+            raise GuestFailure('status-transport-invalid')
     if peers:
         finish()
     if (not management or not signal or len(matches) != 1

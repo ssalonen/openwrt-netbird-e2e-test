@@ -76,6 +76,36 @@ class GuestChecksTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.failure(lambda: target_transport(bad, '100.99.1.3'))
 
+    def test_malformed_header_without_colon_cannot_alias_previous_peer(self):
+        bad = ('Peers detail:\n other.example.invalid:\n reference malformed\n'
+               '  NetBird IP: 100.99.1.3/16\n  Status: Connected -- detail --\n'
+               '  Connection type: P2P\nOS: linux/amd64\n'
+               'Management: Connected\nSignal: Connected\n')
+        self.failure(lambda: target_transport(bad, '100.99.1.3'))
+        self.failure(lambda: target_transport(status().replace(
+            'reference.example.invalid:', 'reference.example.invalid:\n  unexpected peer heading'),
+            '100.99.1.3'))
+
+    def test_target_peer_with_legitimate_metadata_remains_measurable(self):
+        expanded = status().replace('  Status: Connected -- detail --\n  Connection type: P2P',
+                                    '  Public key: synthetic-public-key\n'
+                                    '  Last WireGuard handshake: 2 seconds ago\n'
+                                    '  Status: Connected -- detail --\n'
+                                    '  Connection type: P2P\n'
+                                    '  Transfer status (received/sent): 4 B/8 B')
+        self.assertEqual(target_transport(expanded, '100.99.1.3'), 'P2P')
+        self.assertEqual(target_transport(expanded.replace('\n', '\r\n'), '100.99.1.3'), 'P2P')
+        netbird_detail = ('Peers detail:\n reference.example.invalid:\n NetBird IP: 100.99.1.3/16\n'
+                          ' NetBird IPv6: fd00::1\n Public key: synthetic-public-key\n'
+                          ' Status: Connected\n -- detail --\n Connection type: P2P\n'
+                          ' Direct: true\n ICE candidate (Local/Remote): host/host\n'
+                          ' ICE candidate endpoints (Local/Remote): -/-\n Relay server address: \n'
+                          ' Last connection update: 2 seconds ago\n Last WireGuard handshake: -\n'
+                          ' Transfer status (received/sent) 4 B/8 B\n Quantum resistance: false\n'
+                          ' Networks: -\n Latency: 10ms\nOS: linux/amd64\n'
+                          'Management: Connected\nSignal: Connected\n')
+        self.assertEqual(target_transport(netbird_detail, '100.99.1.3'), 'P2P')
+
     def test_apk_inventory_requires_one_exact_name_version_release(self):
         db = 'P:netbird\nV:0.82.0-r1\nA:x86_64\n\nP:other\nV:1-r1\n'
         self.assertEqual(installed_package(db, 'netbird'), ('0.82.0', '1'))
