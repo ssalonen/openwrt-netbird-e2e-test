@@ -1,0 +1,371 @@
+"""Host resource contract tests; only external CLI commands are faked."""
+import hashlib
+import gzip
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from host_runtime import (Fixture, GuestVM, HostGateError, ResourceCleanupError,
+                          RunConfig, RunMode, run_checked)
+
+SECRET = 'SYNTHETIC-PRIVATE-KEY'
+
+
+class FakeCLI:
+    def __init__(self, fail_at=None, leak=None, qemu_pid=True):
+        self.calls = []
+        self.fail_at = fail_at
+        self.leak = leak
+        self.qemu_pid = qemu_pid
+        self.present = set()
+
+    def __call__(self, argv, *, env=None, timeout=30, capture_private=True):
+        args = tuple(str(x) for x in argv)
+        self.calls.append(args)
+        line = ' '.join(args)
+        if self.fail_at and self.fail_at in line:
+            raise HostGateError('command_failed')
+        if self.qemu_pid and '-pidfile' in args:
+            Path(args[args.index('-pidfile') + 1]).write_text('424242')
+        if args[:2] == ('iptables', '-A') or args[:4] == ('iptables', '-t', 'nat', '-A'):
+            self.present.add(('rule', ' '.join(args).replace(' -A ', ' -D ')))
+        if args[:2] == ('iptables', '-D') or args[:4] == ('iptables', '-t', 'nat', '-D'):
+            self.present.discard(('rule', ' '.join(args)))
+        if args == ('iptables-save',):
+            return '\n'.join(x for kind, x in self.present if kind == 'rule')
+        if args[:3] == ('ip', 'netns', 'add'):
+            self.present.add(('namespace', args[3]))
+        if args[:3] == ('ip', 'netns', 'del') and self.leak != 'namespace':
+            self.present.discard(('namespace', args[3]))
+        if args[:3] == ('ip', 'link', 'add'):
+            self.present.add(('gateway', args[3]))
+        if args[:3] == ('ip', 'link', 'del') and self.leak != 'gateway':
+            self.present.discard(('gateway', args[3]))
+        if args[:3] == ('docker', 'rm', '-f') and self.leak != 'peer':
+            self.present.discard(('peer', args[3]))
+        if args[:2] == ('docker', 'run'):
+            self.present.add(('peer', args[args.index('--name') + 1]))
+        if args[:4] == ('ip', '-o', 'link', 'show'):
+            return '\n'.join(x + ': <UP>' for kind, x in self.present if kind == 'gateway')
+        if args[:4] == ('docker', 'ps', '-a', '--format'):
+            return '\n'.join(x for kind, x in self.present if kind == 'peer')
+        if args[:3] == ('sysctl', '-n', 'net.ipv4.ip_forward'):
+            return '0'
+        if args[:3] == ('ip', 'netns', 'list'):
+            return '\n'.join(x for kind, x in self.present if kind == 'namespace')
+        if args[:3] == ('ip', 'link', 'show'):
+            return 'present' if ('gateway', args[3]) in self.present else ''
+        if args[:3] == ('docker', 'inspect', '-f'):
+            return 'true' if ('peer', args[-1]) in self.present else ''
+        if args[:2] == ('ip', 'route'):
+            return '1.1.1.1 via 10.0.0.1 dev eth0 src 10.0.0.2'
+        if args[:3] == ('docker', 'exec', 'nbref-e2e123') and 'status' in args:
+            return ('Management: Connected\nSignal: Connected\nNetBird IP: 100.64.0.2\n'
+                    'Daemon version: 0.84.0\n')
+        return ''
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.image = self.root / 'image.gz'
+        self.image.write_bytes(gzip.compress(b'image'))
+        self.env = {'NETBIRD_TEST_VERSION': '0.84.0', 'RUNNER_TEMP': str(self.root),
+                    'GITHUB_RUN_ID': '123'}
+        for target, result in (('host_runtime.platform.machine', 'x86_64'),
+                               ('host_runtime.os.geteuid', 0)):
+            patcher = patch(target, return_value=result)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        def stop_fake_process(pid, sig):
+            if sig == 0:
+                raise ProcessLookupError()
+        patcher = patch('host_runtime.os.kill', side_effect=stop_fake_process)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_inherited_baseline_never_selects_old_fixture_in_fresh_or_conffile(self):
+        self.env['BASELINE_VERSION'] = '0.82.0'
+        fresh = RunConfig.from_env('x86_64', self.image, self.env)
+        self.assertEqual((fresh.mode, fresh.fixture_version), (RunMode.FRESH, '0.84.0'))
+        apk = self.root / 'new.apk'
+        apk.write_bytes(b'candidate')
+        self.env['CONFFILE_UPGRADE_APK'] = str(apk)
+        conffile = RunConfig.from_env('x86_64', self.image, self.env)
+        self.assertEqual((conffile.mode, conffile.fixture_version), (RunMode.CONFFILE, '0.84.0'))
+
+    def test_historical_requires_exact_pinned_provenance_and_apk_digest(self):
+        apk = self.root / 'new.apk'
+        apk.write_bytes(b'candidate')
+        self.env['VERSION_UPGRADE_APK'] = str(apk)
+        provenance = {'arch': 'x86_64', 'base_commit': 'a' * 40, 'before_source': 'explicit',
+                      'live_master_sha': 'b' * 40,
+                      'base_package_version': '0.82.0', 'base_package_release': '1',
+                      'baseline_apk_sha256': 'c' * 64, 'baked_baseline_apk_sha256': 'd' * 64,
+                      'netbird_package_version': '0.84.0', 'netbird_package_release': '1',
+                      'netbird_apk_sha256': hashlib.sha256(b'candidate').hexdigest(),
+                      'guest_image': {'sha256': hashlib.sha256(self.image.read_bytes()).hexdigest()},
+                      'upgrade_apk_sha256': hashlib.sha256(b'candidate').hexdigest()}
+        (self.root / 'provenance.json').write_text(json.dumps(provenance))
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        self.assertEqual((config.mode, config.fixture_version, config.base_commit),
+                         (RunMode.VERSION, '0.82.0', 'a' * 40))
+        apk.write_bytes(b'wrong')
+        with self.assertRaises(HostGateError) as error:
+            RunConfig.from_env('x86_64', self.image, self.env)
+        self.assertEqual(error.exception.reason, 'candidate_apk_mismatch')
+        self.assertNotIn(SECRET, repr(error.exception))
+        apk.write_bytes(b'candidate')
+        for field, value in (('before_source', 'live_master'), ('arch', 'arm64'),
+                             ('guest_image', {'sha256': 'e' * 64}),
+                             ('baseline_apk_sha256', SECRET),
+                             ('base_package_version', '0.85.0')):
+            with self.subTest(field=field):
+                changed = provenance | {field: value}
+                (self.root / 'provenance.json').write_text(json.dumps(changed))
+                with self.assertRaises(HostGateError) as invalid:
+                    RunConfig.from_env('x86_64', self.image, self.env)
+                self.assertEqual(invalid.exception.reason, 'upgrade_provenance_invalid')
+
+    def test_bad_preflight_has_no_external_effects(self):
+        fake = FakeCLI()
+        with patch('host_runtime.run_checked', fake):
+            for target, result, reason in [('host_runtime.platform.machine', 'aarch64', 'architecture_mismatch'),
+                                           ('host_runtime.os.geteuid', 1000, 'root_required')]:
+                with self.subTest(reason=reason), patch(target, return_value=result):
+                    with self.assertRaises(HostGateError) as cm:
+                        RunConfig.from_env('x86_64', self.image, self.env)
+                    self.assertEqual(cm.exception.reason, reason)
+            self.image.write_bytes(b'')
+            with self.assertRaises(HostGateError) as cm:
+                RunConfig.from_env('x86_64', self.image, self.env)
+            self.assertEqual(cm.exception.reason, 'image_missing')
+        self.assertFalse(fake.calls)
+
+    def test_nonexistent_fixture_rejected_before_io(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        with patch('host_runtime.run_checked', FakeCLI()) as cli:
+            with self.assertRaises(HostGateError) as cm:
+                Fixture(config, existing=True).__enter__()
+            self.assertEqual(cm.exception.reason, 'fixture_not_owned')
+            self.assertFalse(cli.calls)
+
+    def test_preexisting_tunnel_rejected_without_mutation(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI()
+        with patch('host_runtime.run_checked', fake):
+            with patch('host_runtime.host_link_exists', return_value=True):
+                with self.assertRaises(HostGateError) as cm:
+                    Fixture(config).__enter__()
+        self.assertEqual(cm.exception.reason, 'preexisting_tunnel')
+        self.assertFalse(fake.calls)
+
+
+class ResourceTests(ConfigTests):
+    def test_checked_command_never_embeds_private_output_or_argv_in_exception(self):
+        import subprocess
+        failure = subprocess.CalledProcessError(1, ['bad', SECRET], SECRET, SECRET)
+        with patch('host_runtime.subprocess.run', side_effect=failure):
+            try:
+                run_checked(['bad', SECRET], env={}, timeout=1)
+            except HostGateError as exc:
+                self.assertEqual(exc.reason, 'command_failed')
+                self.assertNotIn(SECRET, repr(exc) + str(exc) + repr(exc.__context__) + repr(exc.__cause__))
+            else:
+                self.fail('expected fixed error')
+
+    def test_fixture_acquisition_failure_stops_only_owned_work_and_reads_back(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI(fail_at='bootstrap.sh')
+        def cli(argv, **kwargs):
+            if str(argv[0]).endswith('/start.sh'):
+                config.fixture_work.mkdir()
+                (config.fixture_work / 'owner-marker').write_text(str(config.fixture_work) + '\n')
+            if str(argv[0]).endswith('/stop.sh'):
+                import shutil
+                shutil.rmtree(config.fixture_work)
+            return fake(argv, **kwargs)
+        with patch('host_runtime.run_checked', cli), patch('host_runtime.host_link_exists', return_value=False):
+            with self.assertRaises(HostGateError):
+                with Fixture(config):
+                    self.fail('failed fixture was entered')
+        commands = [' '.join(x) for x in fake.calls]
+        self.assertTrue(any('start.sh' in x for x in commands))
+        self.assertTrue(any('stop.sh' in x for x in commands))
+        self.assertFalse(config.fixture_work.exists())
+
+    def test_fixture_peer_is_removed_before_server_and_tunnel_read_back(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI()
+        # The external start/bootstrap adapters create these private files.
+        def cli(argv, **kwargs):
+            result = fake(argv, **kwargs)
+            if str(argv[0]).endswith('/start.sh'):
+                config.fixture_work.mkdir()
+                (config.fixture_work / 'owner-marker').write_text(str(config.fixture_work) + '\n')
+            if str(argv[0]).endswith('/bootstrap.sh'):
+                state = config.fixture_work / 'state'
+                state.mkdir()
+                (state / 'setup-key').write_text(SECRET)
+                (state / 'pat').write_text(SECRET)
+            if str(argv[0]).endswith('/stop.sh'):
+                import shutil
+                shutil.rmtree(config.fixture_work)
+            return result
+        with patch('host_runtime.run_checked', cli), patch('host_runtime.host_link_exists', return_value=False):
+            with Fixture(config) as fixture:
+                self.assertEqual(fixture.peer_ip, '100.64.0.2')
+            lines = [' '.join(x) for x in fake.calls]
+        self.assertLess(next(i for i, x in enumerate(lines) if 'netbird down' in x),
+                        next(i for i, x in enumerate(lines) if 'docker rm -f' in x))
+        self.assertLess(next(i for i, x in enumerate(lines) if 'docker rm -f' in x),
+                        next(i for i, x in enumerate(lines) if 'stop.sh' in x))
+        self.assertNotIn(SECRET, repr(fake.calls))
+
+    def test_vm_reverse_cleanup_after_each_acquisition_failure(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        for failure in ('netns add', 'tuntap add', 'link add gw-', 'iptables -t nat -A',
+                        'docker run', 'qemu-system-x86_64'):
+            with self.subTest(failure=failure):
+                fake = FakeCLI(fail_at=failure)
+                with patch('host_runtime.run_checked', fake):
+                    with self.assertRaises((HostGateError, ResourceCleanupError)):
+                        with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+                            pass
+                self.assertFalse(fake.present, fake.present)
+                self.assertFalse(config.state.exists())
+
+    def test_vm_one_tap_and_read_only_share_without_secret_in_arguments(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI()
+        with patch('host_runtime.run_checked', fake):
+            with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+                pass
+        qemu = next(args for args in fake.calls if 'qemu-system-x86_64' in args)
+        self.assertEqual(qemu.count('-netdev'), 1)
+        self.assertIn('local,id=e2e,path=' + str(config.state / 'config') + ',security_model=none,readonly=on', qemu)
+        self.assertNotIn('user', ' '.join(qemu))
+        self.assertNotIn(SECRET, repr(fake.calls))
+
+    def test_guest_share_has_distinct_proof_and_warmup_paths(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI()
+        with patch('host_runtime.run_checked', fake):
+            with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+                names = ('p2p', 'relay', 'upgrade-p2p', 'upgrade-relay',
+                         'server-p2p', 'server-relay')
+                paths = [config.state / 'config' / (name + '-nonce') for name in names]
+                nonces = [path.read_text().strip() for path in paths]
+                self.assertEqual(len(set(nonces + [(config.state / 'warmup-nonce').read_text().strip()])), 7)
+                self.assertTrue(all((config.state / (name + '-nonce')).read_text().strip() == nonce
+                                    for name, nonce in zip(names, nonces)))
+                self.assertEqual((config.state / 'config' / 'setup-key').read_text().strip(), SECRET)
+                self.assertEqual((config.state / 'config' / 'setup-key').stat().st_mode & 0o777, 0o600)
+
+    def test_partial_docker_run_and_qemu_launch_still_remove_owned_names(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        for needle in ('docker run', 'qemu-system-x86_64'):
+            with self.subTest(needle=needle):
+                fake = FakeCLI()
+                def cli(argv, **kwargs):
+                    result = fake(argv, **kwargs)
+                    if needle in ' '.join(map(str, argv)):
+                        raise HostGateError('command_failed')
+                    return result
+                with patch('host_runtime.run_checked', cli):
+                    with self.assertRaises(HostGateError):
+                        with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+                            pass
+                self.assertFalse(fake.present)
+                self.assertFalse(config.state.exists())
+
+    def test_partial_namespace_or_gateway_creation_is_reversed(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        for needle in ('netns add', 'link add gw-'):
+            with self.subTest(needle=needle):
+                fake = FakeCLI()
+                def cli(argv, **kwargs):
+                    result = fake(argv, **kwargs)
+                    if needle in ' '.join(map(str, argv)):
+                        raise HostGateError('command_failed')
+                    return result
+                with patch('host_runtime.run_checked', cli):
+                    with self.assertRaises(HostGateError):
+                        with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+                            pass
+                self.assertFalse(fake.present)
+
+    def test_partial_nat_add_reverses_installed_rule(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI()
+        def cli(argv, **kwargs):
+            result = fake(argv, **kwargs)
+            if 'iptables -t nat -A' in ' '.join(map(str, argv)):
+                raise HostGateError('command_failed')
+            return result
+        with patch('host_runtime.run_checked', cli):
+            with self.assertRaises(HostGateError):
+                with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+                    pass
+        self.assertFalse(fake.present)
+
+    def test_missing_qemu_pidfile_fails_cleanup_closed(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI(qemu_pid=False)
+        with patch('host_runtime.run_checked', fake):
+            with self.assertRaises(ResourceCleanupError):
+                with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+                    pass
+
+    def test_qemu_pid_is_signaled_and_read_back_before_disk_removal(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI()
+        probes = []
+        def cli(argv, **kwargs):
+            value = fake(argv, **kwargs)
+            if 'qemu-system-x86_64' in argv:
+                (config.state / 'qemu.pid').write_text('424242')
+            return value
+        def kill(pid, sig):
+            probes.append((pid, sig, config.state.exists()))
+            if sig == 0:
+                raise ProcessLookupError()
+        with patch('host_runtime.run_checked', cli), patch('host_runtime.os.kill', side_effect=kill):
+            with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+                pass
+        self.assertIn((424242, 15, True), probes)
+        self.assertIn((424242, 0, True), probes)
+
+    def test_serial_collector_owned_and_stopped_before_vm_teardown(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI()
+        class Collector:
+            def __init__(self):
+                self.stopped = False
+            def terminate(self):
+                self.stopped = True
+            def wait(self, timeout):
+                return 0
+        collector = Collector()
+        with patch('host_runtime.run_checked', fake), patch('host_runtime.subprocess.Popen', return_value=collector) as popen:
+            with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2') as vm:
+                vm.start_serial_collector(timeout=1200)
+                self.assertEqual(popen.call_args.kwargs['env']['SERIAL_TIMEOUT'], '1200')
+                self.assertNotIn(SECRET, repr(popen.call_args))
+            self.assertTrue(collector.stopped)
+
+    def test_cleanup_readback_fails_closed_on_owned_leak(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI(leak='namespace')
+        with patch('host_runtime.run_checked', fake):
+            with self.assertRaises(ResourceCleanupError):
+                with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+                    pass
+
+
+if __name__ == '__main__':
+    unittest.main()
