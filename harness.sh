@@ -237,12 +237,14 @@ run)
         if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
             python3 "$root/guest-failure.py" "$state/console.normalized" >&2
         else
-            tail -100 "$state/console.normalized" >&2
+            echo 'guest serial gate failed (fresh/conffile); raw console withheld' >&2
         fi
         exit 1
     fi
-    grep -F 'Connection type: P2P' "$state/console.normalized"
-    grep -F 'Connection type: Relayed' "$state/console.normalized"
+    grep -Fq 'Connection type: P2P' "$state/console.normalized"
+    echo 'Connection type: P2P (guest console marker present)'
+    grep -Fq 'Connection type: Relayed' "$state/console.normalized"
+    echo 'Connection type: Relayed (guest console marker present)'
     grep -Fx 'P2P-OVERLAY-PASS' "$state/console.normalized"
     grep -Fx 'RELAY-OVERLAY-PASS' "$state/console.normalized"
     if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then

@@ -289,6 +289,32 @@ class ReportTests(unittest.TestCase):
                                        'x86_64', 'success', 'failure')
         self.assertFalse(passed)
 
+    def test_candidate_provenance_and_cleanup_gate_stage_labels(self):
+        self.staged()
+        baseline = 'Baseline (old guest / old server / old reference)'
+        client = 'Client-only (new guest / old server / old reference)'
+        server = 'Server-only (new guest / new server / old reference)'
+        for field, wrong in (('netbird_package_release', '2'),
+                             ('upgrade_apk_sha256', '4' * 64),
+                             ('netbird_apk_sha256', '4' * 64)):
+            with self.subTest(field=field):
+                previous = self.provenance[field]
+                self.provenance[field] = wrong
+                text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                                  'x86_64', 'success', 'success')
+                self.assertFalse(passed)
+                self.assertIn(f'- {baseline}: PASS', text)
+                self.assertIn(f'- {client}: FAIL', text)
+                self.assertIn(f'- {server}: FAIL', text)
+                self.provenance[field] = previous
+        text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                          'x86_64', 'success', 'failure')
+        self.assertFalse(passed)
+        for stage in (baseline, client, server):
+            self.assertIn(f'- {stage}: FAIL', text)
+        self.assertIn('Cleanup: FAIL', text)
+        self.assertIn('**Overall: FAIL**', text)
+
     def test_allowlisted_partial_server_failure_is_visible_without_guest_result(self):
         self.staged()
         for reason in ('client_phase_timeout', 'client_guest_failure', 'client_collector_exit',

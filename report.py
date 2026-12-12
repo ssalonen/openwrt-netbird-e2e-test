@@ -120,7 +120,7 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
                         provenance.get('live_master_sha') == selection['live_master_sha'] and
                         (selection['base_sha'] == selection['live_master_sha']) ==
                         (selection['before_source'] == 'live_master'))
-        baseline_stage = (source_valid and result.get('version_upgrade') is True and
+        baseline_stage = (cleanup == 'success' and source_valid and result.get('version_upgrade') is True and
                           result.get('baseline_phase') is True and
                           result.get('baseline_enrolled') is True and
                           result.get('baseline_p2p_connection') is True and
@@ -134,7 +134,12 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
                           re.fullmatch(r'[0-9]+', str(selection.get('base_release', ''))) is not None and
                           all(re.fullmatch(r'[a-f0-9]{64}', provenance.get(key, '')) is not None
                               for key in ('baseline_apk_sha256', 'baked_baseline_apk_sha256')))
-        client_stage = (baseline_stage and result.get('client_phase') is True and
+        candidate_valid = (provenance.get('netbird_package_release') == selection.get('candidate_release') and
+                           re.fullmatch(r'[0-9]+', str(selection.get('candidate_release', ''))) is not None and
+                           all(re.fullmatch(r'[a-f0-9]{64}', provenance.get(key, '')) is not None
+                               for key in ('upgrade_apk_sha256', 'netbird_apk_sha256')) and
+                           provenance.get('upgrade_apk_sha256') == provenance.get('netbird_apk_sha256'))
+        client_stage = (baseline_stage and candidate_valid and result.get('client_phase') is True and
                         result.get('candidate_guest_version') == candidate_version and
                         provenance.get('netbird_package_version') == candidate_version and
                         all(result.get(key) is True for key, _ in UPGRADE_GATES))

@@ -1,8 +1,57 @@
 #!/usr/bin/env python3
 """Contract tests for the disposable OpenWrt QEMU NetBird harness."""
 from pathlib import Path
+import os
+import subprocess
+import tempfile
 
 HARNESS = Path(__file__).resolve().with_name("harness.sh")
+
+def run_serial_verdict(records, mode='fresh_install', serial_rc=0):
+    """Run the actual post-collector gate without QEMU or root privileges."""
+    runtime = HARNESS.read_text()
+    gate = runtime.split("    tr -d '\\r' < \"$state/console.log\"", 1)[1]
+    gate = "    tr -d '\\r' < \"$state/console.log\"" + gate.split('    if [[ -n ${E2E_RESULT_DIR:-} ]]', 1)[0]
+    with tempfile.TemporaryDirectory() as temp:
+        state = Path(temp)
+        (state / 'console.log').write_bytes(records)
+        env = os.environ.copy()
+        env.update(state=str(state), root=str(HARNESS.parent), serial_rc=str(serial_rc),
+                   VERSION_UPGRADE_APK='candidate.apk' if mode == 'version_upgrade' else '',
+                   UPGRADE_APK='candidate.apk' if mode == 'conffile_upgrade' else '')
+        return subprocess.run(['bash', '-euo', 'pipefail', '-c', gate],
+                              env=env, text=True, capture_output=True)
+
+def test_console_transport_summary_never_prints_secret_bearing_matching_records():
+    secret = 'SETUP_KEY=synthetic-secret'
+    for mode in ('fresh_install', 'conffile_upgrade', 'version_upgrade'):
+        with_mode = [b'P2P-OVERLAY-PASS', b'RELAY-OVERLAY-PASS']
+        if mode == 'conffile_upgrade':
+            with_mode.append(b'CONFFILE-UPGRADE-PASS')
+        if mode == 'version_upgrade':
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('guest_failure', HARNESS.with_name('guest-failure.py'))
+            assert spec is not None and spec.loader is not None
+            guest_failure = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(guest_failure)
+            with_mode += [marker.encode().replace(b'E2E-BASELINE-VERSION:', b'E2E-BASELINE-VERSION: 0.82.0')
+                          .replace(b'E2E-CLIENT-VERSION:', b'E2E-CLIENT-VERSION: 0.84.0')
+                          .replace(b'E2E-GUEST-VERSION:', b'E2E-GUEST-VERSION: 0.84.0')
+                          for marker in guest_failure.PHASE_MARKERS]
+        records = (secret + ' Connection type: P2P\r\n' +
+                   secret + ' Connection type: Relayed\r\n').encode() + b'\n'.join(with_mode) + b'\n'
+        result = run_serial_verdict(records, mode)
+        assert result.returncode == 0, (mode, result.stderr)
+        assert secret not in result.stdout + result.stderr
+        assert 'Connection type: P2P' in result.stdout
+        assert 'Connection type: Relayed' in result.stdout
+
+def test_failed_fresh_and_conffile_serial_gates_do_not_dump_raw_console():
+    secret = 'SETUP_KEY=synthetic-secret'
+    for mode in ('fresh_install', 'conffile_upgrade'):
+        result = run_serial_verdict((secret + ' Connection type: P2P\n').encode(), mode, serial_rc=1)
+        assert result.returncode != 0
+        assert secret not in result.stdout + result.stderr
 
 
 def test_harness_has_separate_image_build_and_tap_only_run_modes():

@@ -25,6 +25,6 @@ Rejected: starting on the candidate server (the old guest fails P2P before the u
 
 ## Acceptance
 
-- Behavioral tests fail closed on wrong fixture/reference versions, missing/reordered phase markers, absent nonce/transport evidence, changed guest peer ID or IP, missing server health, and failed/partial server migration; the old modes stay green.
+- Behavioral tests fail closed on wrong fixture/reference versions, missing/reordered phase markers, absent nonce/transport evidence, changed guest peer ID or IP, missing same-container management API readiness, unhealthy Docker Health when a healthcheck is defined, and failed/partial server migration; absence of Docker Health metadata alone is not failure when the API readiness gate passes. The old modes stay green. Generic `verify_health_*` diagnostic codes name the server-readiness verification boundary (container identity, optional Docker Health, management API), not a requirement for the combined server's misleading `/health` endpoint.
 - Local Python tests, harness contract, shell syntax, ShellCheck, and diff checks pass. An independent review finds no unresolved Critical/Important issue.
 - A GitHub-hosted historical run with before packages commit `3020ccdc87299dd64d2cfdc9a39c8a191b16191c` and PR #31525 reports separate baseline, client-only upgrade, server-only upgrade, P2P, relay, runtime versions, and cleanup for x86_64 and arm64. A failed stage stays FAIL; no build-only or fresh-install control counts as this result. PR #1 remains draft for human review.
