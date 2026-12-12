@@ -6,13 +6,14 @@ import os
 import re
 import time
 from functools import lru_cache
+from dataclasses import dataclass
 from pathlib import Path
 
 from host_runtime import (ROOT, Fixture, GuestVM, HostGateError, RunConfig,
-                          RunMode, _container_owned, run_checked)
+                          RunMode, HEX64, VERSION, _unique_json, _container_owned, run_checked)
 
 # Only complete byte records count, even for preliminary checkpoints.
-PREFIX = ('E2E-BASELINE-VERSION:', 'UPGRADE-BASELINE-P2P-PASS',
+PREFIX = ('E2E-BASELINE-VERSION:', 'E2E-BASELINE-IP:', 'UPGRADE-BASELINE-P2P-PASS',
           'UPGRADE-BASELINE-READY', 'UPGRADE-IN-PLACE-PASS', 'UPGRADE-IP-PASS',
           'UPGRADE-STATE-PASS', 'UPGRADE-KEYLESS-PASS', 'UPGRADE-P2P-PASS',
           'P2P-OVERLAY-PASS', 'UPGRADE-REBOOT-PASS', 'E2E-CLIENT-VERSION:', 'UPGRADE-RELAY-PASS',
@@ -44,13 +45,15 @@ class SerialEvidence:
     def __init__(self, path: Path):
         self.path = path
 
-    def records(self) -> tuple[bytes, ...]:
+    def records(self, *, strict=True) -> tuple[bytes, ...]:
         try:
             data = self.path.read_bytes()
         except FileNotFoundError:
             return ()
         except OSError:
             raise HostGateError('serial_invalid') from None
+        if strict and data and not data.endswith(b'\n'):
+            raise HostGateError('serial_invalid')
         return tuple(line.removesuffix(b'\r') for line in data.split(b'\n')[:-1])
 
     def proof(self) -> tuple[list[str], dict[str, str]]:
@@ -74,11 +77,13 @@ class SerialEvidence:
                         'RELAY-SERVICE-LAUNCHED'):
                 continue
             if line.startswith('E2E-BASELINE-IP:'):
-                if 'ip' in values or not re.fullmatch(r'E2E-BASELINE-IP: 100(?:\.[0-9]{1,3}){3}', line):
+                if 'E2E-BASELINE-IP:' in values or not re.fullmatch(r'E2E-BASELINE-IP: 100(?:\.[0-9]{1,3}){3}', line):
                     raise HostGateError('serial_invalid')
-                values['ip'] = line.split(': ', 1)[1]
-                if any(int(part) > 255 for part in values['ip'].split('.')):
+                ip = line.split(': ', 1)[1]
+                if any(int(part) > 255 for part in ip.split('.')):
                     raise HostGateError('serial_invalid')
+                ordered.append('E2E-BASELINE-IP:')
+                values['E2E-BASELINE-IP:'] = ip
                 continue
             key = line.split(':', 1)[0] + ':' if line.startswith('E2E-') else line
             if key not in names or (key.endswith(':') and not re.fullmatch(
@@ -93,16 +98,25 @@ class SerialEvidence:
         return ordered, values
 
     def fixed_failure(self) -> bool:
-        return any(record in _guest_failures() for record in self.records())
+        return any(record in _guest_failures() for record in self.records(strict=False))
+
+    def any_failure(self) -> bool:
+        return any(record.startswith(b'FAIL: ') for record in self.records(strict=False))
 
 
 def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time.sleep):
     token = marker.encode('ascii')
     for _ in range(attempts):
-        if token in evidence.records():
+        records = evidence.records(strict=False)
+        status = collector() if collector is not None else None
+        if evidence.any_failure():
+            if evidence.fixed_failure():
+                raise HostGateError(reason + '_guest_failure')
+            raise HostGateError(reason + ('_collector_exit' if status is not None else '_phase_invalid'))
+        if status is not None and (reason != 'final' or status != 0 or token not in records):
+            raise HostGateError(reason + '_collector_exit')
+        if token in records:
             return
-        if collector is not None and collector() is not None:
-            raise HostGateError(reason + ('_guest_failure' if evidence.fixed_failure() else '_collector_exit'))
         pause(2)
     raise HostGateError(reason + '_phase_timeout')
 
@@ -122,19 +136,19 @@ def _prefix(evidence, expected, versions, reason):
 
 def await_baseline(evidence, baseline, *, collector=None, attempts=240, pause=time.sleep):
     _await(evidence, 'UPGRADE-BASELINE-READY', 'baseline', collector=collector, attempts=attempts, pause=pause)
-    values = _prefix(evidence, PREFIX[:3], {'E2E-BASELINE-VERSION:': baseline}, 'baseline_phase_invalid')
-    if 'ip' not in values:
+    values = _prefix(evidence, PREFIX[:4], {'E2E-BASELINE-VERSION:': baseline}, 'baseline_phase_invalid')
+    if 'E2E-BASELINE-IP:' not in values:
         raise HostGateError('baseline_phase_invalid')
-    return values['ip']
+    return values['E2E-BASELINE-IP:']
 
 
 def await_client_prefix(evidence, baseline, candidate, *, collector=None, attempts=240, pause=time.sleep):
     _await(evidence, 'UPGRADE-CLIENT-PHASE-READY', 'client', collector=collector, attempts=attempts, pause=pause)
     values = _prefix(evidence, PREFIX, {'E2E-BASELINE-VERSION:': baseline,
                          'E2E-CLIENT-VERSION:': candidate}, 'client_phase_invalid')
-    if 'ip' not in values:
+    if 'E2E-BASELINE-IP:' not in values:
         raise HostGateError('client_phase_invalid')
-    return values['ip']
+    return values['E2E-BASELINE-IP:']
 
 
 def await_final(evidence, baseline, candidate, *, collector=None, attempts=240, pause=time.sleep):
@@ -185,11 +199,51 @@ def _stage(path):
     return data[:-1].decode('ascii') if data.endswith(b'\n') and data[:-1].decode('ascii', 'replace') in STAGES else None
 
 
+def _server_image(config, expected, *, upgraded):
+    """Measure the Compose-selected, owned container, not a configured tag."""
+    failure = False
+    value = None
+    try:
+        work = config.fixture_work
+        args = ['docker', 'compose', '-f', str(work / 'docker-compose.yml'),
+                '-f', str(work / 'compose.ci.yml')]
+        if upgraded:
+            args += ['-f', str(work / 'compose.upgrade.yml')]
+        container_id = run_checked(args + ['ps', '-q', 'netbird-server'], timeout=15).strip()
+        if not HEX64.fullmatch(container_id) or not VERSION.fullmatch(expected):
+            raise ValueError('invalid server identity')
+        inspected = json.loads(run_checked(['docker', 'inspect', '-f', '{{json .}}', container_id],
+                                           timeout=15), object_pairs_hook=_unique_json)
+        image = inspected['Config']['Image']
+        labels = inspected['Config']['Labels']
+        if (inspected['Id'] != container_id or inspected['State']['Running'] is not True or
+                labels['com.docker.compose.project'] != work.name or
+                labels['com.docker.compose.service'] != 'netbird-server' or
+                image != 'netbirdio/netbird-server:' + expected):
+            raise ValueError('wrong owned server image')
+        value = (image.rsplit(':', 1)[1], container_id)
+    except (HostGateError, OSError, ValueError, TypeError, KeyError, RecursionError, AttributeError):
+        failure = True
+    if failure:
+        raise HostGateError('server_image_invalid')
+    return value
+
+
+@dataclass(frozen=True)
+class MigrationEvidence:
+    reference_before: str
+    reference_after: str
+    server_before: str
+    server_after: str
+    server_id: str
+
+
 def migrate_server(config, fixture, evidence, guest_ip, *, collector=None, pause=time.sleep):
     """Check full measured client prefix, then migrate the *owned* fixture once."""
     if await_client_prefix(evidence, config.fixture_version, config.candidate_version,
                            collector=collector, pause=pause) != guest_ip:
         raise HostGateError('guest_identity_changed')
+    server_before, old_id = _server_image(config, config.fixture_version, upgraded=False)
     before = _peer_status(config, fixture, 'reference_before_invalid')
     _identity(config, fixture, fixture.peer_ip, 'reference-peer-id', 'baseline', 'reference_before_invalid')
     _identity(config, fixture, guest_ip, 'baseline-peer-id', 'compare', 'guest_identity_changed')
@@ -198,12 +252,17 @@ def migrate_server(config, fixture, evidence, guest_ip, *, collector=None, pause
         stage_file.unlink(missing_ok=True)
     except OSError:
         raise HostGateError('server_transition_failed', 'preflight') from None
+    await_client_prefix(evidence, config.fixture_version, config.candidate_version,
+                        collector=collector, attempts=1, pause=pause)
     try:
         run_checked([str(ROOT / 'fixtures/upstream/upgrade-server.sh'), str(config.fixture_work),
                      config.fixture_version, config.candidate_version, str(stage_file)],
                     timeout=300, capture_private=False)
     except HostGateError:
         raise HostGateError('server_transition_failed', _stage(stage_file)) from None
+    server_after, new_id = _server_image(config, config.candidate_version, upgraded=True)
+    if new_id == old_id:
+        raise HostGateError('server_image_invalid')
     after = _peer_status(config, fixture, 'reference_after_changed')
     _identity(config, fixture, fixture.peer_ip, 'reference-peer-id', 'compare', 'reference_after_changed')
     _identity(config, fixture, guest_ip, 'baseline-peer-id', 'compare', 'guest_identity_changed')
@@ -211,7 +270,7 @@ def migrate_server(config, fixture, evidence, guest_ip, *, collector=None, pause
         (config.state / 'config/continue-server-upgrade').touch(exist_ok=False)
     except OSError:
         raise HostGateError('resume_signal_failed') from None
-    return before, after
+    return MigrationEvidence(before, after, server_before, server_after, new_id)
 
 
 def _simple_final(evidence, candidate, mode, *, collector, pause=time.sleep):
@@ -255,7 +314,7 @@ def _execute(config, scenario):
         stage = error.stage if isinstance(error, HostGateError) else None
         if reason not in ('client_phase_timeout', 'client_guest_failure', 'client_collector_exit',
                           'client_phase_invalid', 'reference_before_invalid', 'guest_identity_changed',
-                          'server_transition_failed', 'reference_after_changed', 'reference_final_changed',
+                          'server_transition_failed', 'server_image_invalid', 'reference_after_changed', 'reference_final_changed',
                           'resume_signal_failed', 'cleanup_failed', 'baseline_phase_timeout',
                           'baseline_guest_failure', 'baseline_collector_exit',
                           'baseline_phase_invalid', 'final_phase_invalid', 'final_phase_timeout',
@@ -288,12 +347,12 @@ def _upgrade(config):
             evidence = SerialEvidence(config.state / 'console.log')
             collector = lambda: vm.serial_collector.poll()
             guest_ip = await_baseline(evidence, config.fixture_version, collector=collector)
-            reference_before = _peer_status(config, fixture, 'reference_before_invalid')
+            _peer_status(config, fixture, 'reference_before_invalid')
             _identity(config, fixture, guest_ip, 'baseline-peer-id', 'baseline', 'guest_identity_changed')
             (config.state / 'config/setup-key').unlink()
             (config.state / 'config/continue-upgrade').touch(exist_ok=False)
-            reference_before, reference_after = migrate_server(config, fixture, evidence, guest_ip,
-                                                               collector=collector)
+            migration = migrate_server(config, fixture, evidence, guest_ip,
+                                       collector=collector)
             client_measured = evidence.proof()[1]['E2E-CLIENT-VERSION:']
             guest_final = await_final(evidence, config.fixture_version, config.candidate_version,
                                       collector=collector)
@@ -301,7 +360,9 @@ def _upgrade(config):
             reference_final = _peer_status(config, fixture, 'reference_final_changed')
             _identity(config, fixture, fixture.peer_ip, 'reference-peer-id', 'compare', 'reference_final_changed')
             _identity(config, fixture, guest_ip, 'baseline-peer-id', 'compare', 'guest_identity_changed')
-            if reference_final != reference_after:
+            server_final, final_id = _server_image(config, config.candidate_version, upgraded=True)
+            if (reference_final != migration.reference_after or final_id != migration.server_id or
+                    server_final != migration.server_after):
                 raise HostGateError('reference_final_changed')
     return dict(p2p_connection=True, p2p_payload=True, relay_connection=True, relay_payload=True,
                 guest_version=guest_final, reference_version=reference_final, version_upgrade=True,
@@ -310,9 +371,9 @@ def _upgrade(config):
                 state_preserved=True, identity_preserved=True, ip_preserved=True,
                 keyless_reconnect=True, reboot_reconnect=True, upgrade_p2p_payload=True,
                 upgrade_relay_payload=True, server_migration=True, server_p2p_payload=True,
-                server_relay_payload=True, server_before_version=config.fixture_version,
-                server_after_version=config.candidate_version, reference_before_version=reference_before,
-                reference_after_version=reference_after, reference_ip_preserved=True,
+                server_relay_payload=True, server_before_version=migration.server_before,
+                server_after_version=server_final, reference_before_version=migration.reference_before,
+                reference_after_version=migration.reference_after, reference_ip_preserved=True,
                 reference_identity_preserved=True, guest_identity_preserved=True,
                 baseline_version=baseline_measured, candidate_guest_version=client_measured)
 

@@ -20,7 +20,7 @@ STAGES = [('baseline_phase', 'Baseline (old guest / old server / old reference)'
 MIGRATION_REASONS = frozenset(('client_phase_timeout', 'client_guest_failure', 'client_collector_exit',
                                'client_phase_invalid',
                                'reference_before_invalid', 'guest_identity_changed',
-                               'server_transition_failed', 'reference_after_changed',
+                               'server_transition_failed', 'server_image_invalid', 'reference_after_changed',
                                'reference_final_changed', 'resume_signal_failed',
                                'cleanup_failed', 'baseline_phase_timeout', 'baseline_guest_failure',
                                'baseline_collector_exit', 'baseline_phase_invalid',
@@ -170,16 +170,16 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
                       f"- **Server image after:** `{result.get('server_after_version') if result.get('server_after_version') == selection.get('candidate_version') else 'unavailable'}`",
                       f"- **Reference daemon before:** `{result.get('reference_before_version') if result.get('reference_before_version') == selection.get('base_version') else 'unavailable'}`",
                       f"- **Reference daemon after:** `{result.get('reference_after_version') if result.get('reference_after_version') == selection.get('base_version') else 'unavailable'}`",
-                      f"- Reference IP preserved: {'PASS' if result.get('reference_ip_preserved') is True else 'FAIL'}",
-                      f"- Reference ID preserved: {'PASS' if result.get('reference_identity_preserved') is True else 'FAIL'}",
-                      f"- Guest ID preserved: {'PASS' if result.get('guest_identity_preserved') is True else 'FAIL'}"])
+                      f"- Reference IP preserved: {'PASS' if cleanup == 'success' and result.get('reference_ip_preserved') is True else 'FAIL'}",
+                      f"- Reference ID preserved: {'PASS' if cleanup == 'success' and result.get('reference_identity_preserved') is True else 'FAIL'}",
+                      f"- Guest ID preserved: {'PASS' if cleanup == 'success' and result.get('guest_identity_preserved') is True else 'FAIL'}"])
         for key, label in UPGRADE_GATES:
-            lines.append(f'- {label}: {"PASS" if runtime == "success" and upgrade_ok and result.get(key) is True else "FAIL"}')
+            lines.append(f'- {label}: {"PASS" if runtime == "success" and cleanup == "success" and upgrade_ok and result.get(key) is True else "FAIL"}')
     lines.extend([f"- **OpenWrt guest NetBird:** `{versions['guest_version'] or 'unavailable'}`",
                   f"- **Docker reference NetBird:** `{versions['reference_version'] or 'unavailable'}`",
                   '', '### Assertions'])
     for key, label in GATES:
-        lines.append(f'- {label}: {"PASS" if runtime == "success" and result.get(key) is True else "FAIL"}')
+        lines.append(f'- {label}: {"PASS" if runtime == "success" and cleanup == "success" and result.get(key) is True else "FAIL"}')
     lines.extend([f'- Cleanup: {"PASS" if cleanup == "success" else "FAIL"}',
                   f'- **Overall: {"PASS" if passed else "FAIL"}**', ''])
     return '\n'.join(lines), passed

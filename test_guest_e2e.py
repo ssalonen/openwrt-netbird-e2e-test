@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from guest_checks import GuestFailure
-from guest_e2e import GuestConfig, run_fresh, run_conffile_upgrade, run_version_upgrade_guest, main
+from guest_e2e import GuestConfig, run_version_upgrade_guest, main
 
 STATUS = ('Management: Connected\nSignal: Connected\nPeers detail:\n  peer.example:\n'
           '    NetBird IP: 100.64.0.2\n    Status: Connected\n    Connection type: {kind}\n'
@@ -89,6 +89,10 @@ class GuestScenarioTests(unittest.TestCase):
         (self.root / 'version-upgrade').touch()
         lines = self.markers(lambda: run_version_upgrade_guest(self.config, self.runner))
         self.assertEqual(lines[-2:], ['UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY'])
+        self.assertLess(lines.index('E2E-BASELINE-VERSION: 0.82.0'),
+                        lines.index('E2E-BASELINE-IP: 100.64.0.1'))
+        self.assertLess(lines.index('E2E-BASELINE-IP: 100.64.0.1'),
+                        lines.index('UPGRADE-BASELINE-P2P-PASS'))
         self.assertLess(self.runner.events.index('fetch:/p2p-nonce'), self.runner.events.index('wait:continue-upgrade'))
         self.assertNotIn('apk add', ' '.join(self.runner.events))
         self.assertTrue((self.config.disk / 'state.snapshot').exists())

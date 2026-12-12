@@ -441,7 +441,8 @@ def test_python_migration_rejects_bad_reference_before_compose(tmp_path):
     fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
                                     'peer_token': 'owned'})()
     wrong = 'Management: Connected\nSignal: Connected\nNetBird IP: 100.4.5.7\nDaemon version: 0.84.0\n'
-    with patch('host_scenario._container_owned', return_value='b'*64), \
+    with patch('host_scenario._server_image', return_value=('0.82.0', 'a'*64)), \
+         patch('host_scenario._container_owned', return_value='b'*64), \
          patch('host_scenario.run_checked', return_value=wrong) as command:
         try:
             migrate_server(c, fixture, SerialEvidence(c.state / 'console.log'), '100.4.5.6')

@@ -345,6 +345,19 @@ class ReportTests(unittest.TestCase):
                 self.assertTrue(passed)
                 self.assertNotIn('Server-only (', text)
 
+    def test_cleanup_failure_never_displays_phase_or_transport_pass(self):
+        self.staged()
+        for mode in ('version_upgrade', 'fresh_install'):
+            with self.subTest(mode=mode):
+                self.selection['mode'] = mode
+                text, passed = report.render_arch(self.selection, self.provenance, self.result,
+                                                  'x86_64', 'success', 'failure')
+                self.assertFalse(passed)
+                self.assertIn('Cleanup: FAIL', text)
+                self.assertNotIn(': PASS', text)
+                self.assertIn('P2P connection: FAIL', text)
+                self.assertIn('Relayed overlay payload: FAIL', text)
+
     def test_cannot_report_pass_when_runtime_or_cleanup_failed(self):
         text, verdict = report.render_arch(self.selection, self.provenance, self.result,
                                            'x86_64', 'success', 'failure')

@@ -12,13 +12,96 @@ from host_scenario import (SerialEvidence, await_baseline, await_client_prefix,
 
 BASE = '0.82.0'
 NEW = '0.84.0'
-PREFIX = (b'E2E-BASELINE-IP: 100.4.5.6\nE2E-BASELINE-VERSION: 0.82.0\n'
+PREFIX = (b'E2E-BASELINE-VERSION: 0.82.0\nE2E-BASELINE-IP: 100.4.5.6\n'
           b'UPGRADE-BASELINE-P2P-PASS\nUPGRADE-BASELINE-READY\n'
           b'UPGRADE-IN-PLACE-PASS\nUPGRADE-IP-PASS\nUPGRADE-STATE-PASS\n'
           b'UPGRADE-KEYLESS-PASS\nUPGRADE-P2P-PASS\nP2P-OVERLAY-PASS\nUPGRADE-REBOOT-PASS\n'
           b'E2E-CLIENT-VERSION: 0.84.0\nUPGRADE-RELAY-PASS\nUPGRADE-CLIENT-PHASE-READY\n')
 FINAL = (b'UPGRADE-SERVER-P2P-PASS\nUPGRADE-SERVER-RELAY-PASS\n'
          b'E2E-GUEST-VERSION: 0.84.0\nVERSION-UPGRADE-PASS\nRELAY-OVERLAY-PASS\n')
+
+
+def test_late_baseline_ip_cannot_release_guest_or_server():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c.state.mkdir()
+        (c.state / 'config').mkdir()
+        log = c.state / 'console.log'
+        fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
+                                        'peer_token': 'owned'})()
+        early = b'E2E-BASELINE-IP: 100.4.5.6\n'
+        for data in (PREFIX.replace(early, b'') + early,
+                     PREFIX.replace(early, b'').replace(b'UPGRADE-BASELINE-READY\n',
+                                                       b'UPGRADE-BASELINE-READY\n' + early),
+                     PREFIX.replace(early, b'').replace(b'UPGRADE-CLIENT-PHASE-READY\n',
+                                                       b'UPGRADE-CLIENT-PHASE-READY\n' + early),
+                     PREFIX.replace(early, b''), PREFIX + early):
+            log.write_bytes(data)
+            with unittest.TestCase().assertRaises(HostGateError):
+                await_client_prefix(SerialEvidence(log), BASE, NEW, attempts=1, pause=lambda _: None)
+            with patch('host_scenario.run_checked') as command:
+                with unittest.TestCase().assertRaises(HostGateError):
+                    migrate_server(c, fixture, SerialEvidence(log), '100.4.5.6',
+                                   collector=lambda: None, pause=lambda _: None)
+                command.assert_not_called()
+            assert not (c.state / 'config/continue-server-upgrade').exists()
+        log.write_bytes(PREFIX.replace(early, b'').replace(b'UPGRADE-BASELINE-READY\n',
+                                                   b'UPGRADE-BASELINE-READY\n' + early).split(
+                                                       b'UPGRADE-IN-PLACE-PASS\n')[0])
+        with unittest.TestCase().assertRaises(HostGateError):
+            await_baseline(SerialEvidence(log), BASE, attempts=1, pause=lambda _: None)
+
+
+def test_any_unterminated_tail_blocks_phase_gates_and_mutation():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c.state.mkdir()
+        (c.state / 'config').mkdir()
+        log = c.state / 'console.log'
+        fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
+                                        'peer_token': 'owned'})()
+        for tail in (b'FAIL: unknown', b'FAIL: status-transport-invalid', b'\x00', b'private material'):
+            log.write_bytes(PREFIX + tail)
+            with patch('host_scenario.run_checked') as command:
+                with unittest.TestCase().assertRaises(HostGateError):
+                    migrate_server(c, fixture, SerialEvidence(log), '100.4.5.6',
+                                   collector=lambda: None, pause=lambda _: None)
+                command.assert_not_called()
+            assert not (c.state / 'config/continue-server-upgrade').exists()
+        log.write_bytes(PREFIX.split(b'UPGRADE-IN-PLACE-PASS\n')[0] + b'FAIL: unknown')
+        with unittest.TestCase().assertRaises(HostGateError):
+            await_baseline(SerialEvidence(log), BASE, attempts=1, pause=lambda _: None)
+        log.write_bytes(PREFIX + FINAL + b'\x00')
+        with unittest.TestCase().assertRaises(HostGateError):
+            await_final(SerialEvidence(log), BASE, NEW, attempts=1, pause=lambda _: None)
+
+
+def test_ready_with_unknown_failure_or_exited_collector_cannot_migrate():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c.state.mkdir()
+        (c.state / 'config').mkdir()
+        log = c.state / 'console.log'
+        fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
+                                        'peer_token': 'owned'})()
+        for extra, exit_code, reason in ((b'FAIL: unknown SYNTHETIC_SECRET\n', 1, 'client_collector_exit'),
+                                         (b'FAIL: status-transport-invalid\n', 1, 'client_guest_failure'),
+                                         (b'', 1, 'client_collector_exit')):
+            log.write_bytes(PREFIX + extra)
+            with patch('host_scenario.run_checked') as command:
+                with unittest.TestCase().assertRaises(HostGateError) as error:
+                    migrate_server(c, fixture, SerialEvidence(log), '100.4.5.6',
+                                   collector=lambda: exit_code, pause=lambda _: None)
+                assert error.exception.reason == reason
+                assert 'SYNTHETIC_SECRET' not in repr(error.exception)
+                command.assert_not_called()
+        log.write_bytes(PREFIX + b'FAIL: unknown\n')
+        with unittest.TestCase().assertRaises(HostGateError):
+            await_client_prefix(SerialEvidence(log), BASE, NEW, collector=lambda: None,
+                                attempts=1, pause=lambda _: None)
+        log.write_bytes(PREFIX + FINAL)
+        assert await_final(SerialEvidence(log), BASE, NEW, collector=lambda: 0,
+                           attempts=1, pause=lambda _: None) == NEW
 
 
 def test_serial_prefix_rejects_bad_records_before_migration():
@@ -65,6 +148,7 @@ def test_missing_checkpoint_classifies_collector_exit_and_timeout_without_secret
         with unittest.TestCase().assertRaises(HostGateError) as error:
             await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
         assert error.exception.reason == 'baseline_collector_exit'
+        log.write_bytes(b'password=SYNTHETIC_SECRET\n')
         with unittest.TestCase().assertRaises(HostGateError) as error:
             await_baseline(SerialEvidence(log), BASE, collector=lambda: None, attempts=1, pause=lambda _: None)
         assert error.exception.reason == 'baseline_phase_timeout'
@@ -109,6 +193,60 @@ def test_host_versions_and_mode_entrypoints_use_measured_evidence():
             _simple_final(SerialEvidence(log), NEW, RunMode.CONFFILE, collector=lambda: None)
 
 
+def test_server_image_measurement_binds_compose_id_owner_and_version():
+    from host_scenario import _server_image
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c = RunConfig(c.arch, c.image, c.mode, c.candidate_version, c.fixture_version,
+                      Path(tmp) / 'nbfixture-123456-x86-64', c.state, c.peer, c.run_id)
+        old_id = 'a' * 64
+        def image(version=BASE, identity=old_id, service='netbird-server', project=None):
+            return json.dumps({'Id': identity, 'Config': {
+                'Image': 'netbirdio/netbird-server:' + version,
+                'Labels': {'com.docker.compose.project': project or c.fixture_work.name,
+                           'com.docker.compose.service': service}}, 'State': {'Running': True}})
+        for inspected, expected_error in ((image(), None), (image(version=NEW), 'server_image_invalid'),
+                                          (image(identity='b'*64), 'server_image_invalid'),
+                                          (image(service='other'), 'server_image_invalid'),
+                                          (image(project='foreign'), 'server_image_invalid')):
+            with patch('host_scenario.run_checked', side_effect=[old_id + '\n', inspected]) as command:
+                if expected_error is None:
+                    assert _server_image(c, BASE, upgraded=False) == (BASE, old_id)
+                else:
+                    with unittest.TestCase().assertRaises(HostGateError) as error:
+                        _server_image(c, BASE, upgraded=False)
+                    assert error.exception.reason == expected_error
+                assert command.call_args_list[1].args[0][-1] == old_id
+        with patch('host_scenario.run_checked', side_effect=[old_id + '\n', image()]):
+            with unittest.TestCase().assertRaises(HostGateError):
+                _server_image(c, NEW, upgraded=True)
+
+
+def test_server_image_mismatch_or_reused_container_blocks_resume():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c.state.mkdir()
+        (c.state / 'config').mkdir()
+        (c.state / 'console.log').write_bytes(PREFIX)
+        fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
+                                        'peer_token': 'owned'})()
+        status = 'Management: Connected\nSignal: Connected\nNetBird IP: 100.4.5.7\nDaemon version: 0.82.0\n'
+        for observations, reason, helper_calls in (
+            ([(NEW, 'a'*64)], 'server_image_invalid', 0),
+            ([(BASE, 'a'*64), (BASE, 'b'*64)], 'server_image_invalid', 1),
+            ([(BASE, 'a'*64), (NEW, 'a'*64)], 'server_image_invalid', 1)):
+            with patch('host_scenario._server_image', side_effect=(
+                    [HostGateError(reason)] if helper_calls == 0 else
+                    [observations[0], HostGateError(reason) if observations[1][0] == BASE else observations[1]])), \
+                 patch('host_scenario._container_owned', return_value='b'*64), \
+                 patch('host_scenario.run_checked', return_value=status) as command:
+                with unittest.TestCase().assertRaises(HostGateError) as error:
+                    migrate_server(c, fixture, SerialEvidence(c.state / 'console.log'), '100.4.5.6')
+                assert error.exception.reason == reason
+                assert sum(call.args[0][0].endswith('upgrade-server.sh') for call in command.call_args_list) == helper_calls
+                assert not (c.state / 'config/continue-server-upgrade').exists()
+
+
 def test_server_migration_runs_after_real_prefix_and_stages_are_fixed():
     from host_scenario import _stage
     with TemporaryDirectory() as tmp:
@@ -128,9 +266,13 @@ def test_server_migration_runs_after_real_prefix_and_stages_are_fixed():
                 assert not (c.state / 'config/continue-server-upgrade').exists()
                 return ''
             return status
-        with patch('host_scenario._container_owned', return_value='b'*64), \
+        with patch('host_scenario._server_image', side_effect=[(BASE, 'a'*64), (NEW, 'b'*64)]) as images, \
+             patch('host_scenario._container_owned', return_value='b'*64), \
              patch('host_scenario.run_checked', side_effect=cli):
-            assert migrate_server(c, Fixture(), SerialEvidence(log), '100.4.5.6') == (BASE, BASE)
+            measured = migrate_server(c, Fixture(), SerialEvidence(log), '100.4.5.6')
+            assert (measured.reference_before, measured.reference_after,
+                    measured.server_before, measured.server_after) == (BASE, BASE, BASE, NEW)
+            assert images.call_count == 2
         assert (c.state / 'config/continue-server-upgrade').exists()
         stage = c.state / 'stage'
         for data in (b'verify_health_api_invalid\x00\n', b'verify_health_api_invalid\nSECRET',
@@ -174,13 +316,15 @@ def test_complete_upgrade_uses_one_owned_fixture_and_exact_success_schema():
             assert await_client_prefix(evidence, BASE, NEW) == ip
             (c.state / 'console.log').write_bytes(PREFIX + FINAL)
             (c.state / 'config/continue-server-upgrade').touch()
-            return BASE, BASE
+            from host_scenario import MigrationEvidence
+            return MigrationEvidence(BASE, BASE, BASE, NEW, 'b'*64)
         def identity(_config, _fixture, _ip, _filename, mode, _reason):
             if mode == 'baseline':
                 (c.state / 'console.log').write_bytes(PREFIX)
         with patch('host_scenario.Fixture', Fixture), patch('host_scenario.GuestVM', VM), \
              patch('host_scenario._peer_status', return_value=BASE), \
              patch('host_scenario._identity', side_effect=identity), patch('host_scenario.migrate_server', side_effect=migrate), \
+             patch('host_scenario._server_image', return_value=(NEW, 'b'*64)), \
              patch('host_scenario._verify_cleanup'):
             run_version_upgrade(c)
         result = json.loads((Path(tmp) / 'e2e-result.json').read_text())
@@ -191,6 +335,21 @@ def test_complete_upgrade_uses_one_owned_fixture_and_exact_success_schema():
         assert result['server_after_version'] == NEW
         assert all(value is True for value in result.values() if isinstance(value, bool))
         assert 'synthetic-secret' not in repr(result)
+        Fixture.enters = 0
+        (c.state / 'config/setup-key').write_text('synthetic-secret')
+        (c.state / 'config/continue-upgrade').unlink()
+        (c.state / 'console.log').write_bytes(PREFIX.split(b'UPGRADE-IN-PLACE-PASS\n')[0])
+        with patch('host_scenario.Fixture', Fixture), patch('host_scenario.GuestVM', VM), \
+             patch('host_scenario._peer_status', return_value=BASE), \
+             patch('host_scenario._identity', side_effect=identity), \
+             patch('host_scenario.migrate_server', side_effect=migrate), \
+             patch('host_scenario._server_image', return_value=(NEW, 'c'*64)), \
+             patch('host_scenario._verify_cleanup'):
+            with unittest.TestCase().assertRaises(HostGateError):
+                run_version_upgrade(c)
+        assert json.loads((Path(tmp) / 'e2e-result.json').read_text()) == {
+            'version_upgrade': True, 'server_migration': False,
+            'server_migration_reason': 'reference_final_changed'}
 
 
 def test_fresh_and_conffile_use_distinct_serial_proofs_and_cleanup():
@@ -239,7 +398,8 @@ def test_failed_resume_signal_yields_fixed_reason_after_migration():
         fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
                                         'peer_token': 'owned'})()
         status = 'Management: Connected\nSignal: Connected\nNetBird IP: 100.4.5.7\nDaemon version: 0.82.0\n'
-        with patch('host_scenario._container_owned', return_value='b'*64), \
+        with patch('host_scenario._server_image', side_effect=[(BASE, 'a'*64), (NEW, 'b'*64)]), \
+             patch('host_scenario._container_owned', return_value='b'*64), \
              patch('host_scenario.run_checked', return_value=status):
             with unittest.TestCase().assertRaises(HostGateError) as error:
                 migrate_server(c, fixture, SerialEvidence(c.state / 'console.log'), '100.4.5.6')
