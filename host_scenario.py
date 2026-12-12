@@ -116,10 +116,16 @@ class SerialEvidence:
         return next((record.decode('ascii') for record in self.records(strict=False)
                      if record in _guest_failures()), None)
 
-    def transport_diagnostic_record(self) -> str | None:
-        """Only a complete allowlisted serial record can reach the job log."""
-        return next((record.decode('ascii') for record in self.records(strict=False)
-                     if record in _transport_diagnostics()), None)
+    def transport_diagnostic_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
+        """Pair an exact diagnostic with the first terminal transport FAIL."""
+        records = self.records(strict=False) if records is None else records
+        for index, record in enumerate(records):
+            if record.startswith(b'FAIL: '):
+                if (record == b'FAIL: status-transport-invalid' and index > 0
+                        and records[index - 1] in _transport_diagnostics()):
+                    return records[index - 1].decode('ascii')
+                break
+        return None
 
     def any_failure(self) -> bool:
         return any(record.startswith(b'FAIL: ') for record in self.records(strict=False))
@@ -130,10 +136,11 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
     for _ in range(attempts):
         records = evidence.records(strict=False)
         status = collector() if collector is not None else None
-        if evidence.any_failure():
-            fixed = evidence.fixed_failure_record()
+        if any(record.startswith(b'FAIL: ') for record in records):
+            fixed = next((record.decode('ascii') for record in records
+                          if record in _guest_failures()), None)
             if fixed is not None:
-                diagnostic = evidence.transport_diagnostic_record()
+                diagnostic = evidence.transport_diagnostic_record(records)
                 if diagnostic is not None:
                     print(diagnostic, file=sys.stderr)
                 print(fixed, file=sys.stderr)

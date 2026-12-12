@@ -166,17 +166,14 @@ def has_fixed_failure(path):
 
 
 def main(path):
-    lines = Path(path).read_text(errors='replace').splitlines()
     markers = STAGES | FAILURES | {'E2E-FETCH-DIAG: ' + reason for reason in FETCH_REASONS}
-    safe = [marker for line in lines for marker in markers if marker in line]
-    # This discriminator admits only complete exact byte records.
-    fixed_diagnostics = {entry.encode('ascii') for entry in TRANSPORT_DIAGNOSTICS}
-    safe.extend(record.removesuffix(b'\r').decode('ascii') for record in lf_records(path)
-                if record.removesuffix(b'\r') in fixed_diagnostics)
-    for line in lines:
-        measured = re.search(r'E2E-CANDIDATE-ACTUAL: (?:unavailable|[0-9]+\.[0-9]+\.[0-9]+ [0-9]+\.[0-9]+\.[0-9]+)', line)
-        if measured:
-            safe.append(measured.group(0))
+    fixed = {entry.encode('ascii') for entry in markers | TRANSPORT_DIAGNOSTICS}
+    candidate = re.compile(rb'E2E-CANDIDATE-ACTUAL: (?:unavailable|[0-9]+\.[0-9]+\.[0-9]+ [0-9]+\.[0-9]+\.[0-9]+)')
+    safe = []
+    for raw in lf_records(path):
+        record = raw.removesuffix(b'\r')
+        if record in fixed or candidate.fullmatch(record):
+            safe.append(record.decode('ascii'))
     for line in safe[-8:]:
         print(line)
     if not safe:

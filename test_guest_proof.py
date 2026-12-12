@@ -133,6 +133,8 @@ class ProofTests(unittest.TestCase):
         for bad in (upstream_idle().replace('reference.example.invalid:', 'bad peer:'),
                     upstream_idle().replace('Connection type: -', 'Connection type: -\n  Connection type: -'),
                     upstream_idle().replace('Status: Idle', 'Status: Unknown'),
+                    upstream_idle().replace('reference.example.invalid:', 'reference malformed'),
+                    upstream_idle() + 'Management: Disconnected\n',
                     upstream_idle().replace('Status: Idle', 'Status: Idle\x00')):
             with self.subTest(bad=bad):
                 runner = Runner([bad], warmup=SECRET)

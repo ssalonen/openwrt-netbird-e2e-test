@@ -48,6 +48,20 @@ class GuestChecksTests(unittest.TestCase):
             self.failure(lambda sample=sample: target_transport(sample, '100.99.1.3'))
             self.assertFalse(target_idle(sample, '100.99.1.5'))
 
+    def test_upstream_idle_with_legitimate_outer_status_lines_stays_idle(self):
+        # Idle/- follow netbird v0.82.0 conn_status.go and status.go; the
+        # remaining top-level lines mirror the repo's detailed-status fixture.
+        idle = ('Management: Connected to https://management.example.invalid\n'
+                'Signal: Connected to https://signal.example.invalid\n'
+                'NetBird IP: 100.99.1.2/16\n'
+                'Peers detail:\n reference.example.invalid:\n'
+                ' NetBird IP: 100.99.1.3/16\n Public key: synthetic-public-key\n'
+                ' Status: Idle\n Connection type: -\n'
+                'OS: linux/amd64\nDaemon version: 0.82.0\nCLI version: 0.82.0\n')
+        for sample in (idle, idle.replace('\n', '\r\n')):
+            self.assertTrue(target_idle(sample, '100.99.1.3'))
+            self.failure(lambda sample=sample: target_transport(sample, '100.99.1.3'))
+
     def test_idle_parser_rejects_malformed_duplicate_unknown_and_controls(self):
         idle = status().replace('Status: Connected -- detail --\n  Connection type: P2P',
                                 'Status: Idle\n  Connection type: -')
@@ -61,6 +75,25 @@ class GuestChecksTests(unittest.TestCase):
                     idle.replace('Connection type: -', 'Connection type: Idle')):
             with self.subTest(bad=bad):
                 self.failure(lambda bad=bad: target_idle(bad, '100.99.1.3'))
+
+    def test_idle_rejects_conflicting_control_and_rogue_trailing_header(self):
+        idle = status().replace('Status: Connected -- detail --\n  Connection type: P2P',
+                                'Status: Idle\n  Connection type: -')
+        for bad in (idle + 'Management: Disconnected\n',
+                    idle + 'Signal: Disconnected\n',
+                    idle + 'Management: Connected\n',
+                    idle + 'Signal: Connected\n',
+                    idle.replace('OS: linux/amd64', 'OS: linux/amd64\nrogue.example.invalid:'),
+                    idle.replace('OS: linux/amd64', 'OS: linux/amd64\nrogue peer:'),
+                    idle.replace('reference.example.invalid:', 'reference malformed')):
+            with self.subTest(bad=bad):
+                self.failure(lambda bad=bad: target_idle(bad, '100.99.1.3'))
+
+    def test_connected_target_cannot_bypass_conflicting_control_after_peer_block(self):
+        for bad in (status() + 'Signal: Disconnected\n',
+                    status() + 'Management: Disconnected\n'):
+            with self.subTest(bad=bad):
+                self.failure(lambda bad=bad: target_transport(bad, '100.99.1.3'))
 
     def test_versions_are_exact_and_unique(self):
         self.assertEqual(parse_versions(status()), ('0.82.0', '0.84.0'))

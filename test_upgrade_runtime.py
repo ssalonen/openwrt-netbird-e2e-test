@@ -423,8 +423,13 @@ class GuestFailureDiagnosticsTests(unittest.TestCase):
             result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0)
-            self.assertIn('FAIL: baseline APK not installed', result.stdout)
-            self.assertIn('UPGRADE-STAGE: baseline-package', result.stdout)
+            self.assertEqual(result.stdout, 'UPGRADE-STAGE: baseline-package\n')
+            self.assertNotIn('SyntheticNeverShow', result.stdout + result.stderr)
+            log.write_bytes(log.read_bytes() + b'FAIL: baseline APK not installed\r\n')
+            result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
+                                    capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout.splitlines(), ['UPGRADE-STAGE: baseline-package',
+                                                         'FAIL: baseline APK not installed'])
             self.assertNotIn('SyntheticNeverShow', result.stdout + result.stderr)
 
 

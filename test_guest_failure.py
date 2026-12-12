@@ -1,0 +1,59 @@
+"""Complete-record-only console excerpt contract; no untrusted serial reaches logs."""
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+SECRET = b'SYNTHETIC_SECRET_DO_NOT_LOG'
+MARKERS = (
+    b'UPGRADE-STAGE: baseline-p2p',
+    b'UPGRADE-BASELINE-READY',
+    b'FAIL: status-transport-invalid',
+    b'E2E-FETCH-DIAG: required-transport-not-in-status',
+    b'E2E-TRANSPORT-DIAG: pre-initial-idle',
+    b'E2E-CANDIDATE-ACTUAL: unavailable',
+    b'E2E-CANDIDATE-ACTUAL: 0.82.0 0.84.0',
+)
+
+
+class FailureFilterTests(unittest.TestCase):
+    def run_filter(self, data: bytes) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'serial'
+            log.write_bytes(data)
+            result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
+                                    capture_output=True, text=True, check=True)
+        self.assertNotIn(SECRET.decode(), result.stdout + result.stderr)
+        self.assertEqual(result.stderr, '')
+        return result.stdout.splitlines()
+
+    def test_all_marker_families_require_exact_complete_records(self):
+        for marker in MARKERS:
+            with self.subTest(marker=marker):
+                self.assertEqual(self.run_filter(marker + b'\n'), [marker.decode()])
+                self.assertEqual(self.run_filter(marker + b'\r\n'), [marker.decode()])
+                for invalid in (marker, marker + b'\r', marker + SECRET + b'\n',
+                                marker + b'\r\r\n', marker + b'\r' + SECRET + b'\n',
+                                SECRET + b' ' + marker + b'\n',
+                                b'OpenWrt console: ' + marker + b'\n',
+                                b'\x00' + marker + b'\n',
+                                b'\v' + marker + b'\n'):
+                    with self.subTest(invalid=invalid):
+                        self.assertEqual(self.run_filter(invalid),
+                                         ['guest failed without a recognized safe marker'])
+
+    def test_order_and_last_eight_are_complete_allowlisted_records_only(self):
+        data = (b'secret=' + SECRET + b'\n' + MARKERS[0] + b'\r\n' + MARKERS[1] + b'\n'
+                + MARKERS[2] + b'\n' + MARKERS[3] + b'\n' + MARKERS[4] + b'\n'
+                + MARKERS[5] + b'\n' + MARKERS[6] + b'\n'
+                + MARKERS[0] + b'\n' + MARKERS[1] + b'\n' + MARKERS[2])
+        self.assertEqual(self.run_filter(data), [marker.decode() for marker in
+                                                (MARKERS[0], MARKERS[1], MARKERS[2],
+                                                 MARKERS[3], MARKERS[4], MARKERS[5],
+                                                 MARKERS[6], MARKERS[0], MARKERS[1])][-8:])
+
+
+if __name__ == '__main__':
+    unittest.main()

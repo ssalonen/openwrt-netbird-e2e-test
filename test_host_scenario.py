@@ -189,6 +189,27 @@ def test_transport_diagnostic_requires_complete_exact_lf_or_crlf_record():
                 assert output.getvalue() == ((code.decode() + '\n') if expected else '') + 'FAIL: status-transport-invalid\n'
                 assert 'SYNTHETIC_SECRET' not in output.getvalue()
 
+def test_transport_diagnostic_must_immediately_precede_matching_terminal_failure():
+    code = b'E2E-TRANSPORT-DIAG: pre-initial-idle'
+    transport_fail = b'FAIL: status-transport-invalid'
+    cases = ((code + b'\n' + transport_fail + b'\n', code.decode(), transport_fail),
+             (code + b'\r\n' + transport_fail + b'\r\n', code.decode(), transport_fail),
+             (code + b'\nFAIL: package-invalid\n', None, b'FAIL: package-invalid'),
+             (code + b'\nnot a failure\n' + transport_fail + b'\n', None, transport_fail),
+             (code + b'\nFAIL: package-invalid\n' + transport_fail + b'\n', None, b'FAIL: package-invalid'),
+             (b'FAIL: unknown\n' + code + b'\n' + transport_fail + b'\n', None, transport_fail),
+             (transport_fail + b'\n' + code + b'\n', None, transport_fail))
+    for data, expected, failure in cases:
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'log'
+            log.write_bytes(data)
+            evidence = SerialEvidence(log)
+            assert evidence.transport_diagnostic_record() == expected
+            output = StringIO()
+            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+            assert output.getvalue() == ((expected + '\n') if expected else '') + failure.decode() + '\n'
+
 def test_guest_failure_filter_does_not_substring_print_transport_diagnostic():
     import subprocess
     import sys

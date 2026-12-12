@@ -36,6 +36,13 @@ _PEER_METADATA = re.compile(
     r'Last connection update|Last WireGuard handshake|Quantum resistance|'
     r'Networks|Routes|Latency):.*$|^Transfer status \(received/sent\):?\s+\S.*$'
 )
+# Known top-level status labels from the v0.82.0-shaped test fixture. Never
+# treat unknown outer lines as a harmless tail after the peer section.
+_STATUS_OUTSIDE_PEERS = re.compile(
+    r'^OS: [A-Za-z0-9._/-]+$|'
+    r'^NetBird IP: 100\.[0-9]+\.[0-9]+\.[0-9]+(?:/[0-9]+)?$|'
+    r'^(?:Daemon version|CLI version): [0-9]+\.[0-9]+\.[0-9]+$|^Events:$'
+)
 _PACKAGE_VERSION = re.compile(r'^([0-9]+\.[0-9]+\.[0-9]+)-r([0-9]+)$')
 
 
@@ -72,6 +79,7 @@ def target_state(status: str, peer_ip: str) -> str | None:
         raise GuestFailure('status-transport-invalid')
     management = signal = False
     peers = False
+    peer_section_seen = False
     current = None
     matches = []
 
@@ -80,21 +88,29 @@ def target_state(status: str, peer_ip: str) -> str | None:
             matches.append(current)
 
     for line in _status_lines(status, 'status-transport-invalid'):
-        if re.match(r'^\s*Management:\s*Connected(?:\s|$)', line):
-            management = True
-        if re.match(r'^\s*Signal:\s*Connected(?:\s|$)', line):
-            signal = True
-        if line.startswith('Peers detail:'):
-            if peers:
+        if re.match(r'^\s*Management\s*:', line):
+            if peers or management or re.fullmatch(r'Management: Connected(?: to \S.*)?', line) is None:
                 raise GuestFailure('status-transport-invalid')
+            management = True
+            continue
+        if re.match(r'^\s*Signal\s*:', line):
+            if peers or signal or re.fullmatch(r'Signal: Connected(?: to \S.*)?', line) is None:
+                raise GuestFailure('status-transport-invalid')
+            signal = True
+            continue
+        if line.startswith('Peers detail:'):
+            if peer_section_seen or line != 'Peers detail:':
+                raise GuestFailure('status-transport-invalid')
+            peer_section_seen = True
             peers = True
             continue
-        if not peers:
-            continue
-        if re.match(r'^\s*(?:Events:|OS:|Daemon version:)', line):
+        if peers and re.match(r'^\s*(?:Events:|OS:|Daemon version:)', line):
             finish()
             peers = False
             current = None
+        if not peers:
+            if line and _STATUS_OUTSIDE_PEERS.fullmatch(line) is None:
+                raise GuestFailure('status-transport-invalid')
             continue
         item = line.strip()
         if _PEER.fullmatch(item):
