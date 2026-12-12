@@ -8,17 +8,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 from host_runtime import (Fixture, GuestVM, HostGateError, ResourceCleanupError,
-                          RunConfig, RunMode, run_checked)
+                          RunConfig, RunMode, _rule_present, run_checked)
 
 SECRET = 'SYNTHETIC-PRIVATE-KEY'
 
 
 class FakeCLI:
-    def __init__(self, fail_at=None, leak=None, qemu_pid=True):
+    def __init__(self, fail_at=None, leak=None, qemu_pid=True, canonical_ctstate=False):
         self.calls = []
         self.fail_at = fail_at
         self.leak = leak
         self.qemu_pid = qemu_pid
+        self.canonical_ctstate = canonical_ctstate
         self.present = set()
         self.labels = {}
         self.container_ids = {}
@@ -56,6 +57,9 @@ class FakeCLI:
                         rule = rule[3:]
                     else:
                         rule = rule[1:]
+                    if self.canonical_ctstate:
+                        rule = [word.replace('ESTABLISHED,RELATED', 'RELATED,ESTABLISHED')
+                                for word in rule]
                     lines.append(' '.join(rule))
             return '\n'.join(lines)
         if args[:3] == ('ip', 'netns', 'add'):
@@ -388,6 +392,60 @@ class ResourceTests(ConfigTests):
                 else:
                     self.assertFalse(fake.present, fake.present)
                     self.assertFalse(config.state.exists())
+
+    def test_canonical_conntrack_inventory_matches_only_exact_owned_rule(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        owned = ('-A FORWARD -o gw-e2e123 -m conntrack --ctstate RELATED,ESTABLISHED '
+                 '-m comment --comment openwrt-netbird-e2e-e2e123 -j ACCEPT')
+        self.assertTrue(_rule_present(owned, config, 2))
+        for inventory in (
+            owned.replace('--comment openwrt-netbird-e2e-e2e123', '--comment foreign'),
+            owned.replace('-o gw-e2e123', '-o gw-foreign'),
+            owned.replace('RELATED,ESTABLISHED', 'RELATED,NEW'),
+            owned.replace(' -m comment --comment openwrt-netbird-e2e-e2e123', ''),
+        ):
+            with self.subTest(inventory=inventory):
+                self.assertFalse(_rule_present(inventory, config, 2))
+        with self.assertRaises(HostGateError):
+            _rule_present(owned + ' "', config, 2)
+
+    def test_vm_cleanup_deletes_canonicalized_owned_conntrack_rule_and_reads_back(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI(canonical_ctstate=True)
+        with patch('host_runtime.run_checked', fake), \
+             GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+            pass
+        delete = ('iptables', '-D', 'FORWARD', '-o', 'gw-e2e123', '-m', 'conntrack',
+                  '--ctstate', 'ESTABLISHED,RELATED', '-m', 'comment', '--comment',
+                  'openwrt-netbird-e2e-e2e123', '-j', 'ACCEPT')
+        self.assertIn(delete, fake.calls)
+        self.assertFalse(fake.present)
+        self.assertEqual(fake.calls[-1], ('iptables-save',))
+
+    def test_vm_cleanup_does_not_delete_foreign_same_gateway_without_owner_tag(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI(canonical_ctstate=True)
+        foreign = ('rule', ('iptables -D FORWARD -o gw-e2e123 -m conntrack '
+                            '--ctstate ESTABLISHED,RELATED -m comment --comment foreign -j ACCEPT'))
+        with patch('host_runtime.run_checked', fake), \
+             GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+            fake.present.add(foreign)
+        self.assertIn(foreign, fake.present)
+        self.assertFalse(any(call[:3] == ('iptables', '-D', 'FORWARD') and 'foreign' in call
+                             for call in fake.calls))
+
+    def test_vm_cleanup_fails_closed_when_firewall_inventory_is_unparseable(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI(canonical_ctstate=True)
+        cleaning = False
+        def cli(argv, **kwargs):
+            if cleaning and argv == ['iptables-save']:
+                return '-A FORWARD "unterminated'
+            return fake(argv, **kwargs)
+        with patch('host_runtime.run_checked', cli), self.assertRaises(ResourceCleanupError):
+            with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+                cleaning = True
+        self.assertFalse(any(call[:2] == ('iptables', '-D') for call in fake.calls))
 
     def test_vm_one_tap_and_read_only_share_without_secret_in_arguments(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)

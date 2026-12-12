@@ -299,7 +299,16 @@ def _rule_collision(text: str, config: RunConfig) -> bool:
 def _rule_present(text: str, config: RunConfig, index: int) -> bool:
     rule = _firewall_rules(config)[index]
     expected = rule[4:] if rule[1:4] == ['-t', 'nat', '-A'] else rule[2:]
-    return ['-A', *expected] in _rule_lines(text)
+    # iptables-save serializes conntrack states in its own order. Normalize
+    # only that argument; every other token (including the owner tag) must match.
+    def canonical(tokens: list[str]) -> list[str]:
+        tokens = tokens.copy()
+        for position, token in enumerate(tokens[:-1]):
+            if token == '--ctstate':
+                tokens[position + 1] = ','.join(sorted(tokens[position + 1].split(',')))
+        return tokens
+    target = canonical(['-A', *expected])
+    return any(canonical(line) == target for line in _rule_lines(text))
 
 
 def _link_present(text: str, name: str) -> bool:
