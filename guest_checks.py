@@ -36,13 +36,35 @@ _PEER_METADATA = re.compile(
     r'Last connection update|Last WireGuard handshake|Quantum resistance|'
     r'Networks|Routes|Latency):.*$|^Transfer status \(received/sent\):?\s+\S.*$'
 )
-# Known top-level status labels from the v0.82.0-shaped test fixture. Never
-# treat unknown outer lines as a harmless tail after the peer section.
+# FullDetailSummary in NetBird v0.82.0 appends Events then GeneralSummary.
+# Only its known top-level labels are eligible outside Peers detail; the
+# indented Events/Relays/Nameservers/SSH lines have separate section grammars.
 _STATUS_OUTSIDE_PEERS = re.compile(
-    r'^OS: [A-Za-z0-9._/-]+$|'
-    r'^NetBird IP: 100\.[0-9]+\.[0-9]+\.[0-9]+(?:/[0-9]+)?$|'
-    r'^(?:Daemon version|CLI version): [0-9]+\.[0-9]+\.[0-9]+$|^Events:$'
+    r'^OS: [A-Za-z0-9._/-]+(?: \(ARMv[0-9]+\))?$|'
+    r'^(?:Daemon version|CLI version): (?:[0-9]+\.[0-9]+\.[0-9]+|N/A|development)$|'
+    r'^Profile: [^\r\n]*$|'
+    r'^(?:Relays|Nameservers): (?:[0-9]+/[0-9]+ Available)?$|'
+    r'^FQDN: [A-Za-z0-9._-]*$|'
+    r'^NetBird IP: (?:N/A|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(?:/[0-9]+)?)$|'
+    r'^NetBird IPv6: [0-9a-fA-F:]+$|'
+    r'^Interface type: (?:Kernel|Userspace|N/A)$|'
+    r'^Wireguard port: (?:N/A|[0-9]+)$|'
+    r'^Quantum resistance: (?:false|true(?: \(permissive\))?)$|'
+    r'^Lazy connection: (?:false|true)$|'
+    r'^SSH Server: (?:Disabled|Enabled(?: \([0-9]+ active sessions?\))?)$|'
+    r'^Networks: [-0-9a-fA-F:./, ]+$|'
+    r'^Session expires: [0-9T:Z+.-]+ \(in [^\r\n]+\)$|'
+    r'^Peers count: [0-9]+/[0-9]+ Connected$'
 )
+_RELAY_DETAIL = re.compile(
+    r'^  \[[^\]\r\n]+\] is (?:Available(?: via [^\r\n]+)?|'
+    r'Unavailable(?:, reason: [^\r\n]+)?|Checking\.\.\.)$'
+)
+_NAMESERVER_DETAIL = re.compile(
+    r'^  \[[^\]\r\n]+\] for \[[^\]\r\n]+\] is '
+    r'(?:Available|Unavailable(?:, reason: [^\r\n]+)?)$'
+)
+_EVENT_HEADER = re.compile(r'^  \[[A-Za-z0-9_-]+\] [A-Za-z0-9_-]+ \([A-Za-z0-9_-]+\)$')
 _PACKAGE_VERSION = re.compile(r'^([0-9]+\.[0-9]+\.[0-9]+)-r([0-9]+)$')
 
 
@@ -80,6 +102,10 @@ def target_state(status: str, peer_ip: str) -> str | None:
     management = signal = False
     peers = False
     peer_section_seen = False
+    events_seen = False
+    section = None
+    event_phase = None
+    ssh_session = False
     current = None
     matches = []
 
@@ -109,8 +135,53 @@ def target_state(status: str, peer_ip: str) -> str | None:
             peers = False
             current = None
         if not peers:
+            if line.startswith('Events:'):
+                if events_seen or line not in ('Events:', 'Events: No events recorded'):
+                    raise GuestFailure('status-transport-invalid')
+                events_seen = True
+                section = 'events' if line == 'Events:' else None
+                event_phase = 'entry' if section else None
+                continue
+            if section == 'events':
+                if line.startswith('OS:'):
+                    if event_phase not in ('time', 'metadata'):
+                        raise GuestFailure('status-transport-invalid')
+                    section = None
+                elif _EVENT_HEADER.fullmatch(line) and event_phase in ('entry', 'time', 'metadata'):
+                    event_phase = 'message'
+                    continue
+                elif line.startswith('    Message: ') and event_phase == 'message':
+                    event_phase = 'time-required'
+                    continue
+                elif line.startswith('    Time: ') and event_phase == 'time-required' and line != '    Time: ':
+                    event_phase = 'time'
+                    continue
+                elif line.startswith('    Metadata: ') and event_phase == 'time' and line != '    Metadata: ':
+                    event_phase = 'metadata'
+                    continue
+                else:
+                    raise GuestFailure('status-transport-invalid')
+            if section in ('relays', 'nameservers', 'ssh'):
+                if section == 'relays' and _RELAY_DETAIL.fullmatch(line):
+                    continue
+                if section == 'nameservers' and _NAMESERVER_DETAIL.fullmatch(line):
+                    continue
+                if section == 'ssh':
+                    if re.fullmatch(r'  \[[^\]\r\n]+\] .+', line):
+                        ssh_session = True
+                        continue
+                    if ssh_session and re.fullmatch(r'    [^\r\n]+', line):
+                        continue
+                section = None
             if line and _STATUS_OUTSIDE_PEERS.fullmatch(line) is None:
                 raise GuestFailure('status-transport-invalid')
+            if line.startswith('Relays: '):
+                section = 'relays'
+            elif line.startswith('Nameservers: '):
+                section = 'nameservers'
+            elif line.startswith('SSH Server: '):
+                section = 'ssh'
+                ssh_session = False
             continue
         item = line.strip()
         if _PEER.fullmatch(item):

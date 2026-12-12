@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from guest_checks import GuestFailure
 from guest_proof import Transport, prove_nonce
+from test_guest_checks import full_detail_status
 
 SECRET = 'SYNTHETIC_SECRET_DO_NOT_LOG'
 PEER = '100.99.1.3'
@@ -110,6 +111,18 @@ class ProofTests(unittest.TestCase):
                 with self.subTest(kind=kind, newline=repr(newline)):
                     runner = Runner([upstream_idle().replace('\n', newline), status(kind.value),
                                      status(kind.value)], warmup=NONCE)
+                    self.prove(runner, kind)
+                    self.assertEqual(runner.events, ['status', ('fetch', WARMUP), 'status',
+                                                     ('fetch', PATH), 'status'])
+
+    def test_upstream_full_detail_requires_new_target_transport_on_both_sides_of_nonce(self):
+        for kind in (Transport.P2P, Transport.Relayed):
+            for newline in ('\n', '\r\n'):
+                with self.subTest(kind=kind, newline=repr(newline)):
+                    runner = Runner([full_detail_status('Idle').replace('\n', newline),
+                                     full_detail_status(kind.value).replace('\n', newline),
+                                     full_detail_status(kind.value).replace('\n', newline)],
+                                    warmup=NONCE)
                     self.prove(runner, kind)
                     self.assertEqual(runner.events, ['status', ('fetch', WARMUP), 'status',
                                                      ('fetch', PATH), 'status'])

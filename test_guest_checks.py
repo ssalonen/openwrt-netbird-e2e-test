@@ -27,6 +27,31 @@ def status(kind='P2P'):
             'Management: Connected to http://192.0.2.1\nSignal: Connected to http://192.0.2.1\n')
 
 
+def full_detail_status(kind='Idle', events='Events: No events recorded\n'):
+    """v0.82.0 FullDetailSummary/GeneralSummary-shaped fixture; IPs are synthetic."""
+    # netbird v0.82.0 client/status/status.go:596-655,803-825;
+    # client/status/status_test.go:530-590 and client/status/event.go:38-68.
+    state = 'Idle' if kind == 'Idle' else 'Connected'
+    connection = '-' if kind == 'Idle' else kind
+    return ('Peers detail:\n reference.example.invalid:\n'
+            '  NetBird IP: 100.99.1.3/16\n  Public key: synthetic-public-key\n'
+            f'  Status: {state}\n  -- detail --\n  Connection type: {connection}\n'
+            '  ICE candidate (Local/Remote): -/-\n'
+            '  ICE candidate endpoints (Local/Remote): -/-\n'
+            '  Relay server address: \n  Last connection update: 2 seconds ago\n'
+            '  Last WireGuard handshake: -\n  Transfer status (received/sent) 0 B/0 B\n'
+            '  Quantum resistance: false\n  Networks: -\n  Latency: 10ms\n'
+            + events + 'OS: linux/amd64\nDaemon version: 0.82.0\nCLI version: 0.82.0\n'
+            'Profile: \nManagement: Connected to management.example.invalid:443\n'
+            'Signal: Connected to signal.example.invalid:443\n'
+            'Relays: \n  [stun:relay.example.invalid:3478] is Available\n'
+            'Nameservers: \n  [192.0.2.53:53] for [.] is Available\n'
+            'FQDN: guest.example.invalid\nNetBird IP: 100.99.1.2/16\n'
+            'NetBird IPv6: fd00::2\nInterface type: Kernel\nWireguard port: 51820\n'
+            'Quantum resistance: false\nLazy connection: false\nSSH Server: Disabled\n'
+            'Networks: 10.10.0.0/24\nPeers count: 1/1 Connected\n')
+
+
 def assert_failure(case, action):
     with case.assertRaises(GuestFailure) as caught:
         action()
@@ -37,6 +62,45 @@ def assert_failure(case, action):
 
 class GuestChecksTests(unittest.TestCase):
     failure = assert_failure
+
+    def test_upstream_full_detail_accepts_idle_and_connected_target(self):
+        for kind in ('Idle', 'P2P', 'Relayed'):
+            for newline in ('\n', '\r\n'):
+                with self.subTest(kind=kind, newline=repr(newline)):
+                    sample = full_detail_status(kind).replace('\n', newline)
+                    self.assertEqual(target_idle(sample, '100.99.1.3'), kind == 'Idle')
+                    if kind == 'Idle':
+                        self.failure(lambda sample=sample: target_transport(sample, '100.99.1.3'))
+                    else:
+                        self.assertEqual(target_transport(sample, '100.99.1.3'), kind)
+
+    def test_upstream_full_detail_optional_sections_keep_target_proof_strict(self):
+        sample = full_detail_status('P2P').replace(
+            '  [stun:relay.example.invalid:3478] is Available',
+            '  [stun:relay.example.invalid:3478] is Unavailable, reason: context: deadline exceeded').replace(
+            '  [192.0.2.53:53] for [.] is Available',
+            '  [192.0.2.53:53] for [.] is Unavailable, reason: timeout').replace(
+            'SSH Server: Disabled',
+            'SSH Server: Enabled (1 active session)\n'
+            '  [alice@192.0.2.1 -> bob] ls -l\n    192.0.2.10:8080 -> 192.0.2.20:80').replace(
+            'Peers count: 1/1 Connected',
+            'Session expires: 2026-12-12T12:00:00Z (in 2 hours)\nPeers count: 1/1 Connected')
+        self.assertEqual(target_transport(sample, '100.99.1.3'), 'P2P')
+        self.assertFalse(target_idle(sample, '100.99.1.3'))
+
+    def test_upstream_full_detail_events_are_structured_and_do_not_hide_rogue_lines(self):
+        events = ('Events:\n  [INFO] NETWORK (synthetic-event-id)\n'
+                  '    Message: connection updated\n    Time: 2 seconds ago\n'
+                  '    Metadata: source: synthetic\n')
+        sample = full_detail_status(events=events)
+        self.assertTrue(target_idle(sample, '100.99.1.3'))
+        for bad in (sample.replace('    Message: connection updated', '  rogue.example.invalid:'),
+                    sample.replace('    Time: 2 seconds ago', 'Management: Disconnected'),
+                    sample.replace('Relays: ', 'Relays: \n  rogue.example.invalid:'),
+                    sample.replace('Nameservers: ', 'Nameservers: \n  Mystery: secret'),
+                    sample + 'Signal: Disconnected\n'):
+            with self.subTest(bad=bad):
+                self.failure(lambda bad=bad: target_idle(bad, '100.99.1.3'))
 
     def test_upstream_idle_is_target_only_and_never_a_transport(self):
         idle = status().replace('Status: Connected -- detail --\n  Connection type: Relayed',
