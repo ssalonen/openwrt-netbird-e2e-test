@@ -16,7 +16,7 @@ class GuestFailure(Exception):
     """Fixed, non-sensitive failure code for guest proof callers."""
 
     _CODES = frozenset(('status-versions-invalid', 'status-transport-invalid',
-                        'package-invalid', 'state-invalid'))
+                        'package-invalid', 'state-invalid', 'payload-invalid'))
 
     def __init__(self, code):
         if code not in self._CODES:
