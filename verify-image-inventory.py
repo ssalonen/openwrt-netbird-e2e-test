@@ -18,6 +18,17 @@ def verify(imagebuilder, target_dir, version, release):
     expected = f'{version}-r{release}'
     if len(netbird) != 1 or [line for line in netbird[0] if line.startswith('P:')] != ['P:netbird'] or [line for line in netbird[0] if line.startswith('V:')] != [f'V:{expected}']:
         raise ValueError(f'installed inventory must contain exactly one NetBird {expected}; found {len(netbird)} records')
+    for name in ('python3-light', 'python3-base'):
+        found = [record for record in records if any(line == f'P:{name}' for line in record)]
+        if len(found) != 1 or len([line for line in found[0] if line.startswith('V:')]) != 1:
+            raise ValueError(f'installed inventory missing unique {name}')
+    if not (root / 'usr/bin/python3').exists():
+        raise ValueError('installed interpreter unavailable')
+    libraries = list((root / 'usr/lib').glob('python3.*'))
+    for module in ('json', 'pathlib', 're', 'subprocess', 'dataclasses', 'enum', 'typing', 'stat'):
+        if not any((library / (module + '.py')).exists() or (library / module / '__init__.py').exists()
+                   or list(library.glob(module + '.*.so')) for library in libraries):
+            raise ValueError(f'installed interpreter module unavailable: {module}')
 
 
 if __name__ == '__main__':

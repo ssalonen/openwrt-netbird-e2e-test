@@ -116,25 +116,21 @@ def test_runtime_uses_ephemeral_readonly_9p_share_not_guest_fw_cfg_sysfs():
     assert '/mnt/e2e/setup-key' in guest
 
 
-def test_baked_guest_boots_9p_script_without_serial_input():
-    build = HARNESS.with_name('build-image.sh').read_text()
-    boot = HARNESS.parent.joinpath('image-overlay/etc/rc.local').read_text()
-    assert 'FILES=' in build
-    assert 'mount -t 9p' in boot
-    assert '/mnt/e2e/guest-e2e.sh' in boot
-    assert '/dev/console' in boot
+def test_guest_cli_rejects_unmounted_share_without_shell_fallback():
+    with tempfile.TemporaryDirectory() as temp:
+        result = subprocess.run(['python3', '-c',
+                                 'import sys; from pathlib import Path; from guest_e2e import main; sys.exit(main(Path(sys.argv[1])))', temp],
+                                cwd=HARNESS.parent, capture_output=True, text=True)
+        assert result.returncode != 0
+        assert result.stderr == 'FAIL: payload-invalid\n'
+        assert 'guest-e2e.sh' not in result.stdout + result.stderr
 
 
-def test_runtime_has_separate_p2p_and_relay_assertions():
-    text = HARNESS.read_text()
-    runtime = text.split('run)', 1)[1].rsplit('\n*)', 1)[0]
-    guest = HARNESS.with_name('guest-e2e.sh').read_text()
-    assert 'Connection type: P2P' in runtime
-    assert 'Connection type: Relayed' in runtime
-    assert 'NB_FORCE_RELAY=true' in guest
-    assert 'netbird up --setup-key' in guest
-    assert 'p2p-nonce' in guest and 'relay-nonce' in guest
-    assert '/mnt/e2e/guest-e2e.sh' in HARNESS.parent.joinpath('image-overlay/etc/rc.local').read_text()
+def test_runtime_requires_separate_p2p_and_relay_evidence():
+    records = b'Connection type: P2P\nP2P-OVERLAY-PASS\nE2E-GUEST-VERSION: 0.84.0\n'
+    result = run_serial_verdict(records)
+    assert result.returncode != 0
+    assert run_serial_verdict(records + b'Connection type: Relayed\nRELAY-OVERLAY-PASS\n').returncode == 0
 
 
 def test_runtime_emits_machine_readable_evidence_only_after_assertions():
@@ -311,8 +307,8 @@ if __name__ == '__main__':
     test_runtime_mode_normalizes_serial_crlf_before_assertions()
     test_runtime_requires_explicit_enrollment_and_payload_inputs()
     test_runtime_uses_ephemeral_readonly_9p_share_not_guest_fw_cfg_sysfs()
-    test_baked_guest_boots_9p_script_without_serial_input()
-    test_runtime_has_separate_p2p_and_relay_assertions()
+    test_guest_cli_rejects_unmounted_share_without_shell_fallback()
+    test_runtime_requires_separate_p2p_and_relay_evidence()
     test_runtime_emits_machine_readable_evidence_only_after_assertions()
     test_runtime_versions_come_from_guest_and_reference_peer()
     test_conffile_upgrade_bakes_base_package_in_an_enlarged_rootfs()

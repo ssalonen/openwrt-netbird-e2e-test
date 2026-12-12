@@ -128,12 +128,10 @@ run)
     mkdir -p "$state"
     gzip -dc "$IMAGE" > "$state/disk.img"
     mkdir -m 700 "$state/config"
-    cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/guest-e2e.sh" "$state/config/guest-e2e.sh"
+    for module in guest_e2e.py guest_checks.py guest_proof.py; do
+        cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$module" "$state/config/$module"
+    done
     if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
-        cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/guest-version-upgrade.sh" "$state/config/guest-version-upgrade.sh"
-        for helper in guest-status.sh guest-fetch.sh guest-state.sh guest-apk-error.sh guest-package.sh guest-wait-version.sh; do
-            cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$helper" "$state/config/$helper"
-        done
         cp "$VERSION_UPGRADE_APK" "$state/config/upgrade-netbird.apk"
         touch "$state/config/version-upgrade"
         printf '%s\n' "$BASELINE_VERSION" > "$state/config/baseline-version"

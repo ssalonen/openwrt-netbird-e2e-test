@@ -147,9 +147,9 @@ fi
 # propagates a pinned token's version to every subsequent default package.
 # Stable uses an unversioned request and rejects a different installed version.
 if [[ "$release" == snapshot ]]; then
-  image_packages="netbird=$image_version-r$image_release wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio"
+  image_packages="netbird=$image_version-r$image_release wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio python3-light"
 else
-  image_packages='netbird wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio'
+  image_packages='netbird wget coreutils-timeout kmod-wireguard kmod-tun kmod-fs-9p kmod-9pnet kmod-9pvirtio python3-light'
 fi
 if [[ "$version_upgrade" == true ]]; then image_packages+=' jsonfilter'; fi
 image_args=(

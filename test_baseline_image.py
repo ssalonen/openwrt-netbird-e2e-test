@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent
 
 
 class ImageInventoryTests(unittest.TestCase):
-    def check_inventory(self, db, version='0.82.0', release='1'):
+    def check_inventory(self, db, version='0.82.0', release='1', python=True):
         with tempfile.TemporaryDirectory() as directory:
             ib = Path(directory) / 'imagebuilder'
             root = ib / 'build_dir/target-test/root-x86'
@@ -19,12 +19,35 @@ class ImageInventoryTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             if db is not None:
                 path.write_text(db)
+            if python and db is not None:
+                path.write_text((db or '') + '\nP:python3-light\nV:3.13.1-r1\n\nP:python3-base\nV:3.13.1-r1\n')
+                binary = root / 'usr/bin/python3'
+                binary.parent.mkdir(parents=True)
+                binary.write_bytes(b'ELF fixture')
+                library = root / 'usr/lib/python3.13'
+                library.mkdir(parents=True)
+                for name in ('json', 'pathlib', 're', 'subprocess', 'dataclasses', 'enum', 'typing', 'stat'):
+                    (library / (name + '.py')).write_text('# fixture\n')
             return subprocess.run([sys.executable, str(ROOT / 'verify-image-inventory.py'),
                                    str(ib), str(root), version, release], capture_output=True, text=True)
 
     def test_exact_installed_netbird_is_accepted_without_snapshot_manifest(self):
         result = self.check_inventory('P:base-files\nV:1-r1\n\nP:netbird\nV:0.82.0-r1\n\nP:wget\nV:1-r2\n')
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_missing_python_install_is_rejected(self):
+        self.assertNotEqual(self.check_inventory('P:netbird\nV:0.82.0-r1\n', python=False).returncode, 0)
+
+    def test_missing_interpreter_or_required_module_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ib = Path(directory) / 'ib'
+            root = ib / 'build_dir/root'
+            db = root / 'lib/apk/db/installed'
+            db.parent.mkdir(parents=True)
+            db.write_text('P:netbird\nV:0.82.0-r1\n\nP:python3-light\nV:3.13.1-r1\n\nP:python3-base\nV:3.13.1-r1\n')
+            result = subprocess.run([sys.executable, str(ROOT / 'verify-image-inventory.py'), str(ib), str(root), '0.82.0', '1'], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('interpreter', result.stderr)
 
     def test_missing_netbird_is_rejected(self):
         self.assertNotEqual(self.check_inventory('P:base-files\nV:1-r1\n').returncode, 0)
@@ -78,6 +101,7 @@ class ImageBuildWiringTests(unittest.TestCase):
         result = self.make_arguments(False, '')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('PACKAGES=netbird=0.85.0-r2 wget ', result.stdout)
+        self.assertIn(' python3-light', result.stdout)
         self.assertNotIn('0.84.0-r1', result.stdout)
         self.assertNotIn('jsonfilter', result.stdout)
 
@@ -150,7 +174,14 @@ all:;@printf '%s\\n' '$(PACKAGES)'
             result = subprocess.run(['bash', '-c', shell], capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn('GATE-PASSED', result.stdout)
-            db.write_text('P:netbird\nV:0.82.0-r1\n')
+            db.write_text('P:netbird\nV:0.82.0-r1\n\nP:python3-light\nV:3.13.1-r1\n\nP:python3-base\nV:3.13.1-r1\n')
+            binary = db.parents[3] / 'usr/bin/python3'
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'ELF fixture')
+            library = db.parents[3] / 'usr/lib/python3.13'
+            library.mkdir(parents=True)
+            for name in ('json', 'pathlib', 're', 'subprocess', 'dataclasses', 'enum', 'typing', 'stat'):
+                (library / (name + '.py')).write_text('# fixture\n')
             result = subprocess.run(['bash', '-c', shell], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('GATE-PASSED', result.stdout)
