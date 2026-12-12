@@ -21,6 +21,16 @@ class FakeCLI:
         self.qemu_pid = qemu_pid
         self.present = set()
         self.labels = {}
+        self.container_ids = {}
+        self.id_labels = {}
+
+    def replace_container(self, name):
+        """Simulate a foreign container taking the same mutable Docker name."""
+        self.id_labels.pop(self.container_ids.get(name, ''), None)
+        self.container_ids[name] = 'f' * 64
+        self.labels[name] = 'foreign'
+        self.id_labels['f' * 64] = 'foreign'
+        self.present.add(('peer', name))
 
     def __call__(self, argv, *, env=None, timeout=30, capture_private=True):
         args = tuple(str(x) for x in argv)
@@ -57,12 +67,21 @@ class FakeCLI:
         if args[:3] == ('ip', 'link', 'del') and self.leak != 'gateway':
             self.present.discard(('gateway', args[3]))
         if args[:3] == ('docker', 'rm', '-f') and self.leak != 'peer':
-            self.present.discard(('peer', args[3]))
-            self.labels.pop(args[3], None)
+            target = args[3]
+            name = next((name for name, cid in self.container_ids.items() if cid == target), target)
+            if ('peer', name) not in self.present or (target != name and self.container_ids.get(name) != target):
+                raise HostGateError('command_failed')
+            self.present.discard(('peer', name))
+            self.id_labels.pop(self.container_ids.pop(name, ''), None)
+            self.labels.pop(name, None)
         if args[:2] == ('docker', 'run'):
             name = args[args.index('--name') + 1]
             self.present.add(('peer', name))
-            self.labels[name] = args[args.index('--label') + 1].split('=', 1)[1] if '--label' in args else ''
+            token = args[args.index('--label') + 1].split('=', 1)[1] if '--label' in args else ''
+            self.labels[name] = token
+            container_id = ('b' if name.startswith('nbpayload-') else 'a') * 64
+            self.container_ids[name] = container_id
+            self.id_labels[container_id] = token
         if args[:4] == ('ip', '-o', 'link', 'show'):
             return '\n'.join(x + ': <UP>' for kind, x in self.present if kind == 'gateway')
         if args[:4] == ('docker', 'ps', '-a', '--format'):
@@ -74,15 +93,31 @@ class FakeCLI:
         if args[:3] == ('ip', 'link', 'show'):
             return 'present' if ('gateway', args[3]) in self.present else ''
         if args[:3] == ('docker', 'inspect', '-f'):
-            if 'netbird.e2e.owner' in args[3]:
-                return self.labels.get(args[-1], '')
-            return 'true' if ('peer', args[-1]) in self.present else ''
+            selector = args[3]
+            target = args[-1]
+            if selector == '{{.Id}}':
+                return self.container_ids.get(target, '')
+            if 'netbird.e2e.owner' in selector:
+                if target in self.id_labels:
+                    return self.id_labels[target]
+                return self.labels.get(target, '')
+            return 'true' if ('peer', target) in self.present else ''
+        if args[:2] == ('docker', 'exec') and len(args[2]) == 64 and args[2] not in self.container_ids.values():
+            raise HostGateError('command_failed')
         if args[:2] == ('ip', 'route'):
             return '1.1.1.1 via 10.0.0.1 dev eth0 src 10.0.0.2'
-        if args[:3] == ('docker', 'exec', 'nbref-e2e123') and 'status' in args:
+        if args[:2] == ('docker', 'exec') and args[2] in ('nbref-e2e123', 'a' * 64) and 'status' in args:
             return ('Management: Connected\nSignal: Connected\nNetBird IP: 100.64.0.2\n'
                     'Daemon version: 0.84.0\n')
         return ''
+
+
+class ExitingPidfdPoll:
+    def register(self, fd, events):
+        self.fd = fd
+
+    def poll(self, timeout):
+        return [] if timeout == 0 else [(self.fd, 1)]
 
 
 class ConfigTests(unittest.TestCase):
@@ -102,6 +137,15 @@ class ConfigTests(unittest.TestCase):
         patcher = patch('host_runtime._qemu_identity', return_value=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        for target, kwargs in (
+            ('host_runtime.os.pidfd_open', {'return_value': 71}),
+            ('host_runtime.signal.pidfd_send_signal', {'return_value': None}),
+            ('host_runtime._pidfd_poll', {'side_effect': ExitingPidfdPoll}),
+            ('host_runtime._close_pidfd', {'return_value': None}),
+        ):
+            patcher = patch(target, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         def stop_fake_process(pid, sig):
             if sig == 0:
                 raise ProcessLookupError()
@@ -357,24 +401,31 @@ class ResourceTests(ConfigTests):
                 with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
                     pass
 
-    def test_qemu_pid_is_signaled_and_read_back_before_disk_removal(self):
+    def test_qemu_pidfd_pinned_before_identity_then_signaled_and_polled(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)
         fake = FakeCLI()
-        probes = []
+        operations = []
         def cli(argv, **kwargs):
             value = fake(argv, **kwargs)
             if 'qemu-system-x86_64' in argv:
                 (config.state / 'qemu.pid').write_text('424242')
             return value
-        def kill(pid, sig):
-            probes.append((pid, sig, config.state.exists()))
-            if sig == 0:
-                raise ProcessLookupError()
-        with patch('host_runtime.run_checked', cli), patch('host_runtime.os.kill', side_effect=kill):
+        def openfd(pid, flags):
+            operations.append(('open', pid))
+            return 71
+        def identity(pid, cfg):
+            operations.append(('identity', pid))
+            return True
+        def send(fd, sig, _info):
+            operations.append(('signal', fd, sig))
+        with patch('host_runtime.run_checked', cli), patch('host_runtime.os.pidfd_open', side_effect=openfd), \
+             patch('host_runtime._qemu_identity', side_effect=identity), \
+             patch('host_runtime.signal.pidfd_send_signal', side_effect=send):
             with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
                 pass
-        self.assertIn((424242, 15, True), probes)
-        self.assertIn((424242, 0, True), probes)
+        self.assertLess(operations.index(('open', 424242)), operations.index(('identity', 424242)))
+        self.assertIn(('signal', 71, 15), operations)
+        self.assertFalse(config.state.exists())
 
     def test_serial_collector_owned_and_stopped_before_vm_teardown(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)

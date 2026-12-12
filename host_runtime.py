@@ -12,8 +12,10 @@ import os
 import platform
 import re
 import secrets
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 from dataclasses import dataclass
@@ -226,6 +228,38 @@ def _qemu_identity(pid: int, config: RunConfig, *, proc_root: Path = Path('/proc
         return False
 
 
+def _pidfd_poll():
+    return select.poll()
+
+
+def _close_pidfd(fd: int) -> None:
+    os.close(fd)
+
+
+def _terminate_owned_qemu(pid: int, config: RunConfig) -> bool:
+    """Pin identity before inspection; never signal a recycled numeric PID."""
+    fd = None
+    success = False
+    try:
+        fd = os.pidfd_open(pid, 0)
+        watcher = _pidfd_poll()
+        watcher.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+        if not watcher.poll(0) and _qemu_identity(pid, config) and not watcher.poll(0):
+            signal.pidfd_send_signal(fd, signal.SIGTERM, None)
+            events = watcher.poll(5000)
+            success = any(number == fd and mask & select.POLLIN and not mask & (select.POLLERR | select.POLLNVAL)
+                          for number, mask in events)
+    except (OSError, ValueError, AttributeError):
+        success = False
+    finally:
+        if fd is not None:
+            try:
+                _close_pidfd(fd)
+            except OSError:
+                success = False
+    return success
+
+
 def _firewall_rules(config: RunConfig) -> tuple[list[str], ...]:
     gateway = 'gw-' + config.run_id
     comment = 'openwrt-netbird-e2e-' + config.run_id
@@ -271,14 +305,18 @@ def _link_present(text: str, name: str) -> bool:
     return bool(re.search(r'(?:^|\n)(?:\d+: )?' + re.escape(name) + r'[:@]', text))
 
 
-def _container_owned(name: str, token: str) -> bool:
+def _container_owned(name: str, token: str) -> str | None:
+    """Resolve a mutable name once; validate owner only on immutable Docker ID."""
     names = run_checked(['docker', 'ps', '-a', '--format', '{{.Names}}'], timeout=10).splitlines()
     if name not in names:
-        return False
-    label = run_checked(['docker', 'inspect', '-f', '{{index .Config.Labels "netbird.e2e.owner"}}', name], timeout=10)
+        return None
+    container_id = run_checked(['docker', 'inspect', '-f', '{{.Id}}', name], timeout=10).strip()
+    if not HEX64.fullmatch(container_id):
+        raise HostGateError('container_identity_invalid')
+    label = run_checked(['docker', 'inspect', '-f', '{{index .Config.Labels "netbird.e2e.owner"}}', container_id], timeout=10)
     if label.strip() != token:
         raise HostGateError('container_ownership_mismatch')
-    return True
+    return container_id
 
 
 class Fixture:
@@ -348,8 +386,11 @@ class Fixture:
                      '-e', 'NB_SETUP_KEY_FILE=/run/secrets/netbird-setup-key',
                      '-e', 'NB_MANAGEMENT_URL=http://' + self.server_ip,
                      'netbirdio/netbird:' + c.fixture_version], timeout=120, capture_private=False)
+        peer_id = _container_owned(c.peer, self.peer_token)
+        if peer_id is None:
+            raise HostGateError('reference_peer_missing')
         for _ in range(60):
-            status = run_checked(['docker', 'exec', c.peer, 'netbird', 'status'], timeout=15)
+            status = run_checked(['docker', 'exec', peer_id, 'netbird', 'status'], timeout=15)
             if 'Management: Connected' in status and 'Signal: Connected' in status:
                 ip = re.findall(r'\bNetBird IP: (100(?:\.[0-9]{1,3}){3})\b', status)
                 versions = re.findall(r'^\s*Daemon version: ([0-9]+\.[0-9]+\.[0-9]+)\s*$', status, re.M)
@@ -372,19 +413,12 @@ class Fixture:
                 failed = True
                 preserve_fixture = True
             if own_peer:
-                for args in (['docker', 'exec', c.peer, 'netbird', 'down'],
-                             ['docker', 'rm', '-f', c.peer]):
+                for args in (['docker', 'exec', own_peer, 'netbird', 'down'],
+                             ['docker', 'rm', '-f', own_peer]):
                     try:
                         run_checked(args, timeout=30, capture_private=False)
                     except HostGateError:
                         failed = True
-                # The host tunnel can belong only to the peer we just removed:
-                # preflight rejected wt0 before this container was started.
-                try:
-                    if host_link_exists('wt0'):
-                        run_checked(['ip', 'link', 'del', 'wt0'], timeout=10, capture_private=False)
-                except HostGateError:
-                    failed = True
                 try:
                     if _container_owned(c.peer, self.peer_token):
                         preserve_fixture = True
@@ -392,6 +426,14 @@ class Fixture:
                 except HostGateError:
                     preserve_fixture = True
                     failed = True
+                # Never remove wt0 while a same-name container could belong
+                # to another run or the owned peer is still present.
+                if not preserve_fixture:
+                    try:
+                        if host_link_exists('wt0'):
+                            run_checked(['ip', 'link', 'del', 'wt0'], timeout=10, capture_private=False)
+                    except HostGateError:
+                        failed = True
         if self.started and _owned(c.fixture_work) and not preserve_fixture:
             try:
                 run_checked([str(ROOT / 'fixtures/upstream/stop.sh'), str(c.fixture_work)],
@@ -580,18 +622,7 @@ class GuestVM:
             if pidfile.is_file() and not pidfile.is_symlink():
                 try:
                     pid = int(pidfile.read_text().strip())
-                    if pid <= 1 or not _qemu_identity(pid, c):
-                        preserve_vm = True
-                    else:
-                        os.kill(pid, 15)
-                        for _ in range(50):
-                            try:
-                                os.kill(pid, 0)
-                            except ProcessLookupError:
-                                break
-                            time.sleep(0.1)
-                        else:
-                            preserve_vm = True
+                    preserve_vm = pid <= 1 or not _terminate_owned_qemu(pid, c)
                 except (OSError, ValueError):
                     preserve_vm = True
             else:
@@ -599,10 +630,18 @@ class GuestVM:
             if preserve_vm:
                 failed = True  # Never erase disk/namespace when VM identity is uncertain.
         if 'payload' in self.owned:
+            name = 'nbpayload-' + c.run_id
             try:
-                if _container_owned('nbpayload-' + c.run_id, self.payload_token):
-                    self._cmd(['docker', 'rm', '-f', 'nbpayload-' + c.run_id])
+                payload_id = _container_owned(name, self.payload_token)
+                if payload_id:
+                    self._cmd(['docker', 'rm', '-f', payload_id])
+                # A replacement by the same name must not make cleanup pass
+                # or permit deleting the mounted guest state.
+                if _container_owned(name, self.payload_token):
+                    preserve_vm = True
+                    failed = True
             except HostGateError:
+                preserve_vm = True
                 failed = True
         for index in reversed(range(3)):
             if 'rule' + str(index) not in self.owned:

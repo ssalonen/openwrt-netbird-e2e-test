@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from host_runtime import Fixture, GuestVM, HostGateError, ResourceCleanupError, RunConfig
-from test_host_runtime import FakeCLI, SECRET
+from test_host_runtime import ExitingPidfdPoll, FakeCLI, SECRET
 
 ROOT = Path(__file__).resolve().parent
 
@@ -32,6 +32,15 @@ class ReviewTests(unittest.TestCase):
         patcher = patch('host_runtime._qemu_identity', return_value=True)
         patcher.start()
         self.addCleanup(patcher.stop)
+        for target, kwargs in (
+            ('host_runtime.os.pidfd_open', {'return_value': 71}),
+            ('host_runtime.signal.pidfd_send_signal', {'return_value': None}),
+            ('host_runtime._pidfd_poll', {'side_effect': ExitingPidfdPoll}),
+            ('host_runtime._close_pidfd', {'return_value': None}),
+        ):
+            patcher = patch(target, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         def stop(pid, signal):
             if signal == 0:
                 raise ProcessLookupError()
@@ -42,6 +51,174 @@ class ReviewTests(unittest.TestCase):
 
     def vm(self):
         return GuestVM(self.config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2')
+
+    def test_pid_reuse_after_identity_cannot_signal_unrelated_numeric_pid(self):
+        fake = FakeCLI()
+        operations = []
+        class Poll:
+            def register(self, fd, events):
+                operations.append(('register', fd))
+            def poll(self, timeout):
+                return [] if timeout == 0 else [(71, 1)]
+        def identity(pid, config):
+            operations.append(('identity', pid))
+            return True
+        def send(fd, sig, _info):
+            operations.append(('pidfd_signal', fd, sig))
+            # Original exited and its numeric PID now belongs to a stranger.
+            raise ProcessLookupError()
+        numeric = []
+        def numeric_kill(pid, sig):
+            numeric.append((pid, sig))
+            if sig == 0:
+                raise ProcessLookupError()
+        with patch('host_runtime.run_checked', fake), \
+             patch('host_runtime._qemu_identity', side_effect=identity), \
+             patch('host_runtime.os.pidfd_open', return_value=71, create=True), \
+             patch('signal.pidfd_send_signal', side_effect=send), \
+             patch('host_runtime._pidfd_poll', return_value=Poll()), \
+             patch('host_runtime._close_pidfd'), \
+             patch('host_runtime.os.kill', side_effect=numeric_kill):
+            with self.assertRaises(ResourceCleanupError):
+                with self.vm():
+                    pass
+        self.assertIn(('identity', 424242), operations)
+        self.assertIn(('pidfd_signal', 71, 15), operations)
+        self.assertEqual(numeric, [])
+        self.assertTrue((self.config.state / 'disk.img').exists())
+        self.assertIn(('namespace', 'nbqemu-e2e123'), fake.present)
+
+    def test_pidfd_identity_and_exit_poll_allow_owned_vm_cleanup(self):
+        fake = FakeCLI()
+        operations = []
+        class Poll:
+            def register(self, fd, events):
+                operations.append(('register', fd))
+            def poll(self, timeout):
+                operations.append(('poll', timeout))
+                return [] if timeout == 0 else [(71, 1)]
+        with patch('host_runtime.run_checked', fake), \
+             patch('host_runtime.os.pidfd_open', return_value=71, create=True), \
+             patch('signal.pidfd_send_signal', side_effect=lambda fd, sig, info: operations.append(('signal', fd, sig))), \
+             patch('host_runtime._pidfd_poll', return_value=Poll()), \
+             patch('host_runtime._close_pidfd', side_effect=lambda fd: operations.append(('close', fd))), \
+             patch('host_runtime.os.kill', side_effect=AssertionError('numeric PID kill is unsafe')):
+            with self.vm():
+                pass
+        self.assertIn(('signal', 71, 15), operations)
+        self.assertIn(('poll', 5000), operations)
+        self.assertIn(('close', 71), operations)
+        self.assertFalse(self.config.state.exists())
+
+    def test_pidfd_open_failure_preserves_vm_recovery_evidence(self):
+        fake = FakeCLI()
+        with patch('host_runtime.run_checked', fake), \
+             patch('host_runtime.os.pidfd_open', side_effect=ProcessLookupError, create=True), \
+             patch('host_runtime.os.kill', side_effect=AssertionError('numeric PID kill is unsafe')):
+            with self.assertRaises(ResourceCleanupError):
+                with self.vm():
+                    pass
+        self.assertTrue((self.config.state / 'disk.img').exists())
+        self.assertIn(('namespace', 'nbqemu-e2e123'), fake.present)
+
+    def test_docker_name_replacement_after_inspect_never_removes_foreign_payload(self):
+        fake = FakeCLI()
+        c = self.config
+        replaced = []
+        def cli(argv, **kwargs):
+            result = fake(argv, **kwargs)
+            if argv[:3] == ['docker', 'inspect', '-f'] and argv[-1] == 'nbpayload-' + c.run_id and not replaced:
+                replaced.append(True)
+                fake.replace_container('nbpayload-' + c.run_id)
+            return result
+        with patch('host_runtime.run_checked', cli):
+            with self.assertRaises(ResourceCleanupError):
+                with self.vm():
+                    pass
+        self.assertTrue(replaced)
+        self.assertIn(('peer', 'nbpayload-' + c.run_id), fake.present)
+        self.assertTrue((c.state / 'disk.img').exists())
+        self.assertFalse(any(args[:3] == ('docker', 'rm', '-f') and args[-1] == 'nbpayload-' + c.run_id
+                             for args in fake.calls))
+
+    def test_docker_name_replacement_after_inspect_never_removes_foreign_reference(self):
+        fake = FakeCLI()
+        c = self.config
+        def cli(argv, **kwargs):
+            result = fake(argv, **kwargs)
+            if argv[:3] == ['docker', 'inspect', '-f'] and argv[-1] == c.peer:
+                fake.replace_container(c.peer)
+            if str(argv[0]).endswith('/start.sh'):
+                c.fixture_work.mkdir()
+                (c.fixture_work / 'owner-marker').write_text(str(c.fixture_work) + '\n')
+            if str(argv[0]).endswith('/bootstrap.sh'):
+                state = c.fixture_work / 'state'
+                state.mkdir()
+                (state / 'setup-key').write_text(SECRET)
+                (state / 'pat').write_text(SECRET)
+            if str(argv[0]).endswith('/stop.sh'):
+                import shutil
+                shutil.rmtree(c.fixture_work)
+            return result
+        with patch('host_runtime.run_checked', cli), patch('host_runtime.host_link_exists', return_value=False):
+            with self.assertRaises(ResourceCleanupError):
+                with Fixture(c):
+                    pass
+        self.assertIn(('peer', c.peer), fake.present)
+        self.assertTrue((c.fixture_work / 'state' / 'setup-key').exists())
+        self.assertFalse(any(args[:3] in [('docker', 'rm', '-f'), ('docker', 'exec', c.peer)]
+                             for args in fake.calls if 'netbird' in args or 'rm' in args))
+
+    def test_payload_replaced_after_label_validation_is_not_removed(self):
+        fake = FakeCLI()
+        c = self.config
+        replaced = []
+        def cli(argv, **kwargs):
+            value = fake(argv, **kwargs)
+            if argv[:3] == ['docker', 'inspect', '-f'] and argv[-1] == 'b' * 64 and not replaced:
+                replaced.append(True)
+                fake.replace_container('nbpayload-' + c.run_id)
+            return value
+        with patch('host_runtime.run_checked', cli):
+            with self.assertRaises(ResourceCleanupError):
+                with self.vm():
+                    pass
+        self.assertTrue(replaced)
+        self.assertIn(('peer', 'nbpayload-' + c.run_id), fake.present)
+        self.assertTrue((c.state / 'disk.img').exists())
+        self.assertFalse(any(args[:3] == ('docker', 'rm', '-f') and args[-1] == 'nbpayload-' + c.run_id
+                             for args in fake.calls))
+
+    def test_reference_replaced_after_label_validation_is_not_removed(self):
+        fake = FakeCLI()
+        c = self.config
+        replaced = []
+        def cli(argv, **kwargs):
+            value = fake(argv, **kwargs)
+            if argv[:3] == ['docker', 'inspect', '-f'] and argv[-1] == 'a' * 64 and not replaced:
+                replaced.append(True)
+                fake.replace_container(c.peer)
+            if str(argv[0]).endswith('/start.sh'):
+                c.fixture_work.mkdir()
+                (c.fixture_work / 'owner-marker').write_text(str(c.fixture_work) + '\n')
+            if str(argv[0]).endswith('/bootstrap.sh'):
+                state = c.fixture_work / 'state'
+                state.mkdir()
+                (state / 'setup-key').write_text(SECRET)
+                (state / 'pat').write_text(SECRET)
+            if str(argv[0]).endswith('/stop.sh'):
+                import shutil
+                shutil.rmtree(c.fixture_work)
+            return value
+        with patch('host_runtime.run_checked', cli), patch('host_runtime.host_link_exists', return_value=False):
+            with self.assertRaises(ResourceCleanupError):
+                with Fixture(c):
+                    pass
+        self.assertTrue(replaced)
+        self.assertIn(('peer', c.peer), fake.present)
+        self.assertTrue((c.fixture_work / 'state' / 'setup-key').exists())
+        self.assertFalse(any(args[:3] == ('docker', 'rm', '-f') and args[-1] == c.peer
+                             for args in fake.calls))
 
     def test_existing_gateway_payload_or_forward_rule_rejected_without_deletion(self):
         for kind, name in [('gateway', 'gw-e2e123'), ('peer', 'nbpayload-e2e123'),
@@ -151,7 +328,7 @@ class ReviewTests(unittest.TestCase):
         with patch('host_runtime.run_checked', cli), patch('host_runtime.host_link_exists', return_value=False):
             with self.assertRaises(ResourceCleanupError):
                 with Fixture(c):
-                    fake.labels[c.peer] = 'foreign'
+                    fake.replace_container(c.peer)
         self.assertIn(('peer', c.peer), fake.present)
         self.assertTrue((c.fixture_work / 'state' / 'setup-key').exists())
         self.assertFalse(any('stop.sh' in str(args) for args in fake.calls))
