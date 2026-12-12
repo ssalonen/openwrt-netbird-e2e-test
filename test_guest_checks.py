@@ -1,0 +1,139 @@
+"""Synthetic, private-data-safe tests of guest-only proof primitives."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from guest_checks import GuestFailure, StateSnapshot, installed_package, parse_versions, target_transport
+
+SECRET = 'SyntheticPrivateKeyNeverShow1234='
+
+
+def status(kind='P2P'):
+    return ('Peers detail:\n other.example.invalid:\n  NetBird IP: 100.99.1.4\n'
+            '  Status: Connected -- detail --\n  Connection type: Relayed\n'
+            ' reference.example.invalid:\n  NetBird IP: 100.99.1.3/16\n'
+            f'  Status: Connected -- detail --\n  Connection type: {kind}\n'
+            'OS: linux/amd64\nDaemon version: 0.82.0\nCLI version: 0.84.0\n'
+            'Management: Connected to http://192.0.2.1\nSignal: Connected to http://192.0.2.1\n')
+
+
+class GuestChecksTests(unittest.TestCase):
+    def failure(self, action):
+        with self.assertRaises(GuestFailure) as caught:
+            action()
+        self.assertRegex(str(caught.exception), r'^[a-z][a-z0-9_-]+$')
+        self.assertNotIn(SECRET, str(caught.exception))
+        self.assertNotIn('100.99.1', str(caught.exception))
+
+    def test_versions_are_exact_and_unique(self):
+        self.assertEqual(parse_versions(status()), ('0.82.0', '0.84.0'))
+        for malformed in (status().replace('Daemon version: 0.82.0', 'Daemon version: release-0.82.0'),
+                          status().replace('CLI version: 0.84.0', ''),
+                          status().replace('CLI version: 0.84.0', 'CLI version: 0.84.0\nCLI version: 0.84.0')):
+            with self.subTest(malformed=malformed):
+                self.failure(lambda: parse_versions(malformed + SECRET))
+
+    def test_transport_requires_one_connected_target_and_control_plane(self):
+        self.assertEqual(target_transport(status(), '100.99.1.3'), 'P2P')
+        self.assertEqual(target_transport(status('Relayed'), '100.99.1.3'), 'Relayed')
+        for malformed in (status().replace('Signal: Connected', 'Signal: Disconnected'),
+                          status().replace('reference.example.invalid:', 'wrong peer:'),
+                          status().replace('NetBird IP: 100.99.1.3/16', 'NetBird IP: 100.99.1.5/16'),
+                          status().replace('OS: linux/amd64',
+                              ' duplicate.example.invalid:\n  NetBird IP: 100.99.1.3\n'
+                              '  Status: Connected\n  Connection type: P2P\nOS: linux/amd64'),
+                          status('Idle')):
+            with self.subTest(malformed=malformed):
+                self.failure(lambda: target_transport(malformed + SECRET, '100.99.1.3'))
+        self.failure(lambda: target_transport(status() + SECRET, '100.*.1.3'))
+
+    def test_apk_inventory_requires_one_exact_name_version_release(self):
+        db = 'P:netbird\nV:0.82.0-r1\nA:x86_64\n\nP:other\nV:1-r1\n'
+        self.assertEqual(installed_package(db, 'netbird'), ('0.82.0', '1'))
+        self.assertNotEqual(installed_package(db.replace('r1', 'r2', 1), 'netbird'),
+                            ('0.82.0', '1'))
+        for malformed in (db.replace('P:netbird', 'P:netbird-extra'),
+                          db + '\nP:netbird\nV:0.82.0-r1\n',
+                          db.replace('V:0.82.0-r1', 'V:0.82.0-r1\nV:0.84.0-r1'),
+                          db.replace('V:0.82.0-r1', 'V:release-0.82.0-r1')):
+            with self.subTest(malformed=malformed):
+                self.failure(lambda: installed_package(malformed + SECRET, 'netbird'))
+        self.failure(lambda: installed_package(db + SECRET, 'missing'))
+
+
+class StateTests(GuestChecksTests):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.config = {'PrivateKey': SECRET, 'ManagementURL': {'Scheme': 'http', 'Host': '192.0.2.1'}}
+        self.save()
+
+    def save(self):
+        (self.root / 'default.json').write_text(json.dumps(self.config))
+
+    def test_rewrite_preserves_private_identity_and_url_but_key_change_fails(self):
+        snapshot = StateSnapshot.capture(self.root)
+        self.config['ExtraMigrationField'] = True
+        self.save()
+        snapshot.verify(self.root, migrated=False)
+        self.config['PrivateKey'] = 'ChangedSecretNeverShow5678='
+        self.save()
+        self.failure(lambda: snapshot.verify(self.root, migrated=False))
+
+    def test_migrated_directory_must_persist_by_inode(self):
+        snapshot = StateSnapshot.capture(self.root)
+        snapshot.verify(self.root, migrated=False)
+        self.failure(lambda: snapshot.verify(self.root, migrated=True))
+        (self.root / 'profiles.v1').mkdir()
+        snapshot.verify(self.root, migrated=True)
+        old = self.root / 'profiles.old'
+        (self.root / 'profiles.v1').rename(old)
+        (self.root / 'profiles.v1').mkdir()
+        self.failure(lambda: snapshot.verify(self.root, migrated=True))
+
+    def test_existing_directory_and_stored_json_must_remain_valid(self):
+        profiles = self.root / 'profiles.v1'
+        profiles.mkdir()
+        (profiles / 'other.json').write_text('{"a": 1}')
+        snapshot = StateSnapshot.capture(self.root)
+        snapshot.verify(self.root, migrated=True)
+        (profiles / 'other.json').write_text('{bad ' + SECRET)
+        self.failure(lambda: snapshot.verify(self.root, migrated=True))
+        (profiles / 'other.json').write_text('{}')
+        profiles.rename(self.root / 'old-profiles')
+        profiles.mkdir()
+        self.failure(lambda: snapshot.verify(self.root, migrated=True))
+
+    def test_malformed_and_symlinked_state_never_leaks(self):
+        for bad in ({'PrivateKey': SECRET, 'ManagementURL': {'Scheme': 'ftp', 'Host': 'x'}},
+                    {'PrivateKey': SECRET, 'ManagementURL': {'Scheme': 'https', 'Host': ''}},
+                    {'PrivateKey': 'bad ' + SECRET, 'ManagementURL': {'Scheme': 'https', 'Host': 'x'}}):
+            self.save()
+            (self.root / 'default.json').write_text(json.dumps(bad))
+            self.failure(lambda: StateSnapshot.capture(self.root))
+        self.save()
+        (self.root / 'default.json').rename(self.root / 'original')
+        (self.root / 'default.json').symlink_to(self.root / 'original')
+        self.failure(lambda: StateSnapshot.capture(self.root))
+
+    def test_profile_symlink_and_invalid_migration_marker_fail(self):
+        profiles = self.root / 'profiles.v1'
+        profiles.mkdir()
+        (profiles / '.migrated').write_text('{invalid ' + SECRET)
+        with self.assertRaises(GuestFailure) as caught:
+            StateSnapshot.capture(self.root)
+        self.assertIsNone(caught.exception.__context__)
+        self.assertNotIn(SECRET, str(caught.exception))
+        (profiles / '.migrated').write_text('{}')
+        (profiles / 'extra.json').symlink_to(profiles / '.migrated')
+        self.failure(lambda: StateSnapshot.capture(self.root))
+        (profiles / 'extra.json').unlink()
+        profiles.rename(self.root / 'actual-profiles')
+        profiles.symlink_to(self.root / 'actual-profiles', target_is_directory=True)
+        self.failure(lambda: StateSnapshot.capture(self.root))
+
+
+if __name__ == '__main__':
+    unittest.main()
