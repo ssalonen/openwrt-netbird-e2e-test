@@ -1,0 +1,358 @@
+"""Behavioral host scenario tests; external resource seams are simulated."""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import unittest
+
+from host_runtime import HostGateError, RunConfig, RunMode
+from host_scenario import (SerialEvidence, await_baseline, await_client_prefix,
+                           await_final, run_version_upgrade, migrate_server)
+
+BASE = '0.82.0'
+NEW = '0.84.0'
+PREFIX = (b'E2E-BASELINE-IP: 100.4.5.6\nE2E-BASELINE-VERSION: 0.82.0\n'
+          b'UPGRADE-BASELINE-P2P-PASS\nUPGRADE-BASELINE-READY\n'
+          b'UPGRADE-IN-PLACE-PASS\nUPGRADE-IP-PASS\nUPGRADE-STATE-PASS\n'
+          b'UPGRADE-KEYLESS-PASS\nUPGRADE-P2P-PASS\nP2P-OVERLAY-PASS\nUPGRADE-REBOOT-PASS\n'
+          b'E2E-CLIENT-VERSION: 0.84.0\nUPGRADE-RELAY-PASS\nUPGRADE-CLIENT-PHASE-READY\n')
+FINAL = (b'UPGRADE-SERVER-P2P-PASS\nUPGRADE-SERVER-RELAY-PASS\n'
+         b'E2E-GUEST-VERSION: 0.84.0\nVERSION-UPGRADE-PASS\nRELAY-OVERLAY-PASS\n')
+
+
+def test_serial_prefix_rejects_bad_records_before_migration():
+    with TemporaryDirectory() as tmp:
+        log = Path(tmp) / 'log'
+        for data in (PREFIX, PREFIX.replace(b'\n', b'\r\n'), b'E2E-MOUNT-OK\n' + PREFIX):
+            log.write_bytes(data)
+            assert await_client_prefix(SerialEvidence(log), BASE, NEW, attempts=1, pause=lambda _: None) == '100.4.5.6'
+        for data in (PREFIX.replace(b'UPGRADE-P2P-PASS\n', b'UPGRADE-P2P-PASS\rX\n'),
+                     PREFIX.replace(b'UPGRADE-P2P-PASS\n', b'UPGRADE-P2P-PASS\x00\n'),
+                     PREFIX.replace(b'UPGRADE-P2P-PASS\n', b'UPGRADE-P2P-PASS\r\r\n'),
+                     PREFIX.replace(b'UPGRADE-P2P-PASS\n', b''),
+                     PREFIX + b'UPGRADE-CLIENT-PHASE-READY\n',
+                     PREFIX.replace(b'UPGRADE-REBOOT-PASS\n', b''),
+                     PREFIX[:-1]):
+            log.write_bytes(data)
+            with unittest.TestCase().assertRaises(HostGateError):
+                await_client_prefix(SerialEvidence(log), BASE, NEW, attempts=1, pause=lambda _: None)
+        log.write_bytes(PREFIX + FINAL)
+        assert await_final(SerialEvidence(log), BASE, NEW, attempts=1, pause=lambda _: None) == NEW
+        log.write_bytes(PREFIX + FINAL[:-1])
+        with unittest.TestCase().assertRaises(HostGateError):
+            await_final(SerialEvidence(log), BASE, NEW, attempts=1, pause=lambda _: None)
+
+
+def test_boot_launcher_fixed_failure_is_classified():
+    with TemporaryDirectory() as tmp:
+        log = Path(tmp) / 'log'
+        log.write_bytes(b'FAIL: guest could not mount NetBird E2E config share\n')
+        with unittest.TestCase().assertRaises(HostGateError) as error:
+            await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
+        assert error.exception.reason == 'baseline_guest_failure'
+
+
+def test_missing_checkpoint_classifies_collector_exit_and_timeout_without_secret():
+    with TemporaryDirectory() as tmp:
+        log = Path(tmp) / 'log'
+        log.write_bytes(b'password=SYNTHETIC_SECRET\nFAIL: status-transport-invalid\n')
+        with unittest.TestCase().assertRaises(HostGateError) as error:
+            await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
+        assert error.exception.reason == 'baseline_guest_failure'
+        assert 'SYNTHETIC_SECRET' not in repr(error.exception)
+        log.write_bytes(b'password=SYNTHETIC_SECRET\nFAIL: unknown\n')
+        with unittest.TestCase().assertRaises(HostGateError) as error:
+            await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
+        assert error.exception.reason == 'baseline_collector_exit'
+        with unittest.TestCase().assertRaises(HostGateError) as error:
+            await_baseline(SerialEvidence(log), BASE, collector=lambda: None, attempts=1, pause=lambda _: None)
+        assert error.exception.reason == 'baseline_phase_timeout'
+
+
+def config(tmp, mode=RunMode.VERSION):
+    root = Path(tmp)
+    return RunConfig('x86_64', root / 'image', mode, NEW, BASE, root / 'fixture', root / 'state',
+                     'peer', 'e2elocal', root / 'apk' if mode != RunMode.FRESH else None,
+                     'a'*40, '1', '1', 'b'*64)
+
+
+def test_migration_requires_prefix_and_reference_and_resumes_only_after_helper():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c.state.mkdir()
+        (c.state / 'config').mkdir()
+        log = c.state / 'console.log'
+        log.write_bytes(PREFIX.replace(b'UPGRADE-P2P-PASS\n', b''))
+        class Fixture:
+            peer_ip = BASE
+            server_ip = '192.0.2.1'
+            peer_token = 'token'
+        with patch('host_scenario.run_checked') as command:
+            with unittest.TestCase().assertRaises(HostGateError):
+                migrate_server(c, Fixture(), SerialEvidence(log), '100.4.5.6', collector=lambda: 1)
+            command.assert_not_called()
+
+
+def test_host_versions_and_mode_entrypoints_use_measured_evidence():
+    from host_scenario import _simple_final
+    with TemporaryDirectory() as tmp:
+        log = Path(tmp) / 'console.log'
+        log.write_bytes(b'E2E-MOUNT-OK\nP2P-OVERLAY-PASS\nRELAY-STOP-BEGIN\n'
+                        b'RELAY-STOP-DONE\nRELAY-SERVICE-LAUNCHED\n'
+                        b'E2E-GUEST-VERSION: 0.84.0\nRELAY-OVERLAY-PASS\n')
+        assert _simple_final(SerialEvidence(log), NEW, RunMode.FRESH, collector=lambda: None) == NEW
+        log.write_bytes(b'CONFFILE-UPGRADE-PASS\n' + log.read_bytes())
+        assert _simple_final(SerialEvidence(log), NEW, RunMode.CONFFILE, collector=lambda: None) == NEW
+        log.write_bytes(log.read_bytes().replace(b'0.84.0', b'0.82.0'))
+        with unittest.TestCase().assertRaises(HostGateError):
+            _simple_final(SerialEvidence(log), NEW, RunMode.CONFFILE, collector=lambda: None)
+
+
+def test_server_migration_runs_after_real_prefix_and_stages_are_fixed():
+    from host_scenario import _stage
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c.state.mkdir()
+        (c.state / 'config').mkdir()
+        log = c.state / 'console.log'
+        log.write_bytes(PREFIX)
+        class Fixture:
+            peer_ip = '100.4.5.7'
+            server_ip = '192.0.2.1'
+            peer_token = 'token'
+        status = ('Management: Connected\nSignal: Connected\nNetBird IP: 100.4.5.7\n'
+                  'Daemon version: 0.82.0\n')
+        def cli(argv, **kwargs):
+            if argv[0].endswith('upgrade-server.sh'):
+                assert not (c.state / 'config/continue-server-upgrade').exists()
+                return ''
+            return status
+        with patch('host_scenario._container_owned', return_value='b'*64), \
+             patch('host_scenario.run_checked', side_effect=cli):
+            assert migrate_server(c, Fixture(), SerialEvidence(log), '100.4.5.6') == (BASE, BASE)
+        assert (c.state / 'config/continue-server-upgrade').exists()
+        stage = c.state / 'stage'
+        for data in (b'verify_health_api_invalid\x00\n', b'verify_health_api_invalid\nSECRET',
+                     b'unknown\n', b'verify_health_api_invalid\r\n'):
+            stage.write_bytes(data)
+            assert _stage(stage) is None
+        stage.write_bytes(b'verify_health_api_invalid\n')
+        assert _stage(stage) == 'verify_health_api_invalid'
+
+
+def test_complete_upgrade_uses_one_owned_fixture_and_exact_success_schema():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        (c.fixture_work / 'state').mkdir(parents=True)
+        (c.fixture_work / 'state/setup-key').write_text('synthetic-secret')
+        c.state.mkdir()
+        (c.state / 'config').mkdir()
+        (c.state / 'config/setup-key').write_text('synthetic-secret')
+        (c.state / 'console.log').write_bytes(PREFIX.split(b'UPGRADE-IN-PLACE-PASS\n')[0])
+        class Fixture:
+            enters = 0
+            peer_ip = '100.4.5.7'
+            server_ip = '192.0.2.1'
+            peer_token = 'token'
+            def __init__(self, _): pass
+            def __enter__(self):
+                type(self).enters += 1
+                return self
+            def __exit__(self, *_): pass
+        class VM:
+            def __init__(self, *_args, **_kwargs): pass
+            def __enter__(self):
+                self.serial_collector = self
+                return self
+            def __exit__(self, *_): pass
+            def start_serial_collector(self): pass
+            def poll(self): return None
+        def migrate(config, fixture, evidence, ip, **kwargs):
+            assert Fixture.enters == 1
+            assert (c.state / 'config/continue-upgrade').exists()
+            assert await_client_prefix(evidence, BASE, NEW) == ip
+            (c.state / 'console.log').write_bytes(PREFIX + FINAL)
+            (c.state / 'config/continue-server-upgrade').touch()
+            return BASE, BASE
+        def identity(_config, _fixture, _ip, _filename, mode, _reason):
+            if mode == 'baseline':
+                (c.state / 'console.log').write_bytes(PREFIX)
+        with patch('host_scenario.Fixture', Fixture), patch('host_scenario.GuestVM', VM), \
+             patch('host_scenario._peer_status', return_value=BASE), \
+             patch('host_scenario._identity', side_effect=identity), patch('host_scenario.migrate_server', side_effect=migrate), \
+             patch('host_scenario._verify_cleanup'):
+            run_version_upgrade(c)
+        result = json.loads((Path(tmp) / 'e2e-result.json').read_text())
+        assert len(result) == 33
+        assert result['baseline_version'] == BASE
+        assert result['candidate_guest_version'] == NEW
+        assert result['reference_version'] == BASE
+        assert result['server_after_version'] == NEW
+        assert all(value is True for value in result.values() if isinstance(value, bool))
+        assert 'synthetic-secret' not in repr(result)
+
+
+def test_fresh_and_conffile_use_distinct_serial_proofs_and_cleanup():
+    from host_scenario import run_fresh, run_conffile_upgrade
+    for mode, route in ((RunMode.FRESH, run_fresh), (RunMode.CONFFILE, run_conffile_upgrade)):
+        with TemporaryDirectory() as tmp:
+            c = config(tmp, mode)
+            (c.fixture_work / 'state').mkdir(parents=True)
+            (c.fixture_work / 'state/setup-key').write_text('synthetic-secret')
+            c.state.mkdir()
+            (c.state / 'console.log').write_bytes(
+                (b'CONFFILE-UPGRADE-PASS\n' if mode == RunMode.CONFFILE else b'') +
+                b'P2P-OVERLAY-PASS\nE2E-GUEST-VERSION: 0.84.0\nRELAY-OVERLAY-PASS\n')
+            class Fixture:
+                peer_ip = '100.4.5.7'
+                server_ip = '192.0.2.1'
+                peer_token = 'token'
+                def __init__(self, _): pass
+                def __enter__(self): return self
+                def __exit__(self, *_): pass
+            class VM:
+                def __init__(self, *_args, **_kwargs): pass
+                def __enter__(self):
+                    self.serial_collector = self
+                    return self
+                def __exit__(self, *_): pass
+                def start_serial_collector(self): pass
+                def poll(self): return None
+            with patch('host_scenario.Fixture', Fixture), patch('host_scenario.GuestVM', VM), \
+                 patch('host_scenario._peer_status', return_value=NEW), \
+                 patch('host_scenario._verify_cleanup') as verify:
+                route(c)
+                verify.assert_called_once_with(c)
+            assert json.loads((Path(tmp) / 'e2e-result.json').read_text()) == {
+                'p2p_connection': True, 'p2p_payload': True, 'relay_connection': True,
+                'relay_payload': True, 'guest_version': NEW, 'reference_version': NEW}
+
+
+def test_failed_resume_signal_yields_fixed_reason_after_migration():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c.state.mkdir()
+        (c.state / 'config').mkdir()
+        (c.state / 'config/continue-server-upgrade').touch()
+        (c.state / 'console.log').write_bytes(PREFIX)
+        fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
+                                        'peer_token': 'owned'})()
+        status = 'Management: Connected\nSignal: Connected\nNetBird IP: 100.4.5.7\nDaemon version: 0.82.0\n'
+        with patch('host_scenario._container_owned', return_value='b'*64), \
+             patch('host_scenario.run_checked', return_value=status):
+            with unittest.TestCase().assertRaises(HostGateError) as error:
+                migrate_server(c, fixture, SerialEvidence(c.state / 'console.log'), '100.4.5.6')
+            assert error.exception.reason == 'resume_signal_failed'
+
+
+def test_remaining_tunnel_preserves_fixture_recovery_state():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c.fixture_work.mkdir()
+        (c.fixture_work / 'owner-marker').write_text(str(c.fixture_work) + '\n')
+        from host_runtime import Fixture
+        f = Fixture(c)
+        f.started = True
+        f.peer_created = True
+        with patch('host_runtime._container_owned', side_effect=['b'*64, None]), \
+             patch('host_runtime.host_link_exists', return_value=True), \
+             patch('host_runtime.run_checked', return_value='') as command:
+            assert f._cleanup() is True
+        assert c.fixture_work.exists()
+        assert not any(call.args[0][0].endswith('stop.sh') for call in command.call_args_list)
+
+
+def test_foreign_tunnel_replacement_is_never_deleted():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        from host_runtime import Fixture
+        f = Fixture(c)
+        f.peer_created = True
+        with patch('host_runtime._container_owned', return_value='b'*64), \
+             patch('host_runtime.host_link_exists', return_value=True), \
+             patch('host_runtime.run_checked') as command:
+            assert f._cleanup() is True
+        assert not any(args[0][:4] == ['ip', 'link', 'del', 'wt0'] for args in command.call_args_list)
+
+
+def test_cli_dispatches_modes_and_rejects_bad_argv_without_secrets():
+    import run_e2e
+    with TemporaryDirectory() as tmp:
+        for mode, name in ((RunMode.FRESH, 'run_fresh'),
+                           (RunMode.CONFFILE, 'run_conffile_upgrade'),
+                           (RunMode.VERSION, 'run_version_upgrade')):
+            c = config(tmp, mode)
+            with patch('run_e2e.RunConfig.from_env', return_value=c), \
+                 patch('run_e2e.' + name) as scenario:
+                assert run_e2e.main(['x86_64', str(c.image)], {}) == 0
+                scenario.assert_called_once_with(c)
+        assert run_e2e.main([], {}) == 2
+
+
+def test_cli_preflight_failure_writes_only_fixed_partial():
+    import run_e2e
+    with TemporaryDirectory() as tmp:
+        secret = 'SYNTHETIC_SECRET'
+        with patch('run_e2e.RunConfig.from_env', side_effect=RuntimeError(secret)):
+            assert run_e2e.main(['x86_64', 'missing'], {'E2E_RESULT_DIR': tmp,
+                                'VERSION_UPGRADE_APK': 'candidate'}) == 1
+        assert json.loads((Path(tmp) / 'e2e-result.json').read_text()) == {
+            'version_upgrade': True, 'server_migration': False,
+            'server_migration_reason': 'server_transition_failed'}
+
+
+def test_independent_cleanup_uses_exact_run_id_and_fails_closed():
+    from host_scenario import _execute
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c = RunConfig(c.arch, c.image, c.mode, c.candidate_version, c.fixture_version,
+                      Path(tmp) / 'nbfixture-123456-x86-64', c.state, c.peer, c.run_id)
+        with patch('host_scenario.run_checked', side_effect=HostGateError('command_failed')) as command:
+            with unittest.TestCase().assertRaises(HostGateError):
+                _execute(c, lambda _: {'p2p_connection': True})
+            assert command.call_args.kwargs['env']['GITHUB_RUN_ID'] == '123456'
+        assert json.loads((Path(tmp) / 'e2e-result.json').read_text()) == {
+            'version_upgrade': True, 'server_migration': False, 'server_migration_reason': 'cleanup_failed'}
+
+
+def test_failed_scenario_still_runs_independent_cleanup_gate():
+    from host_scenario import _execute
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        with patch('host_scenario._verify_cleanup', side_effect=HostGateError('cleanup_failed')) as verify:
+            with unittest.TestCase().assertRaises(HostGateError) as error:
+                _execute(c, lambda _: (_ for _ in ()).throw(HostGateError('client_phase_invalid')))
+            verify.assert_called_once_with(c)
+            assert error.exception.reason == 'cleanup_failed'
+        assert json.loads((Path(tmp) / 'e2e-result.json').read_text())['server_migration_reason'] == 'cleanup_failed'
+
+
+def test_host_exception_cannot_retain_private_exception_context():
+    from host_scenario import _execute
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        def fail(_):
+            raise RuntimeError('SYNTHETIC_SECRET')
+        with patch('host_scenario._verify_cleanup'):
+            with unittest.TestCase().assertRaises(HostGateError) as error:
+                _execute(c, fail)
+        assert error.exception.__context__ is None
+        assert 'SYNTHETIC_SECRET' not in repr(error.exception)
+
+
+def test_cleanup_failure_cannot_produce_success_artifact():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        class BadFixture:
+            def __enter__(self):
+                raise HostGateError('fixture_start_failed')
+            def __exit__(self, *args):
+                pass
+        with patch('host_scenario.Fixture', return_value=BadFixture()), \
+             patch('host_scenario._verify_cleanup'):
+            with unittest.TestCase().assertRaises(HostGateError):
+                run_version_upgrade(c)
+        assert json.loads((Path(tmp) / 'e2e-result.json').read_text()) == {
+            'version_upgrade': True, 'server_migration': False,
+            'server_migration_reason': 'server_transition_failed'}

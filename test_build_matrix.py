@@ -87,16 +87,23 @@ class BuildMatrixTests(unittest.TestCase):
         self.assertIn('netbird-version', build)
 
 
-    def test_fixture_and_reference_use_selected_package_version(self):
-        launcher = (BUILD.parent / 'run-e2e.sh').read_text()
-        fixture = (BUILD.parent / 'fixtures/upstream/start.sh').read_text()
-        workflow = WORKFLOW.read_text()
-        self.assertIn('NETBIRD_TEST_VERSION', launcher)
-        self.assertIn('NETBIRD_FIXTURE_REF=', launcher)
-        self.assertIn('NETBIRD_SERVER_VERSION=', launcher)
-        self.assertIn('netbirdio/netbird:"$fixture_version"', launcher)
-        self.assertIn('NETBIRD_TEST_VERSION=', workflow)
-        self.assertIn('NETBIRD_SERVER_VERSION', fixture)
+    def test_fresh_and_conffile_fixture_ignore_inherited_baseline(self):
+        import tempfile
+        from unittest.mock import patch
+        from host_runtime import RunConfig, RunMode
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'image.gz'
+            image.write_bytes(b'guest')
+            apk = Path(tmp) / 'candidate.apk'
+            apk.write_bytes(b'candidate')
+            with patch('host_runtime.platform.machine', return_value='x86_64'), \
+                 patch('host_runtime.os.geteuid', return_value=0):
+                env = {'NETBIRD_TEST_VERSION': '0.84.0', 'BASELINE_VERSION': '0.82.0',
+                       'RUNNER_TEMP': tmp, 'GITHUB_RUN_ID': '123456'}
+                fresh = RunConfig.from_env('x86_64', image, env)
+                conffile = RunConfig.from_env('x86_64', image, env | {'CONFFILE_UPGRADE_APK': str(apk)})
+            self.assertEqual((fresh.mode, fresh.fixture_version), (RunMode.FRESH, '0.84.0'))
+            self.assertEqual((conffile.mode, conffile.fixture_version), (RunMode.CONFFILE, '0.84.0'))
 
     def test_version_mode_is_exclusive_and_pinned_to_live_master(self):
         workflow = WORKFLOW.read_text()

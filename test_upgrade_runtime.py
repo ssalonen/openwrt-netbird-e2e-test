@@ -172,104 +172,24 @@ class FixtureIdentityTests(unittest.TestCase):
 
 class FixtureVersionTests(unittest.TestCase):
     def test_running_fixture_and_reference_use_selected_version_by_mode(self):
-        # A candidate fixture in historical mode must fail this behavioral check.
+        from host_runtime import RunConfig, RunMode
+        from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            launcher = (ROOT / 'run-e2e.sh').read_text()
-            # The disposable command stubs need no privileges; retain the production guard.
-            launcher = launcher.replace('[[ ${EUID} -eq 0 ]]', '[[ 0 -eq 0 ]]')
-            (root / 'run-e2e.sh').write_text(launcher)
-            fixture = root / 'fixtures' / 'upstream'
-            fixture.mkdir(parents=True)
-            (fixture / 'start.sh').write_text(
-                '#!/bin/sh\n'
-                'printf "%s %s\\n" "$NETBIRD_FIXTURE_REF" "$NETBIRD_SERVER_VERSION" > "$CAPTURE/fixture"\n'
-                'mkdir -p "$FIXTURE_ROOT/$FIXTURE_RUN_ID/state"\n'
-                'printf "synthetic-only\\n" > "$FIXTURE_ROOT/$FIXTURE_RUN_ID/state/setup-key"\n'
-                'touch "$FIXTURE_ROOT/$FIXTURE_RUN_ID/owner-marker"\n')
-            (fixture / 'bootstrap.sh').write_text('#!/bin/sh\n: > "$1/pat"\n')
-            (fixture / 'stop.sh').write_text('#!/bin/sh\nexit 0\n')
-            (root / 'harness.sh').write_text(
-                '#!/bin/sh\nprintf "%s\\n" "$REFERENCE_NETBIRD_VERSION" > "$CAPTURE/measured"\n')
-            for path in [*fixture.glob('*.sh'), root / 'harness.sh']:
-                path.chmod(0o755)
-            bin_dir = root / 'bin'
-            bin_dir.mkdir()
-            (bin_dir / 'docker').write_text(
-                '#!/bin/sh\n'
-                'if [ "$1" = run ]; then eval "image=\\${$#}"; printf "%s\\n" "$image" > "$CAPTURE/image"; fi\n'
-                'if [ "$1" = logs ]; then printf "synthetic-secret-marker-do-not-emit\\n"; fi\n'
-                'if [ "$1" = exec ] && [ "$3" = netbird ] && [ "$4" = status ]; then\n'
-                ' if [ "${MOCK_DISCONNECTED:-}" = 1 ]; then\n'
-                '  printf "Management: Disconnected\\nSignal: Disconnected\\n"\n'
-                ' else\n'
-                '  printf "Management: Connected\\nSignal: Connected\\nNetBird IP: 100.99.1.3\\nDaemon version: %s\\n" "$MOCK_DAEMON"\n'
-                ' fi\n'
-                'fi\n')
-            (bin_dir / 'ip').write_text(
-                '#!/bin/sh\nif [ "$1" = route ]; then echo "1.1.1.1 via 192.0.2.1 src 192.0.2.2"; else exit 1; fi\n')
-            (bin_dir / 'sysctl').write_text('#!/bin/sh\necho 1\n')
-            (bin_dir / 'uname').write_text('#!/bin/sh\necho x86_64\n')
-            (bin_dir / 'sleep').write_text('#!/bin/sh\nexit 0\n')
-            for path in bin_dir.iterdir():
-                path.chmod(0o755)
-            image = root / 'image.img'
-            image.write_text('synthetic image')
-            (root / 'provenance.json').write_text(json.dumps({
-                'base_commit': 'b' * 40, 'base_package_version': '0.82.0',
-                'base_package_release': '1', 'netbird_package_version': '0.84.0',
-                'netbird_package_release': '1', 'upgrade_apk_sha256': 'c' * 64}))
-            env = dict(os.environ, PATH=f'{bin_dir}:{os.environ["PATH"]}',
-                       RUNNER_TEMP=str(root), GITHUB_RUN_ID='123456', CAPTURE=str(root),
-                       NETBIRD_TEST_VERSION='0.84.0')
-            for mode in ('version', 'fresh', 'conffile', 'fresh-inherited', 'conffile-inherited'):
-                with self.subTest(mode=mode):
-                    run_env = dict(env, GITHUB_RUN_ID=mode, MOCK_DAEMON='0.82.0' if mode == 'version' else '0.84.0')
-                    if mode.endswith('-inherited'):
-                        run_env['base_version'] = '0.82.0'
-                    run_env.pop('VERSION_UPGRADE_APK', None)
-                    run_env.pop('CONFFILE_UPGRADE_APK', None)
-                    if mode == 'version':
-                        run_env['VERSION_UPGRADE_APK'] = str(root / 'candidate.apk')
-                    elif mode.startswith('conffile'):
-                        run_env['CONFFILE_UPGRADE_APK'] = str(root / 'candidate.apk')
-                    result = subprocess.run(['bash', str(root / 'run-e2e.sh'), 'x86_64', str(image)],
-                                            cwd=root, env=run_env, capture_output=True, text=True, timeout=15)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    expected = '0.82.0' if mode == 'version' else '0.84.0'
-                    self.assertEqual((root / 'fixture').read_text(), f'v{expected} {expected}\n')
-                    self.assertEqual((root / 'image').read_text(), f'netbirdio/netbird:{expected}\n')
-                    self.assertEqual((root / 'measured').read_text(), expected + '\n')
-
-            # A matching image tag is not proof of the daemon actually running in it.
-            wrong = dict(env, GITHUB_RUN_ID='wrong', MOCK_DAEMON='0.84.0',
-                         VERSION_UPGRADE_APK=str(root / 'candidate.apk'))
-            result = subprocess.run(['bash', str(root / 'run-e2e.sh'), 'x86_64', str(image)],
-                                    cwd=root, env=wrong, capture_output=True, text=True, timeout=15)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('reference peer version does not match fixture', result.stderr)
-
-            disconnected = dict(env, GITHUB_RUN_ID='offline', MOCK_DAEMON='0.84.0', MOCK_DISCONNECTED='1')
-            result = subprocess.run(['bash', str(root / 'run-e2e.sh'), 'x86_64', str(image)],
-                                    cwd=root, env=disconnected, capture_output=True, text=True, timeout=15)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn('reference peer failed to enroll', result.stderr)
-            self.assertNotIn('synthetic-secret-marker-do-not-emit', result.stdout + result.stderr)
-
-            # Never attest a numeric prefix of an ambiguous or malformed daemon line.
-            docker = bin_dir / 'docker'
-            original = docker.read_text()
-            for index, measured in enumerate(('0.82.0-unknown', '0.82.0\nDaemon version: 0.84.0')):
-                with self.subTest(measured=measured):
-                    docker.write_text(original.replace('"$MOCK_DAEMON"', f'"{measured}"'))
-                    (root / 'measured').unlink(missing_ok=True)
-                    run_env = dict(env, GITHUB_RUN_ID=f'malformed{index}', MOCK_DAEMON='0.82.0',
-                                   VERSION_UPGRADE_APK=str(root / 'candidate.apk'))
-                    result = subprocess.run(['bash', str(root / 'run-e2e.sh'), 'x86_64', str(image)],
-                                            cwd=root, env=run_env, capture_output=True, text=True, timeout=15)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertFalse((root / 'measured').exists(), 'invalid daemon must not reach harness')
-            docker.write_text(original)
+            image = root / "image.img"
+            image.write_bytes(b"guest image")
+            apk = root / "candidate.apk"
+            apk.write_bytes(b"candidate")
+            env = dict(os.environ, NETBIRD_TEST_VERSION="0.84.0", RUNNER_TEMP=tmp,
+                       GITHUB_RUN_ID="123456", BASELINE_VERSION="0.82.0")
+            with patch("host_runtime.platform.machine", return_value="x86_64"), \
+                 patch("host_runtime.os.geteuid", return_value=0):
+                fresh = RunConfig.from_env("x86_64", image, env)
+                conffile = RunConfig.from_env("x86_64", image,
+                    env | {"CONFFILE_UPGRADE_APK": str(apk)})
+            self.assertEqual((fresh.mode, fresh.fixture_version), (RunMode.FRESH, "0.84.0"))
+            self.assertEqual((conffile.mode, conffile.fixture_version),
+                             (RunMode.CONFFILE, "0.84.0"))
 
 
 class StateContinuityTests(unittest.TestCase):

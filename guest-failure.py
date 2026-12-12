@@ -32,6 +32,7 @@ FAILURES = {
     'FAIL: payload-invalid',
     'FAIL: guest-operation-invalid',
     'FAIL: guest-python-import-invalid',
+    'FAIL: guest could not mount NetBird E2E config share',
     'FAIL: baseline APK not installed',
     'FAIL: baseline NB_STATE_DIR lacks default.json',
     'FAIL: baseline daemon/CLI version unavailable',

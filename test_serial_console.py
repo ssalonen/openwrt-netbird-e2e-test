@@ -55,6 +55,25 @@ def test_failure_marker_waits_for_complete_serial_line():
             assert b'FAIL: baseline APK not installed\r\n' in log_path.read_bytes()
 
 
+def test_collector_requires_completed_exact_success_record():
+    with tempfile.TemporaryDirectory() as temp:
+        sock_path = Path(temp) / 'serial.sock'
+        log_path = Path(temp) / 'serial.log'
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(sock_path))
+            listener.listen(1)
+            proc = subprocess.Popen(['python3', str(HERE / 'serial-console.py'), str(sock_path), str(log_path)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            with listener.accept()[0] as conn:
+                conn.sendall(b'RELAY-OVERLAY-PASS')
+                time.sleep(0.1)
+                conn.sendall(b'\r\n')
+                time.sleep(0.1)
+            proc.communicate(timeout=10)
+            assert proc.returncode == 0
+            assert log_path.read_bytes() == b'RELAY-OVERLAY-PASS\r\n'
+
+
 def test_version_upgrade_can_extend_passive_serial_deadline():
     script = (HERE / 'serial-console.py').read_text()
     assert 'SERIAL_TIMEOUT' in script

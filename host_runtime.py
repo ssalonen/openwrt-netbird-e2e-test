@@ -426,14 +426,17 @@ class Fixture:
                 except HostGateError:
                     preserve_fixture = True
                     failed = True
-                # Never remove wt0 while a same-name container could belong
-                # to another run or the owned peer is still present.
-                if not preserve_fixture:
-                    try:
-                        if host_link_exists('wt0'):
-                            run_checked(['ip', 'link', 'del', 'wt0'], timeout=10, capture_private=False)
-                    except HostGateError:
+                # An owned `netbird down` must remove its own tunnel. A link
+                # looked up by name after shutdown may be a foreign replacement;
+                # never delete it. Retain fixture state when a tunnel remains
+                # so an abnormal shutdown can be diagnosed safely.
+                try:
+                    if host_link_exists('wt0'):
                         failed = True
+                        preserve_fixture = True
+                except HostGateError:
+                    failed = True
+                    preserve_fixture = True
         if self.started and _owned(c.fixture_work) and not preserve_fixture:
             try:
                 run_checked([str(ROOT / 'fixtures/upstream/stop.sh'), str(c.fixture_work)],

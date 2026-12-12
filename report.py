@@ -21,7 +21,11 @@ MIGRATION_REASONS = frozenset(('client_phase_timeout', 'client_guest_failure', '
                                'client_phase_invalid',
                                'reference_before_invalid', 'guest_identity_changed',
                                'server_transition_failed', 'reference_after_changed',
-                               'reference_final_changed', 'resume_signal_failed'))
+                               'reference_final_changed', 'resume_signal_failed',
+                               'cleanup_failed', 'baseline_phase_timeout', 'baseline_guest_failure',
+                               'baseline_collector_exit', 'baseline_phase_invalid',
+                               'final_phase_invalid', 'final_phase_timeout',
+                               'final_guest_failure', 'final_collector_exit', 'serial_invalid'))
 
 
 def render_arch(selection, provenance, result, arch, runtime, cleanup):

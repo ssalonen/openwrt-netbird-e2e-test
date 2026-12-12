@@ -28,12 +28,15 @@ def main():
                 raise RuntimeError("serial console closed")
             log.write(chunk)
             log.flush()
-            buffer = (buffer + chunk)[-16384:]
-            if b"RELAY-OVERLAY-PASS" in buffer:
-                return
-            failure = buffer.find(b"FAIL: ")
-            if failure >= 0 and b"\n" in buffer[failure:]:
-                raise RuntimeError("guest reported an E2E failure")
+            buffer += chunk
+            while b'\n' in buffer:
+                record, buffer = buffer.split(b'\n', 1)
+                record = record.removesuffix(b'\r')
+                if record == b'RELAY-OVERLAY-PASS':
+                    return
+                if record.startswith(b'FAIL: '):
+                    raise RuntimeError("guest reported an E2E failure")
+            buffer = buffer[-16384:]
         raise TimeoutError("serial console timed out")
 
 

@@ -427,3 +427,27 @@ def test_wrong_reference_version_or_ip_before_or_after_fails(tmp_path):
         assert result.returncode != 0
         assert not (state/'config'/'continue-server-upgrade').exists()
         assert partial is not None and partial['server_migration_reason'] == reason
+
+
+def test_python_migration_rejects_bad_reference_before_compose(tmp_path):
+    from unittest.mock import patch
+    from host_runtime import HostGateError
+    from host_scenario import SerialEvidence, migrate_server
+    from test_host_scenario import PREFIX, config
+    c = config(tmp_path)
+    c.state.mkdir()
+    (c.state / 'config').mkdir()
+    (c.state / 'console.log').write_bytes(PREFIX)
+    fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
+                                    'peer_token': 'owned'})()
+    wrong = 'Management: Connected\nSignal: Connected\nNetBird IP: 100.4.5.7\nDaemon version: 0.84.0\n'
+    with patch('host_scenario._container_owned', return_value='b'*64), \
+         patch('host_scenario.run_checked', return_value=wrong) as command:
+        try:
+            migrate_server(c, fixture, SerialEvidence(c.state / 'console.log'), '100.4.5.6')
+        except HostGateError as error:
+            assert error.reason == 'reference_before_invalid'
+        else:
+            assert False, 'wrong reference must fail'
+        assert not any(call.args[0][0].endswith('upgrade-server.sh') for call in command.call_args_list)
+    assert not (c.state / 'config/continue-server-upgrade').exists()
