@@ -23,19 +23,72 @@ class ParserRejection(str, Enum):
     OUTSIDE_SECTION = 'outside-section'
 
 
+class OutsideFieldLabel(str, Enum):
+    OS = 'os'
+    DAEMON_VERSION = 'daemon-version'
+    CLI_VERSION = 'cli-version'
+    PROFILE = 'profile'
+    MANAGEMENT = 'management'
+    SIGNAL = 'signal'
+    RELAYS = 'relays'
+    NAMESERVERS = 'nameservers'
+    FQDN = 'fqdn'
+    NETBIRD_IP = 'netbird-ip'
+    NETBIRD_IPV6 = 'netbird-ipv6'
+    INTERFACE_TYPE = 'interface-type'
+    WIREGUARD_PORT = 'wireguard-port'
+    QUANTUM_RESISTANCE = 'quantum-resistance'
+    LAZY_CONNECTION = 'lazy-connection'
+    SSH_SERVER = 'ssh-server'
+    NETWORKS = 'networks'
+    SESSION_EXPIRES = 'session-expires'
+    PEERS_COUNT = 'peers-count'
+    UNKNOWN = 'unknown'
+
+
+_OUTSIDE_LABELS = {
+    'OS': OutsideFieldLabel.OS, 'Daemon version': OutsideFieldLabel.DAEMON_VERSION,
+    'CLI version': OutsideFieldLabel.CLI_VERSION, 'Profile': OutsideFieldLabel.PROFILE,
+    'Management': OutsideFieldLabel.MANAGEMENT, 'Signal': OutsideFieldLabel.SIGNAL,
+    'Relays': OutsideFieldLabel.RELAYS, 'Nameservers': OutsideFieldLabel.NAMESERVERS,
+    'FQDN': OutsideFieldLabel.FQDN, 'NetBird IP': OutsideFieldLabel.NETBIRD_IP,
+    'NetBird IPv6': OutsideFieldLabel.NETBIRD_IPV6,
+    'Interface type': OutsideFieldLabel.INTERFACE_TYPE,
+    'Wireguard port': OutsideFieldLabel.WIREGUARD_PORT,
+    'Quantum resistance': OutsideFieldLabel.QUANTUM_RESISTANCE,
+    'Lazy connection': OutsideFieldLabel.LAZY_CONNECTION,
+    'SSH Server': OutsideFieldLabel.SSH_SERVER, 'Networks': OutsideFieldLabel.NETWORKS,
+    'Session expires': OutsideFieldLabel.SESSION_EXPIRES,
+    'Peers count': OutsideFieldLabel.PEERS_COUNT,
+}
+
+
+def outside_field_label(line: str) -> OutsideFieldLabel:
+    """Classify exact public labels without retaining or exposing status content."""
+    label, separator, _ = line.partition(': ')
+    if not separator or any(not c.isprintable() for c in line):
+        return OutsideFieldLabel.UNKNOWN
+    return _OUTSIDE_LABELS.get(label, OutsideFieldLabel.UNKNOWN)
+
+
 class GuestFailure(Exception):
     """Fixed, non-sensitive failure code for guest proof callers."""
 
     _CODES = frozenset(('status-versions-invalid', 'status-transport-invalid',
                         'package-invalid', 'state-invalid', 'payload-invalid'))
 
-    def __init__(self, code, category: ParserRejection | None = None):
+    def __init__(self, code, category: ParserRejection | None = None,
+                 outside_label: OutsideFieldLabel | None = None):
         if code not in self._CODES:
             raise ValueError('invalid-guest-failure-code')
         if category is not None and (code != 'status-transport-invalid' or not isinstance(category, ParserRejection)):
             raise ValueError('invalid-parser-category')
+        if outside_label is not None and (category is not ParserRejection.OUTSIDE_FIELD
+                                          or not isinstance(outside_label, OutsideFieldLabel)):
+            raise ValueError('invalid-outside-label')
         self.code = code
         self.category = category
+        self.outside_label = outside_label
         super().__init__(code)
 
 
@@ -114,8 +167,9 @@ def target_state(status: str, peer_ip: str) -> str | None:
     """Parse all peer records strictly; return exact target state or None if absent."""
     if not re.fullmatch(r'100\.[0-9]+\.[0-9]+\.[0-9]+', peer_ip):
         raise GuestFailure('status-transport-invalid')
-    def reject(category: ParserRejection):
-        raise GuestFailure('status-transport-invalid', category)
+    def reject(category: ParserRejection, line: str | None = None):
+        raise GuestFailure('status-transport-invalid', category,
+                           outside_field_label(line) if category is ParserRejection.OUTSIDE_FIELD and line is not None else None)
 
     management = signal = False
     peers = False
@@ -195,9 +249,10 @@ def target_state(status: str, peer_ip: str) -> str | None:
             else:
                 detail_section = False
             if line and _STATUS_OUTSIDE_PEERS.fullmatch(line) is None:
-                reject(ParserRejection.OUTSIDE_SECTION if detail_section or section is not None or
-                       line.startswith(('Relays:', 'Nameservers:', 'SSH Server:', 'Events:')) else
-                       ParserRejection.OUTSIDE_FIELD)
+                category = (ParserRejection.OUTSIDE_SECTION if detail_section or section is not None or
+                            line.startswith(('Relays:', 'Nameservers:', 'SSH Server:', 'Events:')) else
+                            ParserRejection.OUTSIDE_FIELD)
+                reject(category, line)
             if line.startswith('Relays: '):
                 section = 'relays'
             elif line.startswith('Nameservers: '):

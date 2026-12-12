@@ -122,6 +122,33 @@ class ProofTests(unittest.TestCase):
                     for phase in ('pre', 'post') for category in ParserRejection}
         self.assertEqual(module.PARSER_CATEGORIES, expected)
 
+    def test_terminal_outside_label_is_fixed_and_not_stale(self):
+        bad = status() + 'OS: ' + SECRET + '=\n'
+        for statuses, expected in (([bad], 'pre-os'),
+                                   ([status(), bad], 'post-os'),
+                                   ([bad, status('Relayed')], None)):
+            runner = Runner(statuses)
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output):
+                self.failure(lambda: self.prove(runner, attempts=2 if expected is None else 1),
+                             'status-transport-invalid')
+            markers = [line for line in output.getvalue().splitlines()
+                       if line.startswith('E2E-OUTSIDE-LABEL: ')]
+            self.assertEqual(markers, ['E2E-OUTSIDE-LABEL: ' + expected] if expected else [])
+            self.assertNotIn(SECRET, output.getvalue())
+
+    def test_outside_label_filter_allowlist_matches_closed_guest_enum(self):
+        import importlib.util
+        from pathlib import Path
+        from guest_checks import OutsideFieldLabel
+        spec = importlib.util.spec_from_file_location('guest_failure', Path(__file__).with_name('guest-failure.py'))
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        expected = {'E2E-OUTSIDE-LABEL: ' + phase + '-' + label.value
+                    for phase in ('pre', 'post') for label in OutsideFieldLabel}
+        self.assertEqual(module.OUTSIDE_LABELS, expected)
+
     def test_idle_warmup_is_discarded_before_fresh_p2p_proof(self):
         runner = Runner([upstream_idle(), status('P2P'), status('P2P')])
         self.prove(runner)

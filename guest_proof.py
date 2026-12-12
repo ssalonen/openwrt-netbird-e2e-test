@@ -9,7 +9,7 @@ import sys
 from enum import Enum
 from typing import Protocol
 
-from guest_checks import GuestFailure, ParserRejection, target_state
+from guest_checks import GuestFailure, OutsideFieldLabel, ParserRejection, target_state
 
 
 class Transport(str, Enum):
@@ -33,25 +33,30 @@ _DIAGNOSTICS = frozenset((
 ))
 
 
-def _transport_failure(reason: str, category: ParserRejection | None = None) -> None:
+def _transport_failure(reason: str, category: ParserRejection | None = None,
+                       outside_label: OutsideFieldLabel | None = None) -> None:
     if reason not in _DIAGNOSTICS:
         raise ValueError('invalid-transport-diagnostic')
     print('E2E-TRANSPORT-DIAG: ' + reason, file=sys.stderr, flush=True)
     if reason in ('pre-parser-rejected', 'post-parser-rejected') and isinstance(category, ParserRejection):
-        print('E2E-PARSER-CATEGORY: ' + reason.split('-', 1)[0] + '-' + category.value,
+        phase = reason.split('-', 1)[0]
+        print('E2E-PARSER-CATEGORY: ' + phase + '-' + category.value,
               file=sys.stderr, flush=True)
+        if category is ParserRejection.OUTSIDE_FIELD and isinstance(outside_label, OutsideFieldLabel):
+            print('E2E-OUTSIDE-LABEL: ' + phase + '-' + outside_label.value,
+                  file=sys.stderr, flush=True)
     raise GuestFailure('status-transport-invalid')
 
 
-def _observation(status: str | None, peer_ip: str) -> tuple[str, ParserRejection | None]:
+def _observation(status: str | None, peer_ip: str) -> tuple[str, ParserRejection | None, OutsideFieldLabel | None]:
     if not isinstance(status, str):
-        return 'status-read-failed', None
+        return 'status-read-failed', None, None
     try:
         state = target_state(status, peer_ip)
     except GuestFailure as error:
-        return 'parser-rejected', error.category
+        return 'parser-rejected', error.category, error.outside_label
     return {'Idle': 'target-idle', 'P2P': 'P2P',
-            'Relayed': 'Relayed', None: 'target-missing'}[state], None
+            'Relayed': 'Relayed', None: 'target-missing'}[state], None, None
 
 
 def _status(runner: GuestRunner) -> str | None:
@@ -91,9 +96,11 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
 
     initially_idle = False
     actual = 'target-missing'
+    category = None
+    outside_label = None
     for index in range(attempts):
         before = _status(runner)
-        actual, category = _observation(before, peer_ip)
+        actual, category, outside_label = _observation(before, peer_ip)
         if actual == 'status-read-failed':
             _transport_failure('pre-status-read-failed')
         if actual == transport.value:
@@ -103,21 +110,21 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
             _fetch(runner, _WARMUP_PATH)  # Best effort; discard even matching payload.
         elif index + 1 < attempts and not _sleep(runner):
             _transport_failure('pre-' + (actual if actual in ('parser-rejected', 'target-missing', 'target-idle')
-                                         else 'target-mismatch'), category)
+                                         else 'target-mismatch'), category, outside_label)
     else:
         _transport_failure('pre-' + ('initial-idle' if initially_idle and actual == 'target-idle' else
                                    actual if actual in ('parser-rejected', 'target-missing', 'target-idle')
-                                   else 'target-mismatch'), category)
+                                   else 'target-mismatch'), category, outside_label)
 
     payload = _fetch(runner, path)
     if payload is None:
         raise GuestFailure('payload-invalid')
     # No sleep/warm-up/other observation between proof fetch and post-status.
     after = _status(runner)
-    actual, category = _observation(after, peer_ip)
+    actual, category, outside_label = _observation(after, peer_ip)
     if actual != transport.value:
         _transport_failure('post-' + (actual if actual in ('status-read-failed', 'parser-rejected',
                                                            'target-missing', 'target-idle')
-                                      else 'target-mismatch'), category)
+                                      else 'target-mismatch'), category, outside_label)
     if payload != expected:
         raise GuestFailure('payload-invalid')

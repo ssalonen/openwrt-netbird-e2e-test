@@ -94,6 +94,15 @@ PARSER_CATEGORIES = {
     for category in ('record-control', 'control-plane', 'peer-header-metadata',
                      'peer-field', 'target-state', 'outside-field', 'outside-section')
 }
+OUTSIDE_LABELS = {
+    'E2E-OUTSIDE-LABEL: ' + phase + '-' + label
+    for phase in ('pre', 'post')
+    for label in ('os', 'daemon-version', 'cli-version', 'profile', 'management',
+                  'signal', 'relays', 'nameservers', 'fqdn', 'netbird-ip',
+                  'netbird-ipv6', 'interface-type', 'wireguard-port',
+                  'quantum-resistance', 'lazy-connection', 'ssh-server',
+                  'networks', 'session-expires', 'peers-count', 'unknown')
+}
 FETCH_REASONS = {
     'management-not-connected', 'signal-not-connected',
     'target-ip-not-in-status', 'required-transport-not-in-status',
@@ -173,7 +182,7 @@ def has_fixed_failure(path):
 
 def main(path):
     markers = STAGES | FAILURES | {'E2E-FETCH-DIAG: ' + reason for reason in FETCH_REASONS}
-    fixed = {entry.encode('ascii') for entry in markers | TRANSPORT_DIAGNOSTICS | PARSER_CATEGORIES}
+    fixed = {entry.encode('ascii') for entry in markers | TRANSPORT_DIAGNOSTICS | PARSER_CATEGORIES | OUTSIDE_LABELS}
     candidate = re.compile(rb'E2E-CANDIDATE-ACTUAL: (?:unavailable|[0-9]+\.[0-9]+\.[0-9]+ [0-9]+\.[0-9]+\.[0-9]+)')
     safe = []
     for raw in lf_records(path):

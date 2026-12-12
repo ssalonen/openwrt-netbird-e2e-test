@@ -15,6 +15,8 @@ from guest_checks import (
     target_transport,
     target_state,
     ParserRejection,
+    OutsideFieldLabel,
+    outside_field_label,
 )
 
 SECRET = 'SyntheticPrivateKeyNeverShow1234='
@@ -64,6 +66,44 @@ def assert_failure(case, action):
 
 class GuestChecksTests(unittest.TestCase):
     failure = assert_failure
+
+    def test_outside_field_label_is_closed_and_only_attached_at_actual_rejection(self):
+        base = full_detail_status('P2P')
+        labels = (('OS', 'os'), ('Daemon version', 'daemon-version'),
+                  ('CLI version', 'cli-version'), ('Profile', 'profile'),
+                  ('Management', 'management'), ('Signal', 'signal'),
+                  ('Relays', 'relays'), ('Nameservers', 'nameservers'),
+                  ('FQDN', 'fqdn'), ('NetBird IP', 'netbird-ip'),
+                  ('NetBird IPv6', 'netbird-ipv6'), ('Interface type', 'interface-type'),
+                  ('Wireguard port', 'wireguard-port'),
+                  ('Quantum resistance', 'quantum-resistance'),
+                  ('Lazy connection', 'lazy-connection'), ('SSH Server', 'ssh-server'),
+                  ('Networks', 'networks'), ('Session expires', 'session-expires'),
+                  ('Peers count', 'peers-count'))
+        for label, fixed in labels + (('Unexpected label', 'unknown'),):
+            for newline in ('\n', '\r\n'):
+                with self.subTest(label=label, newline=repr(newline)):
+                    line = label + ': ' + SECRET + '='
+                    self.assertEqual(outside_field_label(line).value, fixed)
+                    if label not in ('Profile', 'Management', 'Signal', 'Relays', 'Nameservers', 'SSH Server'):
+                        with self.assertRaises(GuestFailure) as caught:
+                            target_state((base + line + '\n').replace('\n', newline), '100.99.1.3')
+                        self.assertEqual(caught.exception.category, ParserRejection.OUTSIDE_FIELD)
+                        self.assertEqual(caught.exception.outside_label.value, fixed)
+                        self.assertNotIn(SECRET, repr(caught.exception))
+        for malformed in ('OS:' + SECRET, 'OS : ' + SECRET, 'OS\t: ' + SECRET,
+                          'OS: ' + SECRET + '\x00', SECRET + ': ' + SECRET):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(GuestFailure) as caught:
+                    target_state(base + malformed + '\n', '100.99.1.3')
+                self.assertEqual(caught.exception.outside_label,
+                                 None if '\x00' in malformed else OutsideFieldLabel.UNKNOWN)
+        with self.assertRaises(ValueError):
+            GuestFailure('status-transport-invalid', ParserRejection.OUTSIDE_FIELD, SECRET)
+        with self.assertRaises(ValueError):
+            GuestFailure('status-transport-invalid', ParserRejection.PEER_FIELD, OutsideFieldLabel.OS)
+        with self.assertRaises(ValueError):
+            GuestFailure('payload-invalid', outside_label=OutsideFieldLabel.OS)
 
     def test_strict_rejection_categories_do_not_expose_status(self):
         base = full_detail_status('P2P')

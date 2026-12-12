@@ -15,6 +15,8 @@ MARKERS = (
     b'E2E-TRANSPORT-DIAG: pre-initial-idle',
     b'E2E-PARSER-CATEGORY: pre-peer-field',
     b'E2E-PARSER-CATEGORY: post-outside-section',
+    b'E2E-OUTSIDE-LABEL: pre-os',
+    b'E2E-OUTSIDE-LABEL: post-unknown',
     b'E2E-CANDIDATE-ACTUAL: unavailable',
     b'E2E-CANDIDATE-ACTUAL: 0.82.0 0.84.0',
 )

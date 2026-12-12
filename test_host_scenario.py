@@ -255,6 +255,49 @@ def test_post_parser_category_pairs_only_with_post_parser_diagnostic():
                                      'E2E-PARSER-CATEGORY: post-outside-section\n'
                                      'FAIL: status-transport-invalid\n')
 
+def test_outside_label_requires_exact_adjacent_matching_category_and_first_terminal_failure():
+    pre = b'E2E-TRANSPORT-DIAG: pre-parser-rejected'
+    category = b'E2E-PARSER-CATEGORY: pre-outside-field'
+    label = b'E2E-OUTSIDE-LABEL: pre-os'
+    fail = b'FAIL: status-transport-invalid'
+    valid = pre + b'\n' + category + b'\n' + label + b'\n' + fail + b'\n'
+    for data, expected in (
+        (valid, True), (valid.replace(b'\n', b'\r\n'), True),
+        (valid.replace(label, b'E2E-OUTSIDE-LABEL: post-os'), False),
+        (valid.replace(category, b'E2E-PARSER-CATEGORY: pre-peer-field'), False),
+        (valid.replace(label, label + b' SYNTHETIC_SECRET'), False),
+        (valid.replace(label, label + b'\r\r'), False),
+        (valid.replace(label, label + b'\x00'), False),
+        (valid.replace(label, b'SYNTHETIC_SECRET ' + label), False),
+        (valid.replace(label + b'\n', b''), False),
+        (valid.replace(label + b'\n', label + b'\nnoise\n'), False),
+        (valid.replace(fail + b'\n', b'FAIL: package-invalid\n' + fail + b'\n'), False),
+        (b'FAIL: unknown\n' + valid, False),
+        (valid[:-1], False),
+    ):
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'log'
+            log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
+            evidence = SerialEvidence(log)
+            assert evidence.outside_label_record() == (label.decode() if expected else None)
+            output = StringIO()
+            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+            assert (label.decode() + '\n' in output.getvalue()) == expected
+            assert 'SYNTHETIC_SECRET' not in output.getvalue()
+    with TemporaryDirectory() as tmp:
+        log = Path(tmp) / 'log'
+        log.write_bytes(valid.replace(b'pre-', b'post-'))
+        evidence = SerialEvidence(log)
+        assert evidence.outside_label_record() == 'E2E-OUTSIDE-LABEL: post-os'
+        output = StringIO()
+        with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+            await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+        assert output.getvalue() == ('E2E-TRANSPORT-DIAG: post-parser-rejected\n'
+                                     'E2E-PARSER-CATEGORY: post-outside-field\n'
+                                     'E2E-OUTSIDE-LABEL: post-os\n'
+                                     'FAIL: status-transport-invalid\n')
+
 def test_guest_failure_filter_does_not_substring_print_transport_diagnostic():
     import subprocess
     import sys
