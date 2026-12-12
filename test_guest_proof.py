@@ -185,6 +185,11 @@ class ProofTests(unittest.TestCase):
         runner = BrokenRunner([status()])
         self.failure(lambda: self.prove(runner), 'payload-invalid')
 
+    def test_excessive_attempts_fail_closed_without_io(self):
+        runner = Runner([])
+        self.failure(lambda: self.prove(runner, attempts=31), 'status-transport-invalid')
+        self.assertEqual(runner.events, [])
+
     def test_zero_attempts_fail_closed_without_io(self):
         runner = Runner([])
         self.failure(lambda: self.prove(runner, attempts=0), 'status-transport-invalid')

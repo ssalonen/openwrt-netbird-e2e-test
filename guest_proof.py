@@ -69,7 +69,8 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
     if (not isinstance(peer_ip, str)
             or re.fullmatch(r'100\.[0-9]+\.[0-9]+\.[0-9]+', peer_ip) is None):
         raise GuestFailure('status-transport-invalid')
-    if not isinstance(transport, Transport) or not isinstance(attempts, int) or attempts < 1:
+    if (not isinstance(transport, Transport) or not isinstance(attempts, int)
+            or not 1 <= attempts <= 30):
         raise GuestFailure('status-transport-invalid')
 
     for index in range(attempts):

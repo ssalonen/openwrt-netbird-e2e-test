@@ -176,9 +176,10 @@ class RunConfig:
                          and VERSION.fullmatch(fixture_version)
                          and tuple(map(int, fixture_version.split('.'))) < tuple(map(int, candidate.split('.')))
                          and provenance['arch'] == arch
-                         and provenance['before_source'] == 'explicit'
+                         and provenance['before_source'] in ('live_master', 'explicit')
                          and HEX40.fullmatch(provenance['live_master_sha'])
-                         and provenance['live_master_sha'] != base_commit
+                         and ((base_commit == provenance['live_master_sha'])
+                              == (provenance['before_source'] == 'live_master'))
                          and HEX64.fullmatch(provenance['baseline_apk_sha256'])
                          and HEX64.fullmatch(provenance['baked_baseline_apk_sha256'])
                          and provenance['guest_image']['sha256'] == hashlib.sha256(image.read_bytes()).hexdigest()
@@ -389,8 +390,12 @@ class Fixture:
         peer_id = _container_owned(c.peer, self.peer_token)
         if peer_id is None:
             raise HostGateError('reference_peer_missing')
-        for _ in range(60):
-            status = run_checked(['docker', 'exec', peer_id, 'netbird', 'status'], timeout=15)
+        for attempt in range(60):
+            try:
+                status = run_checked(['docker', 'exec', peer_id, 'netbird', 'status'], timeout=15)
+            except HostGateError:
+                # A newly started daemon may not answer yet; discard private output.
+                status = ''
             if 'Management: Connected' in status and 'Signal: Connected' in status:
                 ip = re.findall(r'\bNetBird IP: (100(?:\.[0-9]{1,3}){3})\b', status)
                 versions = re.findall(r'^\s*Daemon version: ([0-9]+\.[0-9]+\.[0-9]+)\s*$', status, re.M)
@@ -398,7 +403,8 @@ class Fixture:
                     raise HostGateError('reference_identity_invalid')
                 self.peer_ip = ip[0]
                 return
-            time.sleep(2)
+            if attempt < 59:
+                time.sleep(2)
         raise HostGateError('reference_enrollment_failed')
 
     def _cleanup(self) -> bool:

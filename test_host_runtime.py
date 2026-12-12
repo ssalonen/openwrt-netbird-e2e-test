@@ -202,6 +202,40 @@ class ConfigTests(unittest.TestCase):
                     RunConfig.from_env('x86_64', self.image, self.env)
                 self.assertEqual(invalid.exception.reason, 'upgrade_provenance_invalid')
 
+    def test_live_master_default_requires_equal_pinned_sha_and_matching_selection(self):
+        apk = self.root / 'new.apk'
+        apk.write_bytes(b'candidate')
+        self.env['VERSION_UPGRADE_APK'] = str(apk)
+        provenance = {'arch': 'x86_64', 'base_commit': 'a' * 40,
+                      'pr_commit': 'e' * 40, 'before_source': 'live_master',
+                      'live_master_sha': 'a' * 40, 'base_package_version': '0.82.0',
+                      'base_package_release': '1', 'baseline_apk_sha256': 'c' * 64,
+                      'baked_baseline_apk_sha256': 'd' * 64,
+                      'netbird_package_version': '0.84.0', 'netbird_package_release': '1',
+                      'netbird_apk_sha256': hashlib.sha256(b'candidate').hexdigest(),
+                      'upgrade_apk_sha256': hashlib.sha256(b'candidate').hexdigest(),
+                      'guest_image': {'sha256': hashlib.sha256(self.image.read_bytes()).hexdigest()}}
+        selection = {'mode': 'version_upgrade', 'base_sha': 'a' * 40,
+                     'head_sha': 'e' * 40, 'before_source': 'live_master',
+                     'live_master_sha': 'a' * 40, 'base_version': '0.82.0',
+                     'base_release': '1', 'candidate_version': '0.84.0',
+                     'candidate_release': '1'}
+        (self.root / 'provenance.json').write_text(json.dumps(provenance))
+        (self.root / 'selection.json').write_text(json.dumps(selection))
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        self.assertEqual((config.base_commit, config.fixture_version), ('a' * 40, '0.82.0'))
+        for changed_provenance, changed_selection in (
+            ({'live_master_sha': 'b' * 40}, {'live_master_sha': 'b' * 40}),
+            ({}, {'before_source': 'explicit'}),
+            ({'before_source': 'unexpected'}, {'before_source': 'unexpected'}),
+        ):
+            with self.subTest(provenance=changed_provenance, selection=changed_selection):
+                (self.root / 'provenance.json').write_text(json.dumps(provenance | changed_provenance))
+                (self.root / 'selection.json').write_text(json.dumps(selection | changed_selection))
+                with self.assertRaises(HostGateError) as error:
+                    RunConfig.from_env('x86_64', self.image, self.env)
+                self.assertEqual(error.exception.reason, 'upgrade_provenance_invalid')
+
     def test_bad_preflight_has_no_external_effects(self):
         fake = FakeCLI()
         with patch('host_runtime.run_checked', fake):
@@ -300,6 +334,42 @@ class ResourceTests(ConfigTests):
         self.assertLess(next(i for i, x in enumerate(lines) if 'docker rm -f' in x),
                         next(i for i, x in enumerate(lines) if 'stop.sh' in x))
         self.assertNotIn(SECRET, repr(fake.calls))
+
+    def test_reference_status_retries_transient_errors_but_fails_closed_at_bound(self):
+        for fail_count, succeeds in ((1, True), (60, False)):
+            with self.subTest(fail_count=fail_count):
+                config = RunConfig.from_env('x86_64', self.image, self.env)
+                fake = FakeCLI()
+                status_attempts = []
+                def cli(argv, **kwargs):
+                    if str(argv[0]).endswith('/start.sh'):
+                        config.fixture_work.mkdir()
+                        (config.fixture_work / 'owner-marker').write_text(str(config.fixture_work) + '\n')
+                    if str(argv[0]).endswith('/bootstrap.sh'):
+                        state = config.fixture_work / 'state'
+                        state.mkdir()
+                        (state / 'setup-key').write_text(SECRET)
+                        (state / 'pat').write_text(SECRET)
+                    if str(argv[0]).endswith('/stop.sh'):
+                        import shutil
+                        shutil.rmtree(config.fixture_work)
+                    if argv[:2] == ['docker', 'exec'] and argv[-2:] == ['netbird', 'status']:
+                        status_attempts.append(argv)
+                        if len(status_attempts) <= fail_count:
+                            raise HostGateError('command_failed:' + SECRET)
+                    return fake(argv, **kwargs)
+                with patch('host_runtime.run_checked', cli), patch('host_runtime.host_link_exists', return_value=False), patch('host_runtime.time.sleep'):
+                    if succeeds:
+                        with Fixture(config) as fixture:
+                            self.assertEqual(fixture.peer_ip, '100.64.0.2')
+                    else:
+                        with self.assertRaises(HostGateError) as error:
+                            with Fixture(config):
+                                self.fail('unready reference admitted')
+                        self.assertEqual(error.exception.reason, 'reference_enrollment_failed')
+                        self.assertIsNone(error.exception.__context__)
+                    self.assertEqual(len(status_attempts), 2 if succeeds else 60)
+                self.assertFalse(config.fixture_work.exists())
 
     def test_vm_reverse_cleanup_after_each_acquisition_failure(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)

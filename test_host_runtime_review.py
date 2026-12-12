@@ -280,7 +280,6 @@ class ReviewTests(unittest.TestCase):
         self.assertIn(('namespace', 'nbqemu-e2e123'), fake.present)
 
     def test_qemu_identity_matches_exact_exe_disk_serial_and_pidfile(self):
-        from host_runtime import _qemu_identity
         proc = self.root / 'proc'
         pid = proc / '424242'
         pid.mkdir(parents=True)
