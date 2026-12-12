@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 from functools import lru_cache
 from dataclasses import dataclass
@@ -98,7 +99,12 @@ class SerialEvidence:
         return ordered, values
 
     def fixed_failure(self) -> bool:
-        return any(record in _guest_failures() for record in self.records(strict=False))
+        return self.fixed_failure_record() is not None
+
+    def fixed_failure_record(self) -> str | None:
+        """Return only a complete, exact, allowlisted guest FAIL record."""
+        return next((record.decode('ascii') for record in self.records(strict=False)
+                     if record in _guest_failures()), None)
 
     def any_failure(self) -> bool:
         return any(record.startswith(b'FAIL: ') for record in self.records(strict=False))
@@ -110,7 +116,9 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
         records = evidence.records(strict=False)
         status = collector() if collector is not None else None
         if evidence.any_failure():
-            if evidence.fixed_failure():
+            fixed = evidence.fixed_failure_record()
+            if fixed is not None:
+                print(fixed, file=sys.stderr)
                 raise HostGateError(reason + '_guest_failure')
             raise HostGateError(reason + ('_collector_exit' if status is not None else '_phase_invalid'))
         if status is not None and (reason != 'final' or status != 0 or token not in records):

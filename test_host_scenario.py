@@ -1,5 +1,7 @@
 """Behavioral host scenario tests; external resource seams are simulated."""
 import json
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -134,6 +136,64 @@ def test_boot_launcher_fixed_failure_is_classified():
         with unittest.TestCase().assertRaises(HostGateError) as error:
             await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
         assert error.exception.reason == 'baseline_guest_failure'
+
+
+def test_guest_failure_diagnostic_is_exact_and_phase_classification_unchanged():
+    # A missing fixed-code emission, substring matching, or guest context leak fails this test.
+    cases = (
+        (await_baseline, b'', 'baseline_guest_failure'),
+        (await_client_prefix, PREFIX[:PREFIX.index(b'UPGRADE-IN-PLACE-PASS')], 'client_guest_failure'),
+        (await_final, PREFIX + FINAL[:FINAL.index(b'RELAY-OVERLAY-PASS')], 'final_guest_failure'),
+    )
+    exact = b'FAIL: status-transport-invalid'
+    for gate, prior, reason in cases:
+        for marker, expected in (
+            (exact + b'\n', exact.decode()), (exact + b'\r\n', exact.decode()),
+            (exact + b' SYNTHETIC_SECRET\n', None),
+            (b'SYNTHETIC_SECRET ' + exact + b'\n', None),
+            (exact + b'\rSYNTHETIC_SECRET\n', None),
+            (exact + b'\r\r\n', None), (exact + b'\nSYNTHETIC_SECRET\n', exact.decode()),
+            (exact, None),
+        ):
+            with TemporaryDirectory() as tmp:
+                log = Path(tmp) / 'console.log'
+                log.write_bytes(prior + marker)
+                evidence = SerialEvidence(log)
+                assert evidence.fixed_failure_record() == expected
+                output = StringIO()
+                with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError) as error:
+                    gate(evidence, BASE, *(() if gate is await_baseline else (NEW,)),
+                         collector=lambda: 1, attempts=1, pause=lambda _: None)
+                assert error.exception.reason == (reason if expected else reason.split('_')[0] + '_collector_exit')
+                assert error.exception.stage is None
+                assert error.exception.__context__ is None
+                assert output.getvalue() == (expected + '\n' if expected else '')
+                assert 'SYNTHETIC_SECRET' not in repr(error.exception) + output.getvalue()
+
+
+def test_guest_diagnostic_survives_cleanup_without_changing_partial_result():
+    from host_scenario import _execute
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c.state.mkdir()
+        log = c.state / 'console.log'
+        log.write_bytes(b'FAIL: baseline APK not installed\nFAIL: status-transport-invalid\n'
+                        b'FAIL: unknown SYNTHETIC_SECRET\n')
+        output = StringIO()
+        def scenario(_):
+            await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
+        def cleanup(_):
+            log.unlink()
+        with patch('host_scenario._verify_cleanup', side_effect=cleanup), redirect_stderr(output), \
+             unittest.TestCase().assertRaises(HostGateError) as error:
+            _execute(c, scenario)
+        assert error.exception.reason == 'baseline_guest_failure'
+        assert error.exception.__context__ is None
+        assert not log.exists()
+        assert output.getvalue() == 'FAIL: baseline APK not installed\n'
+        assert json.loads((Path(tmp) / 'e2e-result.json').read_text()) == {
+            'version_upgrade': True, 'server_migration': False,
+            'server_migration_reason': 'baseline_guest_failure'}
 
 
 def test_missing_checkpoint_classifies_collector_exit_and_timeout_without_secret():
