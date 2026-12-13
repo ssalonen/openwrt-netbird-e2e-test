@@ -124,9 +124,14 @@ class ProofTests(unittest.TestCase):
 
     def test_terminal_outside_label_is_fixed_and_not_stale(self):
         bad = status() + 'OS: ' + SECRET + '=\n'
+        network_bad = full_detail_status('P2P').replace(
+            'Networks: 10.10.0.0/24', 'Networks: ' + SECRET + '=')
         for statuses, expected in (([bad], 'pre-os'),
                                    ([status(), bad], 'post-os'),
-                                   ([bad, status('Relayed')], None)):
+                                   ([bad, status('Relayed')], None),
+                                   ([network_bad], 'pre-networks'),
+                                   ([status(), network_bad], 'post-networks'),
+                                   ([network_bad, status('Relayed')], None)):
             runner = Runner(statuses)
             output = io.StringIO()
             with contextlib.redirect_stderr(output):

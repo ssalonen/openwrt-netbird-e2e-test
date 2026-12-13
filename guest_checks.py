@@ -120,6 +120,10 @@ _PEER_METADATA = re.compile(
 # FullDetailSummary in NetBird v0.82.0 appends Events then GeneralSummary.
 # Only its known top-level labels are eligible outside Peers detail; the
 # indented Events/Relays/Nameservers/SSH lines have separate section grammars.
+# NetString renders a CIDR prefix or comma-joined domain list; GeneralSummary
+# joins route strings with ", ". Unicode word characters cover IDN labels.
+_NETWORK_ROUTE = (r'(?:(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)/[0-9]{1,3}'
+                  r'|(?:\*\.)?[\w](?:[\w-]*[\w])?(?:\.[\w](?:[\w-]*[\w])?)*)')
 _STATUS_OUTSIDE_PEERS = re.compile(
     r'^OS: [A-Za-z0-9._/-]+(?: \(ARMv[0-9]+\))?$|'
     r'^(?:Daemon version|CLI version): (?:[0-9]+\.[0-9]+\.[0-9]+|N/A|development)$|'
@@ -132,7 +136,7 @@ _STATUS_OUTSIDE_PEERS = re.compile(
     r'^Quantum resistance: (?:false|true(?: \(permissive\))?)$|'
     r'^Lazy connection: (?:false|true)$|'
     r'^SSH Server: (?:Disabled|Enabled(?: \([0-9]+ active sessions?\))?)$|'
-    r'^Networks: [-0-9a-fA-F:./, ]+$|'
+    rf'^Networks: (?=.{{1,4096}}$)(?:-|{_NETWORK_ROUTE}(?:, ?{_NETWORK_ROUTE})*)$|'
     r'^Session expires: [0-9T:Z+.-]+ \(in [^\r\n]+\)$|'
     r'^Peers count: [0-9]+/[0-9]+ Connected$'
 )
@@ -293,19 +297,20 @@ def target_state(status: str, peer_ip: str) -> str | None:
                         reject(ParserRejection.OUTSIDE_FIELD, line)
                     outer_ips.add(label)
             if line.startswith('NetBird IPv6: '):
-                if detail_section:
-                    reject(ParserRejection.OUTSIDE_SECTION, boundary=previous_section)
                 if not _status_ipv6(line[len('NetBird IPv6: '):]):
                     reject(ParserRejection.OUTSIDE_FIELD, line)
+                if detail_section:
+                    reject(ParserRejection.OUTSIDE_SECTION, boundary=previous_section)
                 continue
             if line and _STATUS_OUTSIDE_PEERS.fullmatch(line) is None:
-                category = (ParserRejection.OUTSIDE_SECTION if detail_section or section is not None or
-                            line.startswith(('Relays:', 'Nameservers:', 'SSH Server:', 'Events:')) else
+                known_field = outside_field_label(line) is not OutsideFieldLabel.UNKNOWN
+                heading = line.startswith(('Relays:', 'Nameservers:', 'SSH Server:', 'Events:'))
+                category = (ParserRejection.OUTSIDE_SECTION if
+                            section is not None or heading or (detail_section and not known_field) else
                             ParserRejection.OUTSIDE_FIELD)
                 boundary = (previous_section if detail_section else
                             OutsideSection.EVENTS if section == 'events' else
-                            OutsideSection.HEADING if line.startswith(('Relays:', 'Nameservers:', 'SSH Server:', 'Events:')) else
-                            OutsideSection.UNKNOWN)
+                            OutsideSection.HEADING if heading else OutsideSection.UNKNOWN)
                 reject(category, line, boundary if category is ParserRejection.OUTSIDE_SECTION else None)
             if line.startswith('Relays: '):
                 section = 'relays'

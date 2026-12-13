@@ -170,6 +170,72 @@ class GuestChecksTests(unittest.TestCase):
         missing = base.replace('NetBird IP: 100.99.1.3/16', 'NetBird IP: 100.99.1.8/16')
         self.assertIsNone(target_state(missing, '100.99.1.3'))
 
+    def test_source_valid_outer_network_routes_preserve_exact_target_proof(self):
+        # NetString emits CIDR or comma-joined domains; GeneralSummary joins routes.
+        routes = ('-', '10.10.0.0/24', '2001:db8::/64', 'example.com',
+                  '*.example.com', 'team_zone.example.com', 'bücher.example',
+                  'example.com,other.example', '10.10.0.0/24, example.com',
+                  '*.example.com,team_zone.example.com, bücher.example')
+        for route in routes:
+            for kind in ('Idle', 'P2P', 'Relayed'):
+                for newline in ('\n', '\r\n'):
+                    with self.subTest(route=route, kind=kind, newline=repr(newline)):
+                        sample = full_detail_status(kind).replace(
+                            'Networks: 10.10.0.0/24', 'Networks: ' + route).replace('\n', newline)
+                        self.assertEqual(target_state(sample, '100.99.1.3'), kind)
+                        self.assertIsNone(target_state(sample, '100.99.1.9'))
+
+    def test_outer_network_routes_reject_invalid_values_and_no_proof_shortcuts(self):
+        base = full_detail_status('P2P')
+        for route in ('', ' ', ',example.com', 'example.com,', 'example.com,,other.com',
+                      'example.com,  other.com', 'example.com, rogue: injected',
+                      'example.com\nrogue.example.invalid:', 'example.com\x00' + SECRET,
+                      'example.com\x1b' + SECRET, '*.', 'example..com',
+                      '-,example.com', 'example.com,-', 'a' * 4097 + '.example'):
+            with self.subTest(route=route):
+                sample = base.replace('Networks: 10.10.0.0/24', 'Networks: ' + route)
+                with self.assertRaises(GuestFailure) as caught:
+                    target_transport(sample, '100.99.1.3')
+                self.assertEqual(caught.exception.code, 'status-transport-invalid')
+                self.assertNotIn(SECRET, repr(caught.exception))
+        for route in ('example.com', 'bücher.example'):
+            sample = base.replace('Networks: 10.10.0.0/24', 'Networks: ' + route)
+            self.assertIsNone(target_state(sample, '100.99.1.9'))
+            self.failure(lambda sample=sample: target_transport(sample, '100.99.1.9'))
+            for position in ('before', 'after'):
+                for transport in ('P2P', 'Relayed'):
+                    with self.subTest(route=route, position=position, transport=transport):
+                        with_nonce = sample.replace('Connection type: P2P',
+                                                    'Connection type: ' + transport)
+                        extra = 'Networks: ' + SECRET + '=\n'
+                        bad = extra + with_nonce if position == 'before' else with_nonce + extra
+                        self.failure(lambda bad=bad: target_transport(bad, '100.99.1.3'))
+
+    def test_detail_exit_attributes_known_field_reject_without_accepting_it(self):
+        base = full_detail_status('P2P')
+        for section_line, invalid, label in (
+                ('SSH Server: Disabled', 'Networks: ' + SECRET + '=', OutsideFieldLabel.NETWORKS),
+                ('  [stun:relay.example.invalid:3478] is Available',
+                 'FQDN: ' + SECRET + '=', OutsideFieldLabel.FQDN),
+                ('  [192.0.2.53:53] for [.] is Available',
+                 'Wireguard port: bad', OutsideFieldLabel.WIREGUARD_PORT)):
+            sample = base.replace(section_line, section_line + '\n' + invalid)
+            for newline in ('\n', '\r\n'):
+                with self.subTest(label=label, newline=repr(newline)):
+                    with self.assertRaises(GuestFailure) as caught:
+                        target_transport(sample.replace('\n', newline), '100.99.1.3')
+                    self.assertEqual(caught.exception.category, ParserRejection.OUTSIDE_FIELD)
+                    self.assertEqual(caught.exception.outside_label, label)
+                    self.assertIsNone(caught.exception.outside_section)
+                    self.assertNotIn(SECRET, repr(caught.exception))
+        for line in ('  malformed ' + SECRET, 'Unexpected: ' + SECRET):
+            with self.subTest(line=line):
+                with self.assertRaises(GuestFailure) as caught:
+                    target_transport(base.replace('SSH Server: Disabled',
+                                                  'SSH Server: Enabled\n' + line), '100.99.1.3')
+                self.assertEqual(caught.exception.category, ParserRejection.OUTSIDE_SECTION)
+                self.assertEqual(caught.exception.outside_section, OutsideSection.SSH)
+
     def test_upstream_full_detail_accepts_idle_and_connected_target(self):
         for kind in ('Idle', 'P2P', 'Relayed'):
             for newline in ('\n', '\r\n'):
