@@ -1,0 +1,250 @@
+"""Synthetic JSON shaped by NetBird v0.82/v0.84 client/status/status_test.go.
+
+Not captured guest output. Public reference:
+https://github.com/netbirdio/netbird/blob/v0.82.0/client/status/status_test.go
+https://github.com/netbirdio/netbird/blob/v0.84.0/client/status/status_test.go
+"""
+import json
+import unittest
+
+from guest_checks import GuestFailure
+from guest_status_json import decode_status_json, peer_state
+
+
+def peer(ip='100.90.0.2', state='Connected', transport='P2P', key='PeerKey', fqdn='peer.example.com'):
+    return {'fqdn': fqdn, 'netbirdIp': ip, 'publicKey': key,
+            'status': state, 'connectionType': transport,
+            'lastStatusUpdate': '2001-01-01T01:01:01Z',
+            'iceCandidateType': {'local': '', 'remote': ''},
+            'iceCandidateEndpoint': {'local': '', 'remote': ''},
+            'relayAddress': '', 'lastWireguardHandshake': '2001-01-01T01:01:02Z',
+            'transferReceived': 200, 'transferSent': 100, 'latency': 10000000,
+            'quantumResistance': False, 'networks': None}
+
+
+def overview(version='0.82.0', entries=None):
+    if entries is None:
+        entries = [peer()]
+    result = {'peers': {'total': len(entries),
+                        'connected': sum(p['status'] == 'Connected' for p in entries),
+                        'details': entries},
+              'cliVersion': version, 'daemonVersion': '0.84.0',
+              'daemonStatus': 'Connected',
+              'management': {'url': 'management.example:443', 'connected': True, 'error': ''},
+              'signal': {'url': 'signal.example:443', 'connected': True, 'error': ''},
+              'netbirdIp': '100.90.0.1/16',
+              'relays': {'total': 0, 'available': 0, 'details': None},
+              'sshServer': {'enabled': False, 'sessions': []}}
+    if version == '0.84.0':
+        result['vncServer'] = {'enabled': False, 'sessions': []}
+    return result
+
+
+def encode(value):
+    return json.dumps(value, separators=(',', ':')).encode('utf-8')
+
+
+class JSONStatusEvidenceTests(unittest.TestCase):
+    def assert_rejected(self, raw):
+        try:
+            decode_status_json(raw)
+        except GuestFailure as exc:
+            self.assertEqual(exc.code, 'status-transport-invalid')
+            self.assertEqual(str(exc), 'status-transport-invalid')
+            self.assertIsNone(exc.__context__)
+            self.assertIsNone(exc.__cause__)
+            self.assertNotIn('private-setup-key', repr(exc))
+        else:
+            self.fail('accepted invalid status')
+
+    def test_both_pinned_versions_keep_independent_versions_and_normalize_root_cidr(self):
+        for version in ('0.82.0', '0.84.0'):
+            with self.subTest(version=version):
+                evidence = decode_status_json(encode(overview(version)))
+                self.assertEqual((evidence.cli_version, evidence.daemon_version,
+                                  evidence.own_ip, evidence.daemon_status),
+                                 (version, '0.84.0', '100.90.0.1', 'Connected'))
+                self.assertEqual((evidence.management_connected, evidence.signal_connected), (True, True))
+                self.assertEqual(peer_state(evidence, '100.90.0.2'), 'P2P')
+                self.assertEqual(peer_state(evidence, '100.90.0.3'), None)
+                self.assertEqual(len(evidence.peers), 1)
+                with self.assertRaises((AttributeError, TypeError)):
+                    setattr(evidence, 'own_ip', '100.90.0.9')
+
+    def test_bare_root_ip_and_target_relays_not_other_peers(self):
+        data = overview('0.84.0', [peer(transport='Relayed'), peer('100.90.0.3', key='OtherKey', fqdn='other.example.com')])
+        data['netbirdIp'] = '100.90.0.1'
+        result = decode_status_json(encode(data))
+        self.assertEqual(result.own_ip, '100.90.0.1')
+        self.assertEqual(peer_state(result, '100.90.0.2'), 'Relayed')
+        self.assertEqual(peer_state(result, '100.90.0.3'), 'P2P')
+
+    def test_target_idle_and_connecting_non_target_with_empty_identifiers(self):
+        data = overview(entries=[peer(state='Idle', transport='-', key='', fqdn=''),
+                                 peer('100.90.0.3', state='Connecting', transport='-', key='', fqdn='')])
+        evidence = decode_status_json(encode(data))
+        self.assertEqual(peer_state(evidence, '100.90.0.2'), 'Idle')
+        self.assertIsNone(peer_state(evidence, '100.90.0.4'))
+        self.assertIsNone(peer_state(evidence, '100.90.0.3'))
+
+    def test_zero_peers_null_or_empty_details_are_valid_but_target_absent(self):
+        for details in (None, []):
+            data = overview(entries=[])
+            data['peers']['details'] = details
+            evidence = decode_status_json(encode(data))
+            self.assertEqual(evidence.peers, ())
+            self.assertIsNone(peer_state(evidence, '100.90.0.2'))
+
+    def test_reduced_overview_or_missing_controls_cannot_be_zero_peer_proof(self):
+        for path in ('peers', 'management', 'signal', 'netbirdIp'):
+            with self.subTest(path=path):
+                data = overview(entries=[])
+                del data[path]
+                self.assert_rejected(encode(data))
+        data = overview(entries=[])
+        del data['peers']['details']
+        self.assert_rejected(encode(data))
+
+    def test_control_and_daemon_state_require_literal_connected(self):
+        for field in ('management', 'signal'):
+            for value in (False, 1, 'true', None):
+                data = overview()
+                data[field]['connected'] = value
+                self.assert_rejected(encode(data))
+        for state in ('NeedsLogin', 'LoginFailed', 'SessionExpired', 'Connecting', 1, True, None):
+            data = overview()
+            data['daemonStatus'] = state
+            self.assert_rejected(encode(data))
+
+    def test_version_ip_and_structural_wrong_types(self):
+        for field, value in (('cliVersion', True), ('daemonVersion', 'development'),
+                             ('netbirdIp', '100.90.0.1/33'), ('netbirdIp', '100.999.0.1'),
+                             ('netbirdIp', '100.090.0.1'), ('netbirdIp', 10),
+                             ('peers', []), ('signal', True)):
+            data = overview()
+            data[field] = value
+            self.assert_rejected(encode(data))
+        for field, value in (('total', True), ('connected', False), ('total', -1),
+                             ('connected', 2), ('total', 2), ('details', {}), ('details', None)):
+            data = overview()
+            data['peers'][field] = value
+            self.assert_rejected(encode(data))
+
+    def test_every_peer_is_validated_including_non_target(self):
+        for field, value in (('netbirdIp', '100.90.0.3/16'), ('netbirdIp', '100.90.0.999'),
+                             ('netbirdIp', False), ('status', 'Unknown'), ('status', True),
+                             ('connectionType', 'Direct'), ('connectionType', 1),
+                             ('publicKey', 1), ('fqdn', []), ('networks', {}),
+                             ('transferReceived', True), ('iceCandidateType', [])):
+            with self.subTest(field=field, value=value):
+                data = overview(entries=[peer(), peer('100.90.0.3', key='OtherKey', fqdn='other.example.com')])
+                data['peers']['details'][1][field] = value
+                self.assert_rejected(encode(data))
+        for missing in ('netbirdIp', 'status', 'connectionType'):
+            data = overview()
+            del data['peers']['details'][0][missing]
+            self.assert_rejected(encode(data))
+
+    def test_impossible_pairs_and_aggregate_counts(self):
+        for state, transport in (('Connected', '-'), ('Idle', 'P2P'), ('Connecting', 'Relayed'),
+                                 ('Disconnected', '-')):
+            data = overview(entries=[peer(state=state, transport=transport)])
+            self.assert_rejected(encode(data))
+        data = overview()
+        data['peers']['connected'] = 0
+        self.assert_rejected(encode(data))
+        data = overview(entries=[])
+        data['peers']['details'] = None
+        data['peers']['connected'] = 1
+        self.assert_rejected(encode(data))
+
+    def test_duplicate_address_or_populated_identity_even_when_other_peer(self):
+        for other in (peer(state='Idle', transport='-'),
+                      peer('100.90.0.3', key='PeerKey', fqdn='different.example.com'),
+                      peer('100.90.0.3', key='OtherKey', fqdn='peer.example.com')):
+            self.assert_rejected(encode(overview(entries=[peer(), other])))
+
+    def test_peer_state_rejects_bad_target_without_echo(self):
+        evidence = decode_status_json(encode(overview()))
+        for target in ('100.90.0.2/16', '100.90.0.999', 'private-setup-key', None, True):
+            try:
+                peer_state(evidence, target)  # type: ignore[arg-type]
+            except GuestFailure as exc:
+                self.assertEqual(exc.code, 'status-transport-invalid')
+                self.assertIsNone(exc.__context__)
+            else:
+                self.fail('accepted malformed target')
+
+    def test_json_duplicate_nonstandard_trailing_utf8_and_bad_root(self):
+        valid = encode(overview())
+        for raw in (b'{"peers":{},"peers":{}}',
+                    valid.replace(b'"connected":true', b'"connected":true,"connected":true', 1),
+                    valid + b'{}', valid + b'private-setup-key', b'{"secret":NaN}',
+                    b'{"secret":Infinity}', b'[]', b'null', b'\xff' + valid,
+                    b'{"secret":"private-setup-key"', b''):
+            with self.subTest(raw=raw[:12]):
+                self.assert_rejected(raw)
+
+    def test_bounded_input_strings_keys_collections_peers_and_depth(self):
+        data = overview()
+        data['private-setup-key'] = 'x' * 8193
+        self.assert_rejected(encode(data))
+        data = overview()
+        data['x' * 257] = 1
+        self.assert_rejected(encode(data))
+        data = overview()
+        data['x'] = list(range(257))
+        self.assert_rejected(encode(data))
+        data = overview()
+        data['x'] = {'key' + str(i): i for i in range(129)}
+        self.assert_rejected(encode(data))
+        data = overview()
+        data['x'] = [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+        self.assert_rejected(encode(data))
+        data = overview(entries=[peer('100.90.0.' + str(i), key='Key' + str(i), fqdn='p' + str(i) + '.example')
+                                 for i in range(1, 66)])
+        self.assert_rejected(encode(data))
+        self.assert_rejected(b' ' * (256 * 1024 + 1))
+
+    def test_maximum_container_depth_accepts_leaf_at_next_level(self):
+        data = overview()
+        nested = 7
+        for _ in range(31):
+            nested = [nested]
+        data['extension'] = nested  # root=1, innermost array=32, scalar=33
+        self.assertEqual(peer_state(decode_status_json(encode(data)), '100.90.0.2'), 'P2P')
+        data['extension'] = [nested]  # innermost array=33: reject
+        self.assert_rejected(encode(data))
+
+    def test_exact_limits_accept_and_next_increment_reject(self):
+        data = overview(entries=[peer('100.90.0.' + str(i), key='Key' + str(i),
+                                      fqdn='peer' + str(i) + '.example') for i in range(1, 65)])
+        data.update({'extension' + str(i): None for i in range(128 - len(data))})
+        data['extension0'] = list(range(256))
+        data['k' * 256] = data.pop('extension1')
+        raw = encode(data)
+        self.assertEqual(len(decode_status_json(raw).peers), 64)
+        self.assertEqual(len(decode_status_json(raw + b' ' * (256 * 1024 - len(raw))).peers), 64)
+        self.assert_rejected(raw + b' ' * (256 * 1024 + 1 - len(raw)))
+        data['oneMoreKey'] = None
+        self.assert_rejected(encode(data))
+
+    def test_unpaired_surrogates_and_utf16_are_not_valid_utf8_status(self):
+        valid = encode(overview())
+        self.assert_rejected(valid.replace(b'"PeerKey"', b'"\\ud800"'))
+        self.assert_rejected(valid.decode('utf-8').encode('utf-16'))
+
+    def test_limits_at_boundary_and_unknown_bounded_nonproof_field(self):
+        data = overview('0.84.0')
+        data['vncServer']['sessions'] = []
+        data['otherNonProof'] = {'text': 'private-setup-key'}
+        data['comment'] = 'x' * 8192
+        self.assertEqual(peer_state(decode_status_json(encode(data)), '100.90.0.2'), 'P2P')
+        data['otherNonProof'] = [0] * 256
+        self.assertEqual(peer_state(decode_status_json(encode(data)), '100.90.0.2'), 'P2P')
+        data['otherNonProof'].append(0)
+        self.assert_rejected(encode(data))
+
+
+if __name__ == '__main__':
+    unittest.main()

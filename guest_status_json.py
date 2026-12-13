@@ -1,0 +1,226 @@
+"""Private, bounded JSON status projection for tagged NetBird v0.82/v0.84.
+
+Only synthetic, fixed-code failures leave this module; raw daemon JSON is never
+retained in evidence or exception objects. No legacy text-status fallback.
+"""
+
+import json
+import re
+from dataclasses import dataclass
+
+from guest_checks import GuestFailure
+
+_MAX_BYTES = 256 * 1024
+_MAX_DEPTH = 32  # Root object has depth 1; each nested container adds one.
+_MAX_KEYS = 128
+_MAX_ARRAY = 256
+_MAX_PEERS = 64
+_MAX_KEY_CHARS = 256
+_MAX_STRING_CHARS = 8192
+_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
+
+
+@dataclass(frozen=True)
+class PeerEvidence:
+    ip: str
+    status: str
+    connection_type: str
+    public_key: str
+    fqdn: str
+
+
+@dataclass(frozen=True)
+class StatusEvidence:
+    daemon_version: str
+    cli_version: str
+    own_ip: str
+    daemon_status: str
+    management_connected: bool
+    signal_connected: bool
+    peers: tuple[PeerEvidence, ...]
+    full_status: bool  # Always true here; reduced overviews never become evidence.
+
+
+def _unique_pairs(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError()
+        obj[key] = value
+    return obj
+
+
+def _bad_constant(_value):
+    raise ValueError()
+
+
+def _bounded(value):
+    """Walk every decoded field, including untrusted non-proof extensions."""
+    stack = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            if depth > _MAX_DEPTH:
+                raise ValueError()
+            if len(node) > _MAX_KEYS:
+                raise ValueError()
+            for key, child in node.items():
+                if len(key) > _MAX_KEY_CHARS or any(0xd800 <= ord(c) <= 0xdfff for c in key):
+                    raise ValueError()
+                stack.append((child, depth + 1))
+        elif isinstance(node, list):
+            if depth > _MAX_DEPTH:
+                raise ValueError()
+            if len(node) > _MAX_ARRAY:
+                raise ValueError()
+            stack.extend((child, depth + 1) for child in node)
+        elif isinstance(node, str):
+            if len(node) > _MAX_STRING_CHARS or any(0xd800 <= ord(c) <= 0xdfff for c in node):
+                raise ValueError()
+        elif node is None or isinstance(node, bool):
+            continue
+        elif type(node) is int:
+            if node.bit_length() > 64:
+                raise ValueError()
+        elif type(node) is float:
+            if node != node or abs(node) > 1e18:
+                raise ValueError()
+        else:
+            raise ValueError()
+
+
+def _ipv4(value, *, cidr=False):
+    if not isinstance(value, str):
+        raise ValueError()
+    address, separator, prefix = value.partition('/')
+    if separator and (not cidr or not prefix.isascii() or not prefix.isdecimal()
+                      or str(int(prefix)) != prefix or int(prefix) > 32):
+        raise ValueError()
+    parts = address.split('.')
+    if (len(parts) != 4 or any(not part or not part.isascii() or not part.isdecimal()
+                              or str(int(part)) != part or int(part) > 255 for part in parts)):
+        raise ValueError()
+    return address
+
+
+def _field(obj, key, kind):
+    if type(obj) is not dict or type(obj.get(key)) is not kind:
+        raise ValueError()
+    return obj[key]
+
+
+def _optional(obj, key, kind):
+    if key in obj and type(obj[key]) is not kind:
+        raise ValueError()
+    return obj.get(key)
+
+
+def _peer(record):
+    if type(record) is not dict:
+        raise ValueError()
+    ip = _ipv4(_field(record, 'netbirdIp', str))
+    state = _field(record, 'status', str)
+    transport = _field(record, 'connectionType', str)
+    if (state, transport) not in (('Idle', '-'), ('Connecting', '-'),
+                                  ('Connected', 'P2P'), ('Connected', 'Relayed')):
+        raise ValueError()
+    for field in ('fqdn', 'publicKey', 'netbirdIpv6', 'lastStatusUpdate',
+                  'relayAddress', 'lastWireguardHandshake'):
+        _optional(record, field, str)
+    for field in ('transferReceived', 'transferSent', 'latency'):
+        _optional(record, field, int)
+    _optional(record, 'quantumResistance', bool)
+    if 'networks' in record and record['networks'] is not None:
+        if type(record['networks']) is not list or any(type(n) is not str for n in record['networks']):
+            raise ValueError()
+    for field in ('iceCandidateType', 'iceCandidateEndpoint'):
+        if field in record:
+            pair = _field(record, field, dict)
+            _field(pair, 'local', str)
+            _field(pair, 'remote', str)
+    return PeerEvidence(ip, state, transport, record.get('publicKey', ''), record.get('fqdn', ''))
+
+
+def _project(root):
+    if type(root) is not dict:
+        raise ValueError()
+    cli = _field(root, 'cliVersion', str)
+    daemon = _field(root, 'daemonVersion', str)
+    if _VERSION.fullmatch(cli) is None or _VERSION.fullmatch(daemon) is None:
+        raise ValueError()
+    state = _field(root, 'daemonStatus', str)
+    if state != 'Connected':
+        raise ValueError()
+    own_ip = _ipv4(_field(root, 'netbirdIp', str), cidr=True)
+    management = _field(_field(root, 'management', dict), 'connected', bool)
+    signal = _field(_field(root, 'signal', dict), 'connected', bool)
+    if not management or not signal:
+        raise ValueError()
+    peers = _field(root, 'peers', dict)
+    total = _field(peers, 'total', int)
+    connected = _field(peers, 'connected', int)
+    if not 0 <= connected <= total <= _MAX_PEERS or 'details' not in peers:
+        raise ValueError()
+    details = peers['details']
+    if details is None:
+        if total or connected:
+            raise ValueError()
+        details = []
+    if type(details) is not list or len(details) != total:
+        raise ValueError()
+    parsed = []
+    addresses, keys, names = set(), set(), set()
+    for item in details:
+        entry = _peer(item)
+        if (entry.ip in addresses or entry.public_key and entry.public_key in keys
+                or entry.fqdn and entry.fqdn in names):
+            raise ValueError()
+        addresses.add(entry.ip)
+        if entry.public_key:
+            keys.add(entry.public_key)
+        if entry.fqdn:
+            names.add(entry.fqdn)
+        parsed.append(entry)
+    if sum(entry.status == 'Connected' for entry in parsed) != connected:
+        raise ValueError()
+    return StatusEvidence(daemon, cli, own_ip, state, management, signal, tuple(parsed), True)
+
+
+def decode_status_json(raw: bytes) -> StatusEvidence:
+    """Accept one UTF-8 JSON object; reject ambiguous or reduced status."""
+    result = None
+    try:
+        if type(raw) is not bytes or not 0 < len(raw) <= _MAX_BYTES:
+            raise ValueError()
+        document = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_pairs,
+                              parse_constant=_bad_constant)
+        _bounded(document)
+        result = _project(document)
+    except (ValueError, UnicodeError, TypeError, RecursionError, OverflowError):
+        pass  # JSONDecodeError.doc can contain the complete private status.
+    if result is None:
+        raise GuestFailure('status-transport-invalid')
+    return result
+
+
+def peer_state(evidence: StatusEvidence, peer_ip: str) -> str | None:
+    """Return exact target transport, Idle warm-up, or no proof for absence/Connecting."""
+    valid = False
+    try:
+        _ipv4(peer_ip)
+        valid = isinstance(evidence, StatusEvidence) and evidence.full_status is True
+    except (ValueError, TypeError, OverflowError):
+        pass
+    if not valid:
+        raise GuestFailure('status-transport-invalid')
+    matches = [peer for peer in evidence.peers if peer.ip == peer_ip]
+    if len(matches) > 1:
+        raise GuestFailure('status-transport-invalid')
+    if not matches or matches[0].status == 'Connecting':
+        return None
+    peer = matches[0]
+    if peer.status == 'Idle' and peer.connection_type == '-':
+        return 'Idle'
+    if peer.status == 'Connected' and peer.connection_type in ('P2P', 'Relayed'):
+        return peer.connection_type
+    raise GuestFailure('status-transport-invalid')
