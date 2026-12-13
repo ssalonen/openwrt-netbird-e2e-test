@@ -329,6 +329,66 @@ def test_ssh_subcategory_requires_four_matching_adjacent_records_and_terminal_fa
                     assert (marker.decode() + '\n' in output.getvalue()) == accepted
                     assert 'SYNTHETIC_SECRET' not in output.getvalue()
 
+def test_ssh_line_class_requires_five_matching_records_and_unknown_transition():
+    for phase in ('pre', 'post'):
+        prefix = (f'E2E-TRANSPORT-DIAG: {phase}-parser-rejected\n'
+                  f'E2E-PARSER-CATEGORY: {phase}-outside-section\n'
+                  f'E2E-OUTSIDE-SECTION: {phase}-ssh\n'
+                  f'E2E-SSH-REJECTION: {phase}-ssh-transition-unknown\n').encode()
+        fail = b'FAIL: status-transport-invalid\n'
+        for kind in ('public-label-missing-separator', 'other-colon-line', 'noncolon-line'):
+            marker = f'E2E-SSH-LINE-CLASS: {phase}-{kind}'.encode()
+            valid = prefix + marker + b'\n' + fail
+            for data, accepted in (
+                (valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                (valid.replace(marker, marker.replace(phase.encode(), b'post' if phase == 'pre' else b'pre')), False),
+                (valid.replace(marker, marker + b' SYNTHETIC_SECRET'), False),
+                (valid.replace(marker, marker + b'\r\r'), False),
+                (valid.replace(marker, marker + b'\x00'), False),
+                (valid.replace(marker, b'prefix' + marker), False),
+                (valid.replace(marker, b'E2E-SSH-LINE-CLASS: ' + phase.encode() + b'-private'), False),
+                (valid.replace(b'ssh-transition-unknown', b'ssh-entry-shape'), False),
+                (valid.replace(b'-ssh\n', b'-events\n'), False),
+                (valid.replace(b'-outside-section\n', b'-outside-field\n'), False),
+                (valid.replace(b'-parser-rejected\n', b'-target-missing\n'), False),
+                (valid.replace(marker + b'\n', marker + b'\nnoise\n'), False),
+                (b'FAIL: unknown\n' + valid, False),
+                (valid[:-1], False),
+            ):
+                with TemporaryDirectory() as tmp:
+                    log = Path(tmp) / 'log'
+                    log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
+                    evidence = SerialEvidence(log)
+                    assert evidence.ssh_line_class_record() == (marker.decode() if accepted else None)
+                    output = StringIO()
+                    with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                        await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+                    assert (marker.decode() + '\n' in output.getvalue()) == accepted
+                    assert 'SYNTHETIC_SECRET' not in output.getvalue()
+
+def test_ssh_line_class_guest_filter_and_host_emit_identical_safe_markers():
+    import subprocess
+    import sys
+    from host_runtime import ROOT
+    for phase in ('pre', 'post'):
+        for kind in ('public-label-missing-separator', 'other-colon-line', 'noncolon-line'):
+            data = (f'E2E-TRANSPORT-DIAG: {phase}-parser-rejected\n'
+                    f'E2E-PARSER-CATEGORY: {phase}-outside-section\n'
+                    f'E2E-OUTSIDE-SECTION: {phase}-ssh\n'
+                    f'E2E-SSH-REJECTION: {phase}-ssh-transition-unknown\n'
+                    f'E2E-SSH-LINE-CLASS: {phase}-{kind}\n'
+                    'FAIL: status-transport-invalid\n').encode()
+            with TemporaryDirectory() as tmp:
+                log = Path(tmp) / 'log'
+                log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
+                guest = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
+                                       capture_output=True, text=True, check=True)
+                output = StringIO()
+                with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                    await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
+                assert output.getvalue() == guest.stdout
+                assert 'SYNTHETIC_SECRET' not in guest.stdout + guest.stderr + output.getvalue()
+
 def test_outside_label_requires_exact_adjacent_matching_category_and_first_terminal_failure():
     pre = b'E2E-TRANSPORT-DIAG: pre-parser-rejected'
     category = b'E2E-PARSER-CATEGORY: pre-outside-field'

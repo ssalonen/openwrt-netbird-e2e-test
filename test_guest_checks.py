@@ -280,6 +280,34 @@ class GuestChecksTests(unittest.TestCase):
             GuestFailure('status-transport-invalid', ParserRejection.OUTSIDE_FIELD,
                          ssh_rejection=SSHRejection.ENTRY_SHAPE)
 
+    def test_unknown_ssh_transition_has_closed_line_class_without_accepting_it(self):
+        from guest_checks import SSHLineClass
+        base = full_detail_status('P2P')
+        for line, expected in (
+            ('Networks:' + SECRET, SSHLineClass.PUBLIC_LABEL_MISSING_SEPARATOR),
+            ('OS:' + SECRET, SSHLineClass.PUBLIC_LABEL_MISSING_SEPARATOR),
+            ('Unknown: ' + SECRET, SSHLineClass.OTHER_COLON_LINE),
+            ('run --token=' + SECRET, SSHLineClass.NONCOLON_LINE),
+        ):
+            for newline in ('\n', '\r\n'):
+                with self.subTest(expected=expected, newline=repr(newline)):
+                    invalid = base.replace('SSH Server: Disabled', 'SSH Server: Enabled\n' + line)
+                    with self.assertRaises(GuestFailure) as caught:
+                        target_state(invalid.replace('\n', newline), '100.99.1.3')
+                    self.assertEqual(caught.exception.ssh_rejection, SSHRejection.TRANSITION_UNKNOWN)
+                    self.assertEqual(caught.exception.ssh_line_class, expected)
+                    self.assertNotIn(SECRET, repr(caught.exception))
+        for suffix in ('\r\r\n', '\x00\n', ''):
+            invalid = base.split('SSH Server: Disabled')[0] + 'SSH Server: Enabled\nNetworks:' + SECRET + suffix
+            with self.assertRaises(GuestFailure) as caught:
+                target_state(invalid, '100.99.1.3')
+            self.assertIsNone(caught.exception.ssh_line_class)
+        with self.assertRaises(ValueError):
+            GuestFailure('status-transport-invalid', ParserRejection.OUTSIDE_SECTION,
+                         outside_section=OutsideSection.SSH,
+                         ssh_rejection=SSHRejection.ENTRY_SHAPE,
+                         ssh_line_class=SSHLineClass.NONCOLON_LINE)
+
     def test_upstream_full_detail_accepts_idle_and_connected_target(self):
         for kind in ('Idle', 'P2P', 'Relayed'):
             for newline in ('\n', '\r\n'):

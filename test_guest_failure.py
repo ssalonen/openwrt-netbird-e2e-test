@@ -105,6 +105,31 @@ class FailureFilterTests(unittest.TestCase):
                         result = self.run_filter(b'password=' + SECRET + b'\n' + data)
                         self.assertEqual(marker.decode() in result, expected)
 
+    def test_ssh_line_class_filter_requires_unknown_transition_and_first_failure(self):
+        for phase in ('pre', 'post'):
+            prefix = (f'E2E-TRANSPORT-DIAG: {phase}-parser-rejected\n'
+                      f'E2E-PARSER-CATEGORY: {phase}-outside-section\n'
+                      f'E2E-OUTSIDE-SECTION: {phase}-ssh\n'
+                      f'E2E-SSH-REJECTION: {phase}-ssh-transition-unknown\n').encode()
+            for kind in ('public-label-missing-separator', 'other-colon-line', 'noncolon-line'):
+                marker = f'E2E-SSH-LINE-CLASS: {phase}-{kind}'.encode()
+                valid = prefix + marker + b'\nFAIL: status-transport-invalid\n'
+                for data, accepted in (
+                    (valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                    (valid.replace(marker, marker + SECRET), False),
+                    (valid.replace(marker, marker + b'\r\r'), False),
+                    (valid.replace(marker, marker + b'\x00'), False),
+                    (valid.replace(marker, marker.replace(phase.encode(), b'post' if phase == 'pre' else b'pre')), False),
+                    (valid.replace(b'ssh-transition-unknown', b'ssh-entry-shape'), False),
+                    (valid.replace(marker + b'\n', marker + b'\nnoise\n'), False),
+                    (b'FAIL: unknown\n' + valid, False),
+                    (valid[:-1], False),
+                ):
+                    with self.subTest(phase=phase, kind=kind, data=data):
+                        result = self.run_filter(b'password=' + SECRET + b'\n' + data)
+                        self.assertEqual(marker.decode() in result, accepted)
+                        self.assertNotIn(SECRET.decode(), '\n'.join(result))
+
 
 if __name__ == '__main__':
     unittest.main()

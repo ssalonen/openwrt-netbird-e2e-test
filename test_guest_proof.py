@@ -365,9 +365,35 @@ class ProofTests(unittest.TestCase):
                                     f'E2E-OUTSIDE-SECTION: {phase}-ssh\n')
                         if shape is not None:
                             expected += f'E2E-SSH-REJECTION: {phase}-{shape}\n'
+                            if shape == 'ssh-transition-unknown':
+                                expected += f'E2E-SSH-LINE-CLASS: {phase}-other-colon-line\n'
                         self.assertEqual(output.getvalue(), expected)
                         self.assertNotIn(SECRET, output.getvalue())
                         self.assertEqual(runner.events, events)
+
+    def test_unknown_ssh_transition_emits_only_closed_phase_paired_class(self):
+        for line, kind in (('Networks:' + SECRET, 'public-label-missing-separator'),
+                           ('Profile:' + SECRET, 'public-label-missing-separator'),
+                           ('Private: ' + SECRET, 'other-colon-line'),
+                           ('command ' + SECRET, 'noncolon-line')):
+            invalid = full_detail_status('P2P').replace(
+                'SSH Server: Disabled', 'SSH Server: Enabled\n' + line)
+            for phase, statuses, events in (
+                ('pre', [invalid], ['status']),
+                ('post', [status(), invalid], ['status', ('fetch', PATH), 'status']),
+            ):
+                runner = Runner(statuses)
+                output = io.StringIO()
+                with contextlib.redirect_stderr(output):
+                    self.failure(lambda: self.prove(runner, attempts=1), 'status-transport-invalid')
+                self.assertEqual(output.getvalue(),
+                                 f'E2E-TRANSPORT-DIAG: {phase}-parser-rejected\n'
+                                 f'E2E-PARSER-CATEGORY: {phase}-outside-section\n'
+                                 f'E2E-OUTSIDE-SECTION: {phase}-ssh\n'
+                                 f'E2E-SSH-REJECTION: {phase}-ssh-transition-unknown\n'
+                                 f'E2E-SSH-LINE-CLASS: {phase}-{kind}\n')
+                self.assertEqual(runner.events, events)
+                self.assertNotIn(SECRET, output.getvalue())
 
     def test_idle_warmup_is_discarded_before_fresh_relay_proof(self):
         runner = Runner([upstream_idle(), status('Relayed'), status('Relayed')],

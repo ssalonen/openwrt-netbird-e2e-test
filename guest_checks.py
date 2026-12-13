@@ -37,6 +37,11 @@ class SSHRejection(str, Enum):
     CONTINUATION_SHAPE = 'ssh-continuation-shape'
     TRANSITION_UNKNOWN = 'ssh-transition-unknown'
 
+class SSHLineClass(str, Enum):
+    PUBLIC_LABEL_MISSING_SEPARATOR = 'public-label-missing-separator'
+    OTHER_COLON_LINE = 'other-colon-line'
+    NONCOLON_LINE = 'noncolon-line'
+
 
 class OutsideFieldLabel(str, Enum):
     OS = 'os'
@@ -85,6 +90,13 @@ def outside_field_label(line: str) -> OutsideFieldLabel:
         return OutsideFieldLabel.UNKNOWN
     return _OUTSIDE_LABELS.get(label, OutsideFieldLabel.UNKNOWN)
 
+def ssh_transition_line_class(line: str) -> SSHLineClass:
+    """Classify a rejected SSH boundary without retaining its label or value."""
+    label, colon, _ = line.partition(':')
+    if colon and label in _OUTSIDE_LABELS and not line.startswith(label + ': '):
+        return SSHLineClass.PUBLIC_LABEL_MISSING_SEPARATOR
+    return SSHLineClass.OTHER_COLON_LINE if colon else SSHLineClass.NONCOLON_LINE
+
 
 class GuestFailure(Exception):
     """Fixed, non-sensitive failure code for guest proof callers."""
@@ -95,7 +107,8 @@ class GuestFailure(Exception):
     def __init__(self, code, category: ParserRejection | None = None,
                  outside_label: OutsideFieldLabel | None = None,
                  outside_section: OutsideSection | None = None,
-                 ssh_rejection: SSHRejection | None = None):
+                 ssh_rejection: SSHRejection | None = None,
+                 ssh_line_class: SSHLineClass | None = None):
         if code not in self._CODES:
             raise ValueError('invalid-guest-failure-code')
         if category is not None and (code != 'status-transport-invalid' or not isinstance(category, ParserRejection)):
@@ -110,11 +123,15 @@ class GuestFailure(Exception):
                                           or outside_section is not OutsideSection.SSH
                                           or not isinstance(ssh_rejection, SSHRejection)):
             raise ValueError('invalid-ssh-rejection')
+        if ssh_line_class is not None and (ssh_rejection is not SSHRejection.TRANSITION_UNKNOWN
+                                           or not isinstance(ssh_line_class, SSHLineClass)):
+            raise ValueError('invalid-ssh-line-class')
         self.code = code
         self.category = category
         self.outside_label = outside_label
         self.outside_section = outside_section
         self.ssh_rejection = ssh_rejection
+        self.ssh_line_class = ssh_line_class
         super().__init__(code)
 
 
@@ -236,10 +253,11 @@ def target_state(status: str, peer_ip: str) -> str | None:
         raise GuestFailure('status-transport-invalid')
     def reject(category: ParserRejection, line: str | None = None,
                boundary: OutsideSection | None = None,
-               ssh_rejection: SSHRejection | None = None):
+               ssh_rejection: SSHRejection | None = None,
+               ssh_line_class: SSHLineClass | None = None):
         raise GuestFailure('status-transport-invalid', category,
                            outside_field_label(line) if category is ParserRejection.OUTSIDE_FIELD and line is not None else None,
-                           boundary, ssh_rejection)
+                           boundary, ssh_rejection, ssh_line_class)
 
     management = signal = False
     peers = False
@@ -351,7 +369,7 @@ def target_state(status: str, peer_ip: str) -> str | None:
                                  SSHRejection.CONTINUATION_SHAPE if line.startswith('    ') else
                                  None if line[0].isspace() else SSHRejection.TRANSITION_UNKNOWN)
                 reject(category, line, boundary if category is ParserRejection.OUTSIDE_SECTION else None,
-                       ssh_shape)
+                       ssh_shape, ssh_transition_line_class(line) if ssh_shape is SSHRejection.TRANSITION_UNKNOWN else None)
             if line.startswith('Relays: '):
                 section = 'relays'
             elif line.startswith('Nameservers: '):
