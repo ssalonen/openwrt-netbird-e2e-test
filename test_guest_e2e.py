@@ -35,8 +35,7 @@ class Runner:
         self.payload = {'/p2p-nonce':'one', '/relay-nonce':'two', '/upgrade-p2p-nonce':'three',
                         '/upgrade-relay-nonce':'four', '/server-p2p-nonce':'five', '/server-relay-nonce':'six'}
     def status(self):
-        self.events.append('status')
-        return STATUS.format(kind=self.kind, version=self.version).replace('100.64.0.1', self.ip)
+        return self.status_json()
     def status_json(self):
         self.events.append('status-json')
         return json.dumps({'cliVersion': self.version, 'daemonVersion': self.version,
@@ -108,6 +107,14 @@ class GuestScenarioTests(unittest.TestCase):
         self.assertLess(self.runner.events.index('fetch:/p2p-nonce'), self.runner.events.index('wait:continue-upgrade'))
         self.assertNotIn('apk add', ' '.join(self.runner.events))
         self.assertTrue((self.config.disk / 'state.snapshot').exists())
+    def test_baseline_rejects_non_overlay_root_ip_before_marker_or_checkpoint(self):
+        self.runner.ip = '192.0.2.9'
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(GuestFailure) as caught:
+            run_version_upgrade_guest(self.config, self.runner)
+        self.assertEqual(caught.exception.code, 'state-invalid')
+        self.assertNotIn('E2E-BASELINE-IP:', output.getvalue())
+        self.assertNotIn('UPGRADE-BASELINE-READY', output.getvalue())
     def test_reboot_resumes_verified_snapshot_and_final_version_measured_after_relay(self):
         (self.root / 'version-upgrade').touch()
         (self.root / 'upgrade-netbird.apk').write_bytes(b'apk')
@@ -213,29 +220,46 @@ class GuestScenarioTests(unittest.TestCase):
         self.assertLess(self.runner.events.index('fetch:/p2p-nonce'), self.runner.events.index('fetch:/relay-nonce'))
         self.assertNotIn('apk add', ' '.join(self.runner.events))
 
-    def test_fresh_cli_emits_only_fixed_ssh_shape_and_terminal_failure(self):
+    def test_fresh_cli_emits_only_fixed_json_failure_and_no_secret(self):
         (self.root / 'version-upgrade').unlink()
         (self.root / 'upgrade-netbird.apk').unlink()
         for name in ('baseline-version', 'baseline-release', 'candidate-version', 'candidate-release'):
             (self.root / name).unlink()
-        class InvalidSSH(Runner):
-            def status(self):
-                return (super().status() + 'SSH Server: Enabled\n'
-                        '  [[2001:db8::1]:22] SYNTHETIC_SECRET_DO_NOT_LOG\n')
-        runner = InvalidSSH(self.root)
+        class InvalidJSON(Runner):
+            def status_json(self):
+                measured = json.loads(super().status_json())
+                if self.events.count('status-json') > 1:
+                    measured['peers']['details'][0]['connectionType'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+                return json.dumps(measured).encode()
+        runner = InvalidJSON(self.root)
         output = io.StringIO()
         with contextlib.redirect_stderr(output):
             code = main(self.root, runner, disk=self.root / 'disk',
                         state=runner.state, certs=self.root / 'certs')
         self.assertNotEqual(code, 0)
-        self.assertEqual(output.getvalue().splitlines()[-5:], [
+        self.assertEqual(output.getvalue().splitlines()[-2:], [
             'E2E-TRANSPORT-DIAG: pre-parser-rejected',
-            'E2E-PARSER-CATEGORY: pre-outside-section',
-            'E2E-OUTSIDE-SECTION: pre-ssh',
-            'E2E-SSH-REJECTION: pre-ssh-entry-shape',
             'FAIL: status-transport-invalid',
         ])
         self.assertNotIn('SYNTHETIC_SECRET_DO_NOT_LOG', output.getvalue())
+        self.assertNotIn('fetch:/p2p-nonce', runner.events)
+    def test_fresh_checkpoint_cannot_substitute_for_nonce_boundary_version(self):
+        (self.root / 'version-upgrade').unlink()
+        (self.root / 'upgrade-netbird.apk').unlink()
+        class Flip(Runner):
+            def status_json(self):
+                document = json.loads(super().status_json())
+                if self.events.count('status-json') > 1:
+                    document['daemonVersion'] = '0.84.0'
+                return json.dumps(document).encode()
+        runner = Flip(self.root)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            code = main(self.root, runner, disk=self.root / 'disk',
+                        state=runner.state, certs=self.root / 'certs')
+        self.assertEqual(code, 1)
+        self.assertIn('FAIL: status-transport-invalid', output.getvalue())
+        self.assertNotIn('P2P-OVERLAY-PASS', output.getvalue())
         self.assertNotIn('fetch:/p2p-nonce', runner.events)
 
     def test_conffile_share_routes_through_cli_preserving_sentinels(self):
@@ -275,7 +299,7 @@ class GuestScenarioTests(unittest.TestCase):
         self.assertNotIn('secret-token', output.getvalue())
 
 class StatusJsonAcquisitionTests(unittest.TestCase):
-    def run_child(self, script):
+    def run_child(self, script, *, active=False):
         real = subprocess.Popen
         seen = []
         def spawn(argv, **kwargs):
@@ -286,12 +310,15 @@ class StatusJsonAcquisitionTests(unittest.TestCase):
                          stderr=kwargs['stderr'])
             seen.append(child)
             return child
-        with patch('guest_e2e.subprocess.Popen', side_effect=spawn):
-            try: result = SystemRunner(None).status_json()
+        captured_out, captured_err = io.StringIO(), io.StringIO()
+        with patch('guest_e2e.subprocess.Popen', side_effect=spawn), \
+                contextlib.redirect_stdout(captured_out), contextlib.redirect_stderr(captured_err):
+            try: result = SystemRunner(None).status() if active else SystemRunner(None).status_json()
             except GuestFailure as exc:
                 self.assertEqual(str(exc), 'status-transport-invalid')
                 self.assertIsNone(exc.__context__)
                 result = None
+        self.assertNotIn('SYNTHETIC_SECRET', captured_out.getvalue() + captured_err.getvalue())
         self.assertEqual(len(seen), 1)
         self.assertIsNotNone(seen[0].returncode, 'child must be reaped')
         return result
@@ -299,6 +326,9 @@ class StatusJsonAcquisitionTests(unittest.TestCase):
     def test_exact_limit_is_returned_without_decoding_or_stderr(self):
         result = self.run_child("import os; os.write(2,b'SYNTHETIC_SECRET'); os.write(1,b'\\xff'*(256*1024))")
         self.assertEqual(result, b'\xff' * (256 * 1024))
+    def test_active_status_uses_only_json_process_and_never_emits_child_secret(self):
+        result = self.run_child("import os; os.write(2,b'SYNTHETIC_SECRET'); os.write(1,b'{}')", active=True)
+        self.assertEqual(result, b'{}')
 
     def test_one_byte_over_limit_fails_and_reaps(self):
         self.assertIsNone(self.run_child("import os; os.write(1,b'SYNTHETIC_SECRET'+b'x'*(256*1024)); import time; time.sleep(20)"))
@@ -353,8 +383,7 @@ class StatusProjectionTests(unittest.TestCase):
                 (root / name).write_text(value)
             class Distinct(Runner):
                 def status(self):
-                    self.events.append('legacy-status')
-                    return STATUS.format(kind=self.kind, version='9.9.9')
+                    return self.status_json()
             runner = Distinct(root)
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
@@ -362,6 +391,6 @@ class StatusProjectionTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn('E2E-GUEST-VERSION: 0.82.0', output.getvalue())
             self.assertEqual(runner.events[-1], 'status-json')
-            self.assertIn('legacy-status', runner.events)  # Interim proof until Task 3.
+            self.assertNotIn('legacy-status', runner.events)
 
 if __name__ == '__main__': unittest.main()

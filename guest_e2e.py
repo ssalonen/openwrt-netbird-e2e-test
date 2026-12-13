@@ -74,12 +74,7 @@ class SystemRunner:
         except (OSError, subprocess.SubprocessError):
             raise GuestFailure('payload-invalid') from None
     def status(self):
-        try:
-            return subprocess.run(('netbird', 'status', '-d'), stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, check=True, timeout=8,
-                                  encoding='utf-8').stdout
-        except (OSError, UnicodeError, subprocess.SubprocessError):
-            raise GuestFailure('status-versions-invalid') from None
+        return self.status_json()
     def status_json(self):
         """Read private status bytes with an absolute deadline and hard byte cap."""
         child = None
@@ -215,9 +210,10 @@ def _ip(config, runner, expected=None):
     return found
 
 
-def _proof(config, runner, name, kind):
+def _proof(config, runner, name, kind, expected_version):
     prove_nonce(runner, peer_ip=config.peer_ip, path='/' + name,
-                expected=config.nonces[name], transport=kind, attempts=30)
+                expected=config.nonces[name], transport=kind,
+                expected_version=expected_version, attempts=30)
     print('Connection type: ' + kind.value, flush=True)
 
 
@@ -235,11 +231,11 @@ def run_fresh(config, runner):
     _enroll(config, runner)
     expected = _installed_version(runner)
     _versions(runner, expected)
-    _proof(config, runner, 'p2p-nonce', Transport.P2P)
+    _proof(config, runner, 'p2p-nonce', Transport.P2P, expected)
     print('P2P-OVERLAY-PASS', flush=True)
     print('RELAY-STOP-BEGIN', flush=True)
     _relay(config, runner)
-    _proof(config, runner, 'relay-nonce', Transport.Relayed)
+    _proof(config, runner, 'relay-nonce', Transport.Relayed, expected)
     print('E2E-GUEST-VERSION: ' + _final_version(runner, expected), flush=True)
     print('RELAY-OVERLAY-PASS', flush=True)
 
@@ -260,11 +256,11 @@ def run_conffile_upgrade(config, runner):
     _enroll(config, runner)
     expected = _installed_version(runner)
     _versions(runner, expected)
-    _proof(config, runner, 'p2p-nonce', Transport.P2P)
+    _proof(config, runner, 'p2p-nonce', Transport.P2P, expected)
     print('P2P-OVERLAY-PASS', flush=True)
     print('RELAY-STOP-BEGIN', flush=True)
     _relay(config, runner)
-    _proof(config, runner, 'relay-nonce', Transport.Relayed)
+    _proof(config, runner, 'relay-nonce', Transport.Relayed, expected)
     print('E2E-GUEST-VERSION: ' + _final_version(runner, expected), flush=True)
     print('RELAY-OVERLAY-PASS', flush=True)
 
@@ -332,13 +328,15 @@ def run_version_upgrade_guest(config, runner):
         snapshot = StateSnapshot.capture(config.state)
         snapshot.save(config.disk / 'state.snapshot')
         ip = _ip(config, runner)
+        if not _IP.fullmatch(ip):
+            raise GuestFailure('state-invalid')
         (config.disk / 'ip').write_text(ip + '\n')
         (config.disk / 'ip').chmod(0o600)
         _phase(config, 'baseline ' + _identity(config, runner))
         print('E2E-BASELINE-VERSION: ' + config.baseline_version, flush=True)
         print('E2E-BASELINE-IP: ' + ip, flush=True)
         print('UPGRADE-STAGE: baseline-p2p', flush=True)
-        _proof(config, runner, 'p2p-nonce', Transport.P2P)
+        _proof(config, runner, 'p2p-nonce', Transport.P2P, config.baseline_version)
         print('UPGRADE-BASELINE-P2P-PASS', flush=True)
         print('UPGRADE-BASELINE-READY', flush=True)
         phase = 'baseline'
@@ -367,7 +365,7 @@ def run_version_upgrade_guest(config, runner):
         _versions(runner, config.candidate_version)
         _ip(config, runner, ip)
         print('UPGRADE-KEYLESS-PASS', flush=True)
-        _proof(config, runner, 'upgrade-p2p-nonce', Transport.P2P)
+        _proof(config, runner, 'upgrade-p2p-nonce', Transport.P2P, config.candidate_version)
         snapshot.verify(config.state, migrated=True)
         print('UPGRADE-P2P-PASS', flush=True)
         print('P2P-OVERLAY-PASS', flush=True)
@@ -384,7 +382,7 @@ def run_version_upgrade_guest(config, runner):
         _ip(config, runner, ip)
         print('UPGRADE-REBOOT-PASS', flush=True)
         _relay(config, runner)
-        _proof(config, runner, 'upgrade-relay-nonce', Transport.Relayed)
+        _proof(config, runner, 'upgrade-relay-nonce', Transport.Relayed, config.candidate_version)
         _ip(config, runner, ip)
         snapshot.verify(config.state, migrated=True)
         _versions(runner, config.candidate_version)
@@ -399,12 +397,12 @@ def run_version_upgrade_guest(config, runner):
     runner.command('netbird','up','--management-url',config.management_url)
     _ip(config, runner, ip)
     snapshot.verify(config.state, migrated=True)
-    _proof(config, runner, 'server-p2p-nonce', Transport.P2P)
+    _proof(config, runner, 'server-p2p-nonce', Transport.P2P, config.candidate_version)
     _ip(config, runner, ip)
     snapshot.verify(config.state, migrated=True)
     print('UPGRADE-SERVER-P2P-PASS', flush=True)
     _relay(config, runner)
-    _proof(config, runner, 'server-relay-nonce', Transport.Relayed)
+    _proof(config, runner, 'server-relay-nonce', Transport.Relayed, config.candidate_version)
     _ip(config, runner, ip)
     snapshot.verify(config.state, migrated=True)
     print('UPGRADE-SERVER-RELAY-PASS', flush=True)
