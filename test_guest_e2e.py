@@ -4,10 +4,13 @@ import io
 import json
 import tempfile
 import unittest
+import subprocess
+import sys
+from unittest.mock import patch
 from pathlib import Path
 
 from guest_checks import GuestFailure
-from guest_e2e import GuestConfig, run_version_upgrade_guest, main
+from guest_e2e import GuestConfig, SystemRunner, _versions, _ip, run_version_upgrade_guest, main
 
 STATUS = ('Management: Connected\nSignal: Connected\nPeers detail:\n  peer.example:\n'
           '    NetBird IP: 100.64.0.2\n    Status: Connected\n    Connection type: {kind}\n'
@@ -34,6 +37,15 @@ class Runner:
     def status(self):
         self.events.append('status')
         return STATUS.format(kind=self.kind, version=self.version).replace('100.64.0.1', self.ip)
+    def status_json(self):
+        self.events.append('status-json')
+        return json.dumps({'cliVersion': self.version, 'daemonVersion': self.version,
+            'daemonStatus': 'Connected', 'management': {'connected': True},
+            'signal': {'connected': True}, 'netbirdIp': self.ip + '/16',
+            'peers': {'total': 1, 'connected': 1, 'details': [{
+                'netbirdIp': '100.64.0.2', 'status': 'Connected',
+                'connectionType': self.kind, 'publicKey': 'peer-public-key',
+                'fqdn': 'peer.example'}]}}).encode()
     def fetch(self, path):
         self.events.append('fetch:' + path)
         return self.payload.get(path, '')
@@ -161,9 +173,10 @@ class GuestScenarioTests(unittest.TestCase):
 
     def test_stale_candidate_daemon_never_reaches_reboot(self):
         class Stale(Runner):
-            def status(self):
-                measured = super().status()
-                return measured.replace('0.84.0', '0.82.0')
+            def status_json(self):
+                measured = json.loads(super().status_json())
+                measured['daemonVersion'] = '0.82.0'
+                return json.dumps(measured).encode()
         stale = Stale(self.root)
         with self.assertRaises(GuestFailure): run_version_upgrade_guest(self.config, stale)
         stale.waits.add('continue-upgrade')
@@ -260,5 +273,95 @@ class GuestScenarioTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertTrue(output.getvalue().startswith('FAIL: '))
         self.assertNotIn('secret-token', output.getvalue())
+
+class StatusJsonAcquisitionTests(unittest.TestCase):
+    def run_child(self, script):
+        real = subprocess.Popen
+        seen = []
+        def spawn(argv, **kwargs):
+            self.assertEqual(argv, ('netbird', 'status', '--json'))
+            self.assertEqual(kwargs['stderr'], subprocess.DEVNULL)
+            self.assertEqual(kwargs['stdout'], subprocess.PIPE)
+            child = real((sys.executable, '-c', script), stdout=kwargs['stdout'],
+                         stderr=kwargs['stderr'])
+            seen.append(child)
+            return child
+        with patch('guest_e2e.subprocess.Popen', side_effect=spawn):
+            try: result = SystemRunner(None).status_json()
+            except GuestFailure as exc:
+                self.assertEqual(str(exc), 'status-transport-invalid')
+                self.assertIsNone(exc.__context__)
+                result = None
+        self.assertEqual(len(seen), 1)
+        self.assertIsNotNone(seen[0].returncode, 'child must be reaped')
+        return result
+
+    def test_exact_limit_is_returned_without_decoding_or_stderr(self):
+        result = self.run_child("import os; os.write(2,b'SYNTHETIC_SECRET'); os.write(1,b'\\xff'*(256*1024))")
+        self.assertEqual(result, b'\xff' * (256 * 1024))
+
+    def test_one_byte_over_limit_fails_and_reaps(self):
+        self.assertIsNone(self.run_child("import os; os.write(1,b'SYNTHETIC_SECRET'+b'x'*(256*1024)); import time; time.sleep(20)"))
+
+    def test_timeout_and_empty_and_nonzero_fail_without_leak(self):
+        for script in ("import os,time; os.write(1,b'SYNTHETIC_SECRET'); time.sleep(20)",
+                       "pass", "import os; os.write(1,b'SYNTHETIC_SECRET'); os.write(2,b'SYNTHETIC_SECRET'); raise SystemExit(4)"):
+            with self.subTest(script=script):
+                self.assertIsNone(self.run_child(script))
+
+class StatusProjectionTests(unittest.TestCase):
+    def test_versions_and_root_ip_read_json_not_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            config = type('Config', (), {})()
+            self.assertEqual(_versions(runner, '0.82.0'), '0.82.0')
+            self.assertEqual(_ip(config, runner, '100.64.0.1'), '100.64.0.1')
+            self.assertNotIn('status', runner.events)
+            runner.ip = '100.64.0.9'
+            with self.assertRaises(GuestFailure) as caught: _ip(config, runner, '100.64.0.1')
+            self.assertEqual(caught.exception.code, 'state-invalid')
+
+    def test_mismatched_cli_version_cannot_pass_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            class Mismatch(Runner):
+                def status_json(self):
+                    data = json.loads(super().status_json())
+                    data['cliVersion'] = '0.84.0'
+                    return json.dumps(data).encode()
+            runner = Mismatch(Path(directory))
+            with self.assertRaises(GuestFailure) as caught: _versions(runner, '0.82.0')
+            self.assertEqual(caught.exception.code, 'status-versions-invalid')
+
+    def test_invalid_json_does_not_retry_ambiguous_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            class Malformed(Runner):
+                def status_json(self):
+                    self.events.append('status-json')
+                    return b'{"private":"SYNTHETIC_SECRET",'
+                def sleep(self, seconds): self.events.append('retry')
+            runner = Malformed(Path(directory))
+            with self.assertRaises(GuestFailure) as caught: _versions(runner, '0.82.0')
+            self.assertEqual(caught.exception.code, 'status-versions-invalid')
+            self.assertEqual(runner.events, ['status-json'])
+
+    def test_final_version_marker_uses_json_not_legacy_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, value in {'management-url': 'https://example.org', 'peer-ip': '100.64.0.2',
+                    'payload-port': '8080', 'setup-key': 'secret-token', 'p2p-nonce': 'one',
+                    'relay-nonce': 'two'}.items():
+                (root / name).write_text(value)
+            class Distinct(Runner):
+                def status(self):
+                    self.events.append('legacy-status')
+                    return STATUS.format(kind=self.kind, version='9.9.9')
+            runner = Distinct(root)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = main(root, runner, state=runner.state, disk=root / 'disk', certs=root / 'certs')
+            self.assertEqual(code, 0)
+            self.assertIn('E2E-GUEST-VERSION: 0.82.0', output.getvalue())
+            self.assertEqual(runner.events[-1], 'status-json')
+            self.assertIn('legacy-status', runner.events)  # Interim proof until Task 3.
 
 if __name__ == '__main__': unittest.main()

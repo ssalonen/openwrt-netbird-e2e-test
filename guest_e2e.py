@@ -8,7 +8,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from guest_checks import GuestFailure, StateSnapshot, installed_package, parse_versions
+from guest_checks import GuestFailure, StateSnapshot, installed_package
+from guest_status_json import decode_status_json
 from guest_proof import Transport, prove_nonce
 
 _VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
@@ -79,6 +80,43 @@ class SystemRunner:
                                   encoding='utf-8').stdout
         except (OSError, UnicodeError, subprocess.SubprocessError):
             raise GuestFailure('status-versions-invalid') from None
+    def status_json(self):
+        """Read private status bytes with an absolute deadline and hard byte cap."""
+        child = None
+        data = bytearray()
+        good = False
+        try:
+            child = subprocess.Popen(('netbird', 'status', '--json'), stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL)
+            os.set_blocking(child.stdout.fileno(), False)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                try:
+                    chunk = os.read(child.stdout.fileno(), min(65536, 256 * 1024 + 1 - len(data)))
+                except BlockingIOError:
+                    time.sleep(0.01)
+                    continue
+                if not chunk:
+                    good = bool(data) and child.wait(timeout=max(0.001, deadline - time.monotonic())) == 0
+                    break
+                data.extend(chunk)
+                if len(data) > 256 * 1024:
+                    break
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        finally:
+            if child is not None:
+                try:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait()
+                except (OSError, subprocess.SubprocessError):
+                    good = False
+                if child.stdout is not None:
+                    child.stdout.close()
+        if not good:
+            raise GuestFailure('status-transport-invalid')
+        return bytes(data)
     def fetch(self, path):
         try:
             result = subprocess.run(('timeout', '8', 'wget', '-T', '5', '-qO-',
@@ -149,19 +187,32 @@ def _package(config, runner, version, release):
 
 def _versions(runner, expected):
     for _ in range(20):
-        try: pair = parse_versions(runner.status())
-        except GuestFailure: pair = None
-        if pair == (expected, expected): return expected
+        try: status = decode_status_json(runner.status_json())
+        except GuestFailure: raise GuestFailure('status-versions-invalid') from None
+        if (status.daemon_version, status.cli_version) == (expected, expected): return expected
         runner.sleep(1)
     raise GuestFailure('status-versions-invalid')
 
 
+def _final_version(runner, expected):
+    status = decode_status_json(runner.status_json())
+    if (status.daemon_version, status.cli_version) != (expected, expected):
+        raise GuestFailure('status-versions-invalid')
+    return status.daemon_version
+
+
+def _installed_version(runner):
+    try: version, _release = installed_package(runner.installed(), 'netbird')
+    except GuestFailure: raise GuestFailure('package-invalid') from None
+    return version
+
+
 def _ip(config, runner, expected=None):
-    status = runner.status()
-    found = re.findall(r'(?m)^NetBird IP: (100\.[0-9]+\.[0-9]+\.[0-9]+)(?:/[0-9]+)?\r?$', status)
-    if len(found) != 1 or (expected is not None and found[0] != expected):
+    try: found = decode_status_json(runner.status_json()).own_ip
+    except GuestFailure: raise GuestFailure('state-invalid') from None
+    if expected is not None and found != expected:
         raise GuestFailure('state-invalid')
-    return found[0]
+    return found
 
 
 def _proof(config, runner, name, kind):
@@ -182,12 +233,14 @@ def _relay(config, runner): runner.force_relay(config.management_url)
 def run_fresh(config, runner):
     runner.configure_network()
     _enroll(config, runner)
+    expected = _installed_version(runner)
+    _versions(runner, expected)
     _proof(config, runner, 'p2p-nonce', Transport.P2P)
     print('P2P-OVERLAY-PASS', flush=True)
     print('RELAY-STOP-BEGIN', flush=True)
     _relay(config, runner)
     _proof(config, runner, 'relay-nonce', Transport.Relayed)
-    print('E2E-GUEST-VERSION: ' + parse_versions(runner.status())[0], flush=True)
+    print('E2E-GUEST-VERSION: ' + _final_version(runner, expected), flush=True)
     print('RELAY-OVERLAY-PASS', flush=True)
 
 
@@ -205,12 +258,14 @@ def run_conffile_upgrade(config, runner):
         raise GuestFailure('state-invalid')
     print('CONFFILE-UPGRADE-PASS', flush=True)
     _enroll(config, runner)
+    expected = _installed_version(runner)
+    _versions(runner, expected)
     _proof(config, runner, 'p2p-nonce', Transport.P2P)
     print('P2P-OVERLAY-PASS', flush=True)
     print('RELAY-STOP-BEGIN', flush=True)
     _relay(config, runner)
     _proof(config, runner, 'relay-nonce', Transport.Relayed)
-    print('E2E-GUEST-VERSION: ' + parse_versions(runner.status())[0], flush=True)
+    print('E2E-GUEST-VERSION: ' + _final_version(runner, expected), flush=True)
     print('RELAY-OVERLAY-PASS', flush=True)
 
 
@@ -333,7 +388,7 @@ def run_version_upgrade_guest(config, runner):
         _ip(config, runner, ip)
         snapshot.verify(config.state, migrated=True)
         _versions(runner, config.candidate_version)
-        print('E2E-CLIENT-VERSION: ' + parse_versions(runner.status())[0], flush=True)
+        print('E2E-CLIENT-VERSION: ' + _final_version(runner, config.candidate_version), flush=True)
         print('UPGRADE-RELAY-PASS', flush=True)
         print('UPGRADE-CLIENT-PHASE-READY', flush=True)
         _phase(config, 'server ' + _identity(config, runner))
@@ -353,10 +408,7 @@ def run_version_upgrade_guest(config, runner):
     _ip(config, runner, ip)
     snapshot.verify(config.state, migrated=True)
     print('UPGRADE-SERVER-RELAY-PASS', flush=True)
-    measured = parse_versions(runner.status())
-    if measured != (config.candidate_version, config.candidate_version):
-        raise GuestFailure('status-versions-invalid')
-    print('E2E-GUEST-VERSION: ' + measured[0], flush=True)
+    print('E2E-GUEST-VERSION: ' + _final_version(runner, config.candidate_version), flush=True)
     print('VERSION-UPGRADE-PASS', flush=True)
     print('RELAY-OVERLAY-PASS', flush=True)
 
