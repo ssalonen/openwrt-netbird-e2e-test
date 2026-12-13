@@ -17,6 +17,7 @@ from guest_checks import (
     ParserRejection,
     OutsideFieldLabel,
     OutsideSection,
+    SSHRejection,
     outside_field_label,
 )
 
@@ -239,6 +240,42 @@ class GuestChecksTests(unittest.TestCase):
                                                   'SSH Server: Enabled\n' + line), '100.99.1.3')
                 self.assertEqual(caught.exception.category, ParserRejection.OUTSIDE_SECTION)
                 self.assertEqual(caught.exception.outside_section, OutsideSection.SSH)
+
+    def test_ssh_rejection_shape_is_closed_and_never_accepts_malformed_lines(self):
+        base = full_detail_status('P2P')
+        valid = base.replace('SSH Server: Disabled',
+                             'SSH Server: Enabled (1 active session)\n'
+                             '  [user@192.0.2.1:22] session-id\n'
+                             '    Opened: now')
+        for newline in ('\n', '\r\n'):
+            self.assertEqual(target_state(valid.replace('\n', newline), '100.99.1.3'), 'P2P')
+        cases = (
+            ('  [[2001:db8::1]:22] session-id', 'ssh-entry-shape'),
+            ('  [' + SECRET + ' malformed', 'ssh-entry-shape'),
+            ('    ' + SECRET + ' continuation', 'ssh-continuation-shape'),
+            ('Networks' + SECRET, 'ssh-transition-unknown'),
+            ('Unknown: ' + SECRET, 'ssh-transition-unknown'),
+        )
+        for line, expected in cases:
+            for newline in ('\n', '\r\n'):
+                with self.subTest(line=line, newline=repr(newline)):
+                    sample = base.replace('SSH Server: Disabled', 'SSH Server: Enabled\n' + line)
+                    with self.assertRaises(GuestFailure) as caught:
+                        target_state(sample.replace('\n', newline), '100.99.1.3')
+                    error = caught.exception
+                    self.assertEqual(error.code, 'status-transport-invalid')
+                    self.assertEqual(error.category, ParserRejection.OUTSIDE_SECTION)
+                    self.assertEqual(error.outside_section, OutsideSection.SSH)
+                    self.assertIsNotNone(error.ssh_rejection)
+                    self.assertEqual(error.ssh_rejection, SSHRejection(expected))
+                    self.assertNotIn(SECRET, repr(error))
+        from typing import cast
+        with self.assertRaises(ValueError):
+            GuestFailure('status-transport-invalid', ParserRejection.OUTSIDE_SECTION,
+                         outside_section=OutsideSection.SSH, ssh_rejection=cast(SSHRejection, SECRET))
+        with self.assertRaises(ValueError):
+            GuestFailure('status-transport-invalid', ParserRejection.OUTSIDE_FIELD,
+                         ssh_rejection=SSHRejection.ENTRY_SHAPE)
 
     def test_upstream_full_detail_accepts_idle_and_connected_target(self):
         for kind in ('Idle', 'P2P', 'Relayed'):

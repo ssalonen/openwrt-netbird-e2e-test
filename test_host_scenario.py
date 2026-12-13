@@ -296,6 +296,39 @@ def test_outside_section_requires_exact_adjacent_matching_category_and_first_fai
                                      'E2E-OUTSIDE-SECTION: post-events\n'
                                      'FAIL: status-transport-invalid\n')
 
+def test_ssh_subcategory_requires_four_matching_adjacent_records_and_terminal_failure():
+    for phase in ('pre', 'post'):
+        diag = f'E2E-TRANSPORT-DIAG: {phase}-parser-rejected'.encode()
+        category = f'E2E-PARSER-CATEGORY: {phase}-outside-section'.encode()
+        section = f'E2E-OUTSIDE-SECTION: {phase}-ssh'.encode()
+        for shape in ('ssh-entry-shape', 'ssh-continuation-shape', 'ssh-transition-unknown'):
+            marker = f'E2E-SSH-REJECTION: {phase}-{shape}'.encode()
+            fail = b'FAIL: status-transport-invalid'
+            valid = b'\n'.join((diag, category, section, marker, fail)) + b'\n'
+            for data, accepted in (
+                (valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                (valid.replace(marker, marker.replace(phase.encode(), b'post' if phase == 'pre' else b'pre')), False),
+                (valid.replace(section, b'E2E-OUTSIDE-SECTION: ' + phase.encode() + b'-events'), False),
+                (valid.replace(category, b'E2E-PARSER-CATEGORY: ' + phase.encode() + b'-outside-field'), False),
+                (valid.replace(diag, b'E2E-TRANSPORT-DIAG: pre-target-missing'), False),
+                (valid.replace(marker, marker + b' SYNTHETIC_SECRET'), False),
+                (valid.replace(marker, marker + b'\r\r'), False),
+                (valid.replace(marker, b'SYNTHETIC_SECRET ' + marker), False),
+                (valid.replace(marker + b'\n', marker + b'\nnoise\n'), False),
+                (b'FAIL: package-invalid\n' + valid, False),
+                (valid[:-1], False),
+            ):
+                with TemporaryDirectory() as tmp:
+                    log = Path(tmp) / 'log'
+                    log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
+                    evidence = SerialEvidence(log)
+                    assert evidence.ssh_rejection_record() == (marker.decode() if accepted else None)
+                    output = StringIO()
+                    with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                        await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+                    assert (marker.decode() + '\n' in output.getvalue()) == accepted
+                    assert 'SYNTHETIC_SECRET' not in output.getvalue()
+
 def test_outside_label_requires_exact_adjacent_matching_category_and_first_terminal_failure():
     pre = b'E2E-TRANSPORT-DIAG: pre-parser-rejected'
     category = b'E2E-PARSER-CATEGORY: pre-outside-field'

@@ -32,6 +32,12 @@ class OutsideSection(str, Enum):
     UNKNOWN = 'unknown'
 
 
+class SSHRejection(str, Enum):
+    ENTRY_SHAPE = 'ssh-entry-shape'
+    CONTINUATION_SHAPE = 'ssh-continuation-shape'
+    TRANSITION_UNKNOWN = 'ssh-transition-unknown'
+
+
 class OutsideFieldLabel(str, Enum):
     OS = 'os'
     DAEMON_VERSION = 'daemon-version'
@@ -88,7 +94,8 @@ class GuestFailure(Exception):
 
     def __init__(self, code, category: ParserRejection | None = None,
                  outside_label: OutsideFieldLabel | None = None,
-                 outside_section: OutsideSection | None = None):
+                 outside_section: OutsideSection | None = None,
+                 ssh_rejection: SSHRejection | None = None):
         if code not in self._CODES:
             raise ValueError('invalid-guest-failure-code')
         if category is not None and (code != 'status-transport-invalid' or not isinstance(category, ParserRejection)):
@@ -99,10 +106,15 @@ class GuestFailure(Exception):
         if outside_section is not None and (category is not ParserRejection.OUTSIDE_SECTION
                                             or not isinstance(outside_section, OutsideSection)):
             raise ValueError('invalid-outside-section')
+        if ssh_rejection is not None and (category is not ParserRejection.OUTSIDE_SECTION
+                                          or outside_section is not OutsideSection.SSH
+                                          or not isinstance(ssh_rejection, SSHRejection)):
+            raise ValueError('invalid-ssh-rejection')
         self.code = code
         self.category = category
         self.outside_label = outside_label
         self.outside_section = outside_section
+        self.ssh_rejection = ssh_rejection
         super().__init__(code)
 
 
@@ -223,10 +235,11 @@ def target_state(status: str, peer_ip: str) -> str | None:
     if not re.fullmatch(r'100\.[0-9]+\.[0-9]+\.[0-9]+', peer_ip):
         raise GuestFailure('status-transport-invalid')
     def reject(category: ParserRejection, line: str | None = None,
-               boundary: OutsideSection | None = None):
+               boundary: OutsideSection | None = None,
+               ssh_rejection: SSHRejection | None = None):
         raise GuestFailure('status-transport-invalid', category,
                            outside_field_label(line) if category is ParserRejection.OUTSIDE_FIELD and line is not None else None,
-                           boundary)
+                           boundary, ssh_rejection)
 
     management = signal = False
     peers = False
@@ -330,7 +343,13 @@ def target_state(status: str, peer_ip: str) -> str | None:
                 boundary = (previous_section if detail_section else
                             OutsideSection.EVENTS if section == 'events' else
                             OutsideSection.HEADING if heading else OutsideSection.UNKNOWN)
-                reject(category, line, boundary if category is ParserRejection.OUTSIDE_SECTION else None)
+                ssh_shape = None
+                if category is ParserRejection.OUTSIDE_SECTION and boundary is OutsideSection.SSH:
+                    ssh_shape = (SSHRejection.ENTRY_SHAPE if line.startswith('  [') else
+                                 SSHRejection.CONTINUATION_SHAPE if line.startswith('    ') else
+                                 SSHRejection.TRANSITION_UNKNOWN)
+                reject(category, line, boundary if category is ParserRejection.OUTSIDE_SECTION else None,
+                       ssh_shape)
             if line.startswith('Relays: '):
                 section = 'relays'
             elif line.startswith('Nameservers: '):

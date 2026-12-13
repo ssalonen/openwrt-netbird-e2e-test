@@ -108,6 +108,11 @@ OUTSIDE_SECTIONS = {
     for phase in ('pre', 'post')
     for section in ('events', 'relays', 'nameservers', 'ssh', 'heading', 'unknown')
 }
+SSH_REJECTIONS = {
+    'E2E-SSH-REJECTION: ' + phase + '-' + shape
+    for phase in ('pre', 'post')
+    for shape in ('ssh-entry-shape', 'ssh-continuation-shape', 'ssh-transition-unknown')
+}
 FETCH_REASONS = {
     'management-not-connected', 'signal-not-connected',
     'target-ip-not-in-status', 'required-transport-not-in-status',
@@ -195,6 +200,7 @@ def main(path):
     first_failure = next((index for index, record in enumerate(records)
                           if record.startswith(b'FAIL: ')), None)
     paired_section = None
+    paired_ssh = None
     if first_failure is not None and first_failure >= 3 and records[first_failure] == b'FAIL: status-transport-invalid':
         diag, category, section = records[first_failure - 3:first_failure]
         for phase in (b'pre', b'post'):
@@ -202,8 +208,18 @@ def main(path):
                     and category == b'E2E-PARSER-CATEGORY: ' + phase + b'-outside-section'
                     and section in sections and section.startswith(b'E2E-OUTSIDE-SECTION: ' + phase + b'-')):
                 paired_section = first_failure - 1
+    if first_failure is not None and first_failure >= 4 and records[first_failure] == b'FAIL: status-transport-invalid':
+        diag, category, section, shape = records[first_failure - 4:first_failure]
+        for phase in (b'pre', b'post'):
+            if (diag == b'E2E-TRANSPORT-DIAG: ' + phase + b'-parser-rejected'
+                    and category == b'E2E-PARSER-CATEGORY: ' + phase + b'-outside-section'
+                    and section == b'E2E-OUTSIDE-SECTION: ' + phase + b'-ssh'
+                    and shape in {entry.encode('ascii') for entry in SSH_REJECTIONS}
+                    and shape.startswith(b'E2E-SSH-REJECTION: ' + phase + b'-')):
+                paired_section = first_failure - 2
+                paired_ssh = first_failure - 1
     for index, record in enumerate(records):
-        if index == paired_section:
+        if index == paired_section or index == paired_ssh:
             safe.append(record.decode('ascii'))
             continue
         if record in fixed or candidate.fullmatch(record):

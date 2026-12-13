@@ -82,6 +82,29 @@ class FailureFilterTests(unittest.TestCase):
                     result = self.run_filter(b'password=' + SECRET + b'\n' + data)
                     self.assertEqual(section.decode() in result, expected)
 
+    def test_ssh_filter_requires_phase_paired_terminal_failure(self):
+        for phase in ('pre', 'post'):
+            diag = ('E2E-TRANSPORT-DIAG: ' + phase + '-parser-rejected').encode()
+            category = ('E2E-PARSER-CATEGORY: ' + phase + '-outside-section').encode()
+            section = ('E2E-OUTSIDE-SECTION: ' + phase + '-ssh').encode()
+            for shape in ('ssh-entry-shape', 'ssh-continuation-shape', 'ssh-transition-unknown'):
+                marker = ('E2E-SSH-REJECTION: ' + phase + '-' + shape).encode()
+                valid = b'\n'.join((diag, category, section, marker,
+                                    b'FAIL: status-transport-invalid')) + b'\n'
+                for data, expected in (
+                    (valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                    (valid.replace(marker, marker + SECRET), False),
+                    (valid.replace(marker, marker + b'\r\r'), False),
+                    (valid.replace(section, b'E2E-OUTSIDE-SECTION: ' + phase.encode() + b'-events'), False),
+                    (valid.replace(diag, b'E2E-TRANSPORT-DIAG: pre-target-missing'), False),
+                    (valid.replace(marker + b'\n', marker + b'\nnoise\n'), False),
+                    (b'FAIL: package-invalid\n' + valid, False),
+                    (valid[:-1], False),
+                ):
+                    with self.subTest(phase=phase, shape=shape, data=data):
+                        result = self.run_filter(b'password=' + SECRET + b'\n' + data)
+                        self.assertEqual(marker.decode() in result, expected)
+
 
 if __name__ == '__main__':
     unittest.main()

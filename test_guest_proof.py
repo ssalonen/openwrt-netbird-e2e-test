@@ -201,6 +201,20 @@ class ProofTests(unittest.TestCase):
                           for phase in ('pre', 'post') for section in OutsideSection})
         self.assertEqual(_outside_sections(), {entry.encode('ascii') for entry in module.OUTSIDE_SECTIONS})
 
+    def test_ssh_rejection_allowlist_parity(self):
+        import importlib.util
+        from pathlib import Path
+        from guest_checks import SSHRejection
+        from host_scenario import _ssh_rejections
+        spec = importlib.util.spec_from_file_location('guest_failure', Path(__file__).with_name('guest-failure.py'))
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        expected = {'E2E-SSH-REJECTION: ' + phase + '-' + shape.value
+                    for phase in ('pre', 'post') for shape in SSHRejection}
+        self.assertEqual(module.SSH_REJECTIONS, expected)
+        self.assertEqual(_ssh_rejections(), {marker.encode('ascii') for marker in expected})
+
     def test_outside_label_filter_allowlist_matches_closed_guest_enum(self):
         import importlib.util
         from pathlib import Path
@@ -308,6 +322,26 @@ class ProofTests(unittest.TestCase):
                 runner = Runner([bad], warmup=SECRET)
                 self.failure(lambda runner=runner: self.prove(runner, attempts=1), 'status-transport-invalid')
                 self.assertEqual(runner.events, ['status'])
+
+    def test_ssh_shape_diagnostic_pairs_with_pre_and_post_transport_failure(self):
+        invalid = full_detail_status('P2P').replace(
+            'SSH Server: Disabled', 'SSH Server: Enabled\n  [[2001:db8::1]:22] session-id')
+        for phase, statuses, events in (
+            ('pre', [invalid], ['status']),
+            ('post', [status(), invalid], ['status', ('fetch', PATH), 'status']),
+        ):
+            for newline in ('\n', '\r\n'):
+                with self.subTest(phase=phase, newline=repr(newline)):
+                    runner = Runner([s.replace('\n', newline) for s in statuses])
+                    output = io.StringIO()
+                    with contextlib.redirect_stderr(output):
+                        self.failure(lambda: self.prove(runner, attempts=1), 'status-transport-invalid')
+                    self.assertEqual(output.getvalue(),
+                                     f'E2E-TRANSPORT-DIAG: {phase}-parser-rejected\n'
+                                     f'E2E-PARSER-CATEGORY: {phase}-outside-section\n'
+                                     f'E2E-OUTSIDE-SECTION: {phase}-ssh\n'
+                                     f'E2E-SSH-REJECTION: {phase}-ssh-entry-shape\n')
+                    self.assertEqual(runner.events, events)
 
     def test_idle_warmup_is_discarded_before_fresh_relay_proof(self):
         runner = Runner([upstream_idle(), status('Relayed'), status('Relayed')],

@@ -200,6 +200,31 @@ class GuestScenarioTests(unittest.TestCase):
         self.assertLess(self.runner.events.index('fetch:/p2p-nonce'), self.runner.events.index('fetch:/relay-nonce'))
         self.assertNotIn('apk add', ' '.join(self.runner.events))
 
+    def test_fresh_cli_emits_only_fixed_ssh_shape_and_terminal_failure(self):
+        (self.root / 'version-upgrade').unlink()
+        (self.root / 'upgrade-netbird.apk').unlink()
+        for name in ('baseline-version', 'baseline-release', 'candidate-version', 'candidate-release'):
+            (self.root / name).unlink()
+        class InvalidSSH(Runner):
+            def status(self):
+                return (super().status() + 'SSH Server: Enabled\n'
+                        '  [[2001:db8::1]:22] SYNTHETIC_SECRET_DO_NOT_LOG\n')
+        runner = InvalidSSH(self.root)
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            code = main(self.root, runner, disk=self.root / 'disk',
+                        state=runner.state, certs=self.root / 'certs')
+        self.assertNotEqual(code, 0)
+        self.assertEqual(output.getvalue().splitlines()[-5:], [
+            'E2E-TRANSPORT-DIAG: pre-parser-rejected',
+            'E2E-PARSER-CATEGORY: pre-outside-section',
+            'E2E-OUTSIDE-SECTION: pre-ssh',
+            'E2E-SSH-REJECTION: pre-ssh-entry-shape',
+            'FAIL: status-transport-invalid',
+        ])
+        self.assertNotIn('SYNTHETIC_SECRET_DO_NOT_LOG', output.getvalue())
+        self.assertNotIn('fetch:/p2p-nonce', runner.events)
+
     def test_conffile_share_routes_through_cli_preserving_sentinels(self):
         (self.root / 'version-upgrade').unlink()
         for name in ('baseline-version', 'baseline-release', 'candidate-version', 'candidate-release'):

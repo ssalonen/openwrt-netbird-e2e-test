@@ -80,6 +80,15 @@ def _outside_sections():
     spec.loader.exec_module(module)
     return {entry.encode('ascii') for entry in module.OUTSIDE_SECTIONS}
 
+@lru_cache(maxsize=1)
+def _ssh_rejections():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('guest_failure', ROOT / 'guest-failure.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {entry.encode('ascii') for entry in module.SSH_REJECTIONS}
+
 class SerialEvidence:
     def __init__(self, path: Path):
         self.path = path
@@ -154,8 +163,9 @@ class SerialEvidence:
                     return records[index - 1].decode('ascii')
                 if (record == b'FAIL: status-transport-invalid' and index > 1
                         and self.parser_category_record(records) is not None):
-                    offset = 3 if (self.outside_label_record(records) is not None or
-                                   self.outside_section_record(records) is not None) else 2
+                    offset = (4 if self.ssh_rejection_record(records) is not None else
+                              3 if (self.outside_label_record(records) is not None or
+                                    self.outside_section_record(records) is not None) else 2)
                     return records[index - offset].decode('ascii')
                 break
         return None
@@ -166,8 +176,9 @@ class SerialEvidence:
         for index, record in enumerate(records):
             if record.startswith(b'FAIL: '):
                 if record == b'FAIL: status-transport-invalid' and index > 1:
-                    offset = 3 if (self.outside_label_record(records) is not None or
-                                   self.outside_section_record(records) is not None) else 2
+                    offset = (4 if self.ssh_rejection_record(records) is not None else
+                              3 if (self.outside_label_record(records) is not None or
+                                    self.outside_section_record(records) is not None) else 2)
                     diag, category = records[index - offset:index - offset + 2]
                     if (diag in (b'E2E-TRANSPORT-DIAG: pre-parser-rejected',
                                  b'E2E-TRANSPORT-DIAG: post-parser-rejected')
@@ -196,6 +207,10 @@ class SerialEvidence:
     def outside_section_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
         """Only a closed source boundary paired with the first parser failure."""
         records = self.records(strict=False) if records is None else records
+        if self.ssh_rejection_record(records) is not None:
+            for index, record in enumerate(records):
+                if record.startswith(b'FAIL: '):
+                    return records[index - 2].decode('ascii')
         for index, record in enumerate(records):
             if record.startswith(b'FAIL: '):
                 if record == b'FAIL: status-transport-invalid' and index > 2:
@@ -206,6 +221,23 @@ class SerialEvidence:
                         if (category == b'E2E-PARSER-CATEGORY: ' + phase + b'-outside-section'
                                 and section.startswith(b'E2E-OUTSIDE-SECTION: ' + phase + b'-')):
                             return section.decode('ascii')
+                break
+        return None
+
+    def ssh_rejection_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
+        """Only a closed SSH shape after matching section and before terminal FAIL."""
+        records = self.records(strict=False) if records is None else records
+        for index, record in enumerate(records):
+            if record.startswith(b'FAIL: '):
+                if record == b'FAIL: status-transport-invalid' and index > 3:
+                    diag, category, section, shape = records[index - 4:index]
+                    for phase in (b'pre', b'post'):
+                        if (diag == b'E2E-TRANSPORT-DIAG: ' + phase + b'-parser-rejected'
+                                and category == b'E2E-PARSER-CATEGORY: ' + phase + b'-outside-section'
+                                and section == b'E2E-OUTSIDE-SECTION: ' + phase + b'-ssh'
+                                and shape in _ssh_rejections()
+                                and shape.startswith(b'E2E-SSH-REJECTION: ' + phase + b'-')):
+                            return shape.decode('ascii')
                 break
         return None
 
@@ -234,6 +266,9 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
                 outside_section = evidence.outside_section_record(records)
                 if outside_section is not None and fixed == 'FAIL: status-transport-invalid':
                     print(outside_section, file=sys.stderr)
+                ssh_rejection = evidence.ssh_rejection_record(records)
+                if ssh_rejection is not None and fixed == 'FAIL: status-transport-invalid':
+                    print(ssh_rejection, file=sys.stderr)
                 print(fixed, file=sys.stderr)
                 raise HostGateError(reason + '_guest_failure')
             raise HostGateError(reason + ('_collector_exit' if status is not None else '_phase_invalid'))
