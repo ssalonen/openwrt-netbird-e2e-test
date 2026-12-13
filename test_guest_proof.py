@@ -343,6 +343,32 @@ class ProofTests(unittest.TestCase):
                                      f'E2E-SSH-REJECTION: {phase}-ssh-entry-shape\n')
                     self.assertEqual(runner.events, events)
 
+    def test_ambiguous_ssh_indent_omits_shape_but_preserves_phase_and_failure(self):
+        for line, shape in (('  malformed ' + SECRET, None),
+                            ('   [malformed ' + SECRET, None),
+                            ('Unknown: ' + SECRET, 'ssh-transition-unknown')):
+            invalid = full_detail_status('P2P').replace(
+                'SSH Server: Disabled', 'SSH Server: Enabled\n' + line)
+            for phase, statuses, events in (
+                ('pre', [invalid], ['status']),
+                ('post', [status(), invalid], ['status', ('fetch', PATH), 'status']),
+            ):
+                for newline in ('\n', '\r\n'):
+                    with self.subTest(line=line, phase=phase, newline=repr(newline)):
+                        runner = Runner([s.replace('\n', newline) for s in statuses])
+                        output = io.StringIO()
+                        with contextlib.redirect_stderr(output):
+                            self.failure(lambda: self.prove(runner, attempts=1),
+                                         'status-transport-invalid')
+                        expected = (f'E2E-TRANSPORT-DIAG: {phase}-parser-rejected\n'
+                                    f'E2E-PARSER-CATEGORY: {phase}-outside-section\n'
+                                    f'E2E-OUTSIDE-SECTION: {phase}-ssh\n')
+                        if shape is not None:
+                            expected += f'E2E-SSH-REJECTION: {phase}-{shape}\n'
+                        self.assertEqual(output.getvalue(), expected)
+                        self.assertNotIn(SECRET, output.getvalue())
+                        self.assertEqual(runner.events, events)
+
     def test_idle_warmup_is_discarded_before_fresh_relay_proof(self):
         runner = Runner([upstream_idle(), status('Relayed'), status('Relayed')],
                         warmup=NONCE)

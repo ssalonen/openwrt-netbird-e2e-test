@@ -252,6 +252,9 @@ class GuestChecksTests(unittest.TestCase):
         cases = (
             ('  [[2001:db8::1]:22] session-id', 'ssh-entry-shape'),
             ('  [' + SECRET + ' malformed', 'ssh-entry-shape'),
+            ('  malformed ' + SECRET, None),
+            ('   [' + SECRET + ' malformed', None),
+            ('\tmalformed ' + SECRET, None),
             ('    ' + SECRET + ' continuation', 'ssh-continuation-shape'),
             ('Networks' + SECRET, 'ssh-transition-unknown'),
             ('Unknown: ' + SECRET, 'ssh-transition-unknown'),
@@ -266,8 +269,8 @@ class GuestChecksTests(unittest.TestCase):
                     self.assertEqual(error.code, 'status-transport-invalid')
                     self.assertEqual(error.category, ParserRejection.OUTSIDE_SECTION)
                     self.assertEqual(error.outside_section, OutsideSection.SSH)
-                    self.assertIsNotNone(error.ssh_rejection)
-                    self.assertEqual(error.ssh_rejection, SSHRejection(expected))
+                    self.assertEqual(error.ssh_rejection,
+                                     SSHRejection(expected) if expected is not None else None)
                     self.assertNotIn(SECRET, repr(error))
         from typing import cast
         with self.assertRaises(ValueError):

@@ -345,9 +345,11 @@ def target_state(status: str, peer_ip: str) -> str | None:
                             OutsideSection.HEADING if heading else OutsideSection.UNKNOWN)
                 ssh_shape = None
                 if category is ParserRejection.OUTSIDE_SECTION and boundary is OutsideSection.SSH:
+                    # A different indent may be a malformed SSH detail, not a
+                    # top-level transition. Leave only the SSH section marker.
                     ssh_shape = (SSHRejection.ENTRY_SHAPE if line.startswith('  [') else
                                  SSHRejection.CONTINUATION_SHAPE if line.startswith('    ') else
-                                 SSHRejection.TRANSITION_UNKNOWN)
+                                 None if line[0].isspace() else SSHRejection.TRANSITION_UNKNOWN)
                 reject(category, line, boundary if category is ParserRejection.OUTSIDE_SECTION else None,
                        ssh_shape)
             if line.startswith('Relays: '):
