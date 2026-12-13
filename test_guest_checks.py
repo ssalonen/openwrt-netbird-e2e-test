@@ -174,8 +174,9 @@ class GuestChecksTests(unittest.TestCase):
         # NetString emits CIDR or comma-joined domains; GeneralSummary joins routes.
         routes = ('-', '10.10.0.0/24', '2001:db8::/64', 'example.com',
                   '*.example.com', 'team_zone.example.com', 'bücher.example',
-                  'example.com,other.example', '10.10.0.0/24, example.com',
-                  '*.example.com,team_zone.example.com, bücher.example')
+                  'हिंदी.भारत', '*.हिंदी.भारत', 'a\u0301.example',
+                  '10.10.0.0/24, example.com',
+                  '*.example.com, team_zone.example.com, हिंदी.भारत')
         for route in routes:
             for kind in ('Idle', 'P2P', 'Relayed'):
                 for newline in ('\n', '\r\n'):
@@ -187,18 +188,21 @@ class GuestChecksTests(unittest.TestCase):
 
     def test_outer_network_routes_reject_invalid_values_and_no_proof_shortcuts(self):
         base = full_detail_status('P2P')
-        for route in ('', ' ', ',example.com', 'example.com,', 'example.com,,other.com',
+        for route in ('', ' ', ',example.com', 'example.com,', 'example.com, ',
+                      'example.com,other.example', 'example.com,,other.com',
                       'example.com,  other.com', 'example.com, rogue: injected',
-                      'example.com\nrogue.example.invalid:', 'example.com\x00' + SECRET,
-                      'example.com\x1b' + SECRET, '*.', 'example..com',
-                      '-,example.com', 'example.com,-', 'a' * 4097 + '.example'):
+                      'example.com\nrogue.example.invalid:', 'example.com\r' + SECRET,
+                      'example.com\x00' + SECRET, 'example.com\x1b' + SECRET,
+                      'example.com, SECRET=' + SECRET, 'emoji🙂.example',
+                      '*.', 'example..com', '-, example.com', 'example.com, -',
+                      'a' * 4097 + '.example'):
             with self.subTest(route=route):
                 sample = base.replace('Networks: 10.10.0.0/24', 'Networks: ' + route)
                 with self.assertRaises(GuestFailure) as caught:
                     target_transport(sample, '100.99.1.3')
                 self.assertEqual(caught.exception.code, 'status-transport-invalid')
                 self.assertNotIn(SECRET, repr(caught.exception))
-        for route in ('example.com', 'bücher.example'):
+        for route in ('example.com', 'हिंदी.भारत'):
             sample = base.replace('Networks: 10.10.0.0/24', 'Networks: ' + route)
             self.assertIsNone(target_state(sample, '100.99.1.9'))
             self.failure(lambda sample=sample: target_transport(sample, '100.99.1.9'))

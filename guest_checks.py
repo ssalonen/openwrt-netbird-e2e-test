@@ -120,10 +120,12 @@ _PEER_METADATA = re.compile(
 # FullDetailSummary in NetBird v0.82.0 appends Events then GeneralSummary.
 # Only its known top-level labels are eligible outside Peers detail; the
 # indented Events/Relays/Nameservers/SSH lines have separate section grammars.
-# NetString renders a CIDR prefix or comma-joined domain list; GeneralSummary
-# joins route strings with ", ". Unicode word characters cover IDN labels.
+# NetString renders a CIDR prefix or domains; GeneralSummary joins with ", ".
+# Candidate domain characters are bounded by the line and separators; the
+# identifier check below admits combining marks without admitting punctuation.
+_NETWORK_LABEL = r'[^\s,./:]+'
 _NETWORK_ROUTE = (r'(?:(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-fA-F:]+)/[0-9]{1,3}'
-                  r'|(?:\*\.)?[\w](?:[\w-]*[\w])?(?:\.[\w](?:[\w-]*[\w])?)*)')
+                  rf'|(?:\*\.)?{_NETWORK_LABEL}(?:\.{_NETWORK_LABEL})*)')
 _STATUS_OUTSIDE_PEERS = re.compile(
     r'^OS: [A-Za-z0-9._/-]+(?: \(ARMv[0-9]+\))?$|'
     r'^(?:Daemon version|CLI version): (?:[0-9]+\.[0-9]+\.[0-9]+|N/A|development)$|'
@@ -136,10 +138,26 @@ _STATUS_OUTSIDE_PEERS = re.compile(
     r'^Quantum resistance: (?:false|true(?: \(permissive\))?)$|'
     r'^Lazy connection: (?:false|true)$|'
     r'^SSH Server: (?:Disabled|Enabled(?: \([0-9]+ active sessions?\))?)$|'
-    rf'^Networks: (?=.{{1,4096}}$)(?:-|{_NETWORK_ROUTE}(?:, ?{_NETWORK_ROUTE})*)$|'
+    rf'^Networks: (?=.{{1,4096}}$)(?:-|{_NETWORK_ROUTE}(?:, {_NETWORK_ROUTE})*)$|'
     r'^Session expires: [0-9T:Z+.-]+ \(in [^\r\n]+\)$|'
     r'^Peers count: [0-9]+/[0-9]+ Connected$'
 )
+
+def _status_networks(line: str) -> bool:
+    """Validate candidate route domains with builtin Unicode identifier rules."""
+    value = line[len('Networks: '):]
+    if value == '-':
+        return True
+    for route in value.split(', '):
+        if '/' in route:  # The bounded route regex already checked CIDR shape.
+            continue
+        for label in route.removeprefix('*.').split('.'):
+            if (not label or not (label[0].isalnum() or label[0] == '_')
+                    or label[-1] == '-'
+                    or not ('_' + label.replace('-', '_')).isidentifier()):
+                return False
+    return True
+
 _RELAY_DETAIL = re.compile(
     r'^  \[[^\]\r\n]+\] is (?:Available(?: via [^\r\n]+)?|'
     r'Unavailable(?:, reason: [^\r\n]+)?|Checking\.\.\.)$'
@@ -302,7 +320,8 @@ def target_state(status: str, peer_ip: str) -> str | None:
                 if detail_section:
                     reject(ParserRejection.OUTSIDE_SECTION, boundary=previous_section)
                 continue
-            if line and _STATUS_OUTSIDE_PEERS.fullmatch(line) is None:
+            if line and (_STATUS_OUTSIDE_PEERS.fullmatch(line) is None or
+                         (line.startswith('Networks: ') and not _status_networks(line))):
                 known_field = outside_field_label(line) is not OutsideFieldLabel.UNKNOWN
                 heading = line.startswith(('Relays:', 'Nameservers:', 'SSH Server:', 'Events:'))
                 category = (ParserRejection.OUTSIDE_SECTION if

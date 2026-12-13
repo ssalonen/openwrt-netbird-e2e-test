@@ -122,16 +122,46 @@ class ProofTests(unittest.TestCase):
                     for phase in ('pre', 'post') for category in ParserRejection}
         self.assertEqual(module.PARSER_CATEGORIES, expected)
 
+    def test_combining_mark_network_routes_preserve_fresh_target_nonce_proof(self):
+        for transport in (Transport.P2P, Transport.Relayed):
+            sample = full_detail_status(transport.value).replace(
+                'Networks: 10.10.0.0/24', 'Networks: *.हिंदी.भारत, example.com')
+            runner = Runner([sample, sample])
+            self.prove(runner, transport=transport, attempts=1)
+            self.assertEqual(runner.events, ['status', ('fetch', PATH), 'status'])
+            self.failure(lambda sample=sample, transport=transport:
+                         self.prove(Runner([sample, sample], payload='wrong-nonce'),
+                                    transport=transport, attempts=1), 'payload-invalid')
+            for position in ('before', 'after'):
+                with self.subTest(transport=transport, position=position):
+                    wrong_peer = sample.replace('NetBird IP: 100.99.1.3/16',
+                                                'NetBird IP: 100.99.1.9/16')
+                    statuses = ([wrong_peer, sample] if position == 'before' else
+                                [sample, wrong_peer])
+                    self.failure(lambda statuses=statuses, transport=transport:
+                                 self.prove(Runner(statuses), transport=transport, attempts=1),
+                                 'status-transport-invalid')
+                    bad = sample.replace('Networks: *.हिंदी.भारत, example.com',
+                                         'Networks: *.हिंदी.भारत,example.com')
+                    statuses = [bad, sample] if position == 'before' else [sample, bad]
+                    self.failure(lambda statuses=statuses, transport=transport:
+                                 self.prove(Runner(statuses), transport=transport, attempts=1),
+                                 'status-transport-invalid')
+
     def test_terminal_outside_label_is_fixed_and_not_stale(self):
         bad = status() + 'OS: ' + SECRET + '=\n'
         network_bad = full_detail_status('P2P').replace(
             'Networks: 10.10.0.0/24', 'Networks: ' + SECRET + '=')
+        network_no_space = full_detail_status('P2P').replace(
+            'Networks: 10.10.0.0/24', 'Networks: हिंदी.भारत,example.com')
         for statuses, expected in (([bad], 'pre-os'),
                                    ([status(), bad], 'post-os'),
                                    ([bad, status('Relayed')], None),
                                    ([network_bad], 'pre-networks'),
                                    ([status(), network_bad], 'post-networks'),
-                                   ([network_bad, status('Relayed')], None)):
+                                   ([network_bad, status('Relayed')], None),
+                                   ([network_no_space], 'pre-networks'),
+                                   ([status(), network_no_space], 'post-networks')):
             runner = Runner(statuses)
             output = io.StringIO()
             with contextlib.redirect_stderr(output):
