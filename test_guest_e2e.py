@@ -29,6 +29,7 @@ class Runner:
         (self.state / 'profiles.v1').mkdir(exist_ok=True)
         self.db = 'P:netbird\nV:0.82.0-r1\n'
         self.upgrade_version = '0.84.0'
+        self.upgrade_release = '1'
         self.available = 100000
         self.waits = set()
         self.relay = None
@@ -53,8 +54,8 @@ class Runner:
     def command(self, *argv, input=None, env=None):
         self.events.append(' '.join(argv[:3]))
         if argv[:2] == ('apk', 'add'):
-            self.db = f'P:netbird\nV:{self.upgrade_version}-r2\n'
-        if argv[:3] == ('/etc/init.d/netbird', 'restart') or argv[:2] == ('netbird', 'up') and self.db.endswith('0.84.0-r2\n'):
+            self.db = f'P:netbird\nV:{self.upgrade_version}-r{self.upgrade_release}\n'
+        if argv[:3] == ('/etc/init.d/netbird', 'restart') or argv[:2] == ('netbird', 'up') and self.db.endswith(f'0.84.0-r{self.upgrade_release}\n'):
             self.version = '0.84.0'
         if argv[:2] == ('netbird', 'up') and self.kind == 'Relayed' and 'force-relay' not in self.events:
             self.kind = 'P2P'
@@ -82,7 +83,7 @@ class GuestScenarioTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         for name, value in {'management-url':'https://example.org','peer-ip':'100.64.0.2',
                             'payload-port':'8080','setup-key':'secret-token','baseline-version':'0.82.0',
-                            'baseline-release':'1','candidate-version':'0.84.0','candidate-release':'2',
+                            'baseline-release':'1','candidate-version':'0.84.0','candidate-release':'1',
                             'p2p-nonce':'one','relay-nonce':'two','upgrade-p2p-nonce':'three',
                             'upgrade-relay-nonce':'four','server-p2p-nonce':'five','server-relay-nonce':'six'}.items():
             (self.root / name).write_text(value + '\n')
@@ -96,6 +97,54 @@ class GuestScenarioTests(unittest.TestCase):
             try: fn()
             except GuestFailure: pass  # Host has not yet released this phase.
         return output.getvalue().splitlines()
+    def test_historical_version_share_cli_preserves_staged_proofs_and_identity(self):
+        # The share matches HostFixture._acquire: version marker, APK, four
+        # version/release files and six distinct nonce files.
+        original_state = (self.runner.state / 'default.json').read_bytes()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            baseline = main(self.root, self.runner, disk=self.root / 'disk',
+                            state=self.runner.state, certs=self.root / 'certs')
+            (self.root / 'setup-key').unlink()
+            self.runner.waits.add('continue-upgrade')
+            client_upgrade = main(self.root, self.runner, disk=self.root / 'disk',
+                                  state=self.runner.state, certs=self.root / 'certs')
+            client_reboot = main(self.root, self.runner, disk=self.root / 'disk',
+                                 state=self.runner.state, certs=self.root / 'certs')
+            self.runner.waits.add('continue-server-upgrade')
+            server = main(self.root, self.runner, disk=self.root / 'disk',
+                          state=self.runner.state, certs=self.root / 'certs')
+        self.assertEqual((baseline, client_upgrade, client_reboot, server), (1, 0, 1, 0))
+        lines = output.getvalue().splitlines()
+        markers = ['E2E-BASELINE-VERSION: 0.82.0', 'E2E-BASELINE-IP: 100.64.0.1',
+                   'UPGRADE-BASELINE-P2P-PASS', 'UPGRADE-BASELINE-READY',
+                   'UPGRADE-IN-PLACE-PASS', 'UPGRADE-IP-PASS', 'UPGRADE-STATE-PASS',
+                   'UPGRADE-KEYLESS-PASS', 'UPGRADE-P2P-PASS', 'UPGRADE-REBOOT-PASS',
+                   'E2E-CLIENT-VERSION: 0.84.0', 'UPGRADE-RELAY-PASS',
+                   'UPGRADE-CLIENT-PHASE-READY', 'UPGRADE-SERVER-P2P-PASS',
+                   'UPGRADE-SERVER-RELAY-PASS', 'E2E-GUEST-VERSION: 0.84.0',
+                   'VERSION-UPGRADE-PASS', 'RELAY-OVERLAY-PASS']
+        self.assertEqual([line for line in lines if line in markers], markers)
+        self.assertEqual(lines.count('Connection type: P2P'), 3)
+        self.assertEqual(lines.count('Connection type: Relayed'), 2)
+        self.assertEqual(lines.count('FAIL: payload-invalid'), 2)  # Host release waits.
+        self.assertEqual((self.runner.state / 'default.json').read_bytes(), original_state)
+        self.assertEqual([event for event in self.runner.events if event.startswith('fetch:/')],
+                         ['fetch:/p2p-nonce', 'fetch:/upgrade-p2p-nonce',
+                          'fetch:/upgrade-relay-nonce', 'fetch:/server-p2p-nonce',
+                          'fetch:/server-relay-nonce'])
+        self.assertEqual(self.config.mode, 'version')
+        self.assertEqual(self.config.candidate_release, '1')
+        self.assertEqual(self.runner.installed(), 'P:netbird\nV:0.84.0-r1\n')
+        self.assertEqual((self.root / 'disk' / 'ip').read_text(), '100.64.0.1\n')
+        self.assertTrue((self.root / 'disk' / 'state.snapshot').is_file())
+        self.assertEqual(self.runner.ip, '100.64.0.1')
+        self.assertEqual(self.runner.events.count('netbird up --setup-key'), 1)
+        self.assertEqual(self.runner.events.count('netbird up --management-url'), 3)
+        self.assertNotIn('secret-token', output.getvalue())
+        self.assertNotIn('PrivateKey', output.getvalue())
+        self.assertNotIn('aGVsbG8=', output.getvalue())
+
     def test_baseline_requires_identity_and_host_checkpoint_before_upgrade(self):
         (self.root / 'version-upgrade').touch()
         lines = self.markers(lambda: run_version_upgrade_guest(self.config, self.runner))
@@ -141,7 +190,7 @@ class GuestScenarioTests(unittest.TestCase):
         with self.assertRaises(GuestFailure): run_version_upgrade_guest(self.config, self.runner)
         self.assertEqual((self.config.disk / 'phase').read_text().split()[0], 'server')
         fresh = Runner(self.root)
-        fresh.db = 'P:netbird\nV:0.84.0-r2\n'
+        fresh.db = 'P:netbird\nV:0.84.0-r1\n'
         fresh.version = '0.84.0'
         fresh.waits.add('continue-server-upgrade')
         with self.assertRaises(GuestFailure) as caught:
@@ -267,6 +316,7 @@ class GuestScenarioTests(unittest.TestCase):
         for name in ('baseline-version', 'baseline-release', 'candidate-version', 'candidate-release'):
             (self.root / name).unlink()
         self.runner.upgrade_version = '0.82.0'
+        self.runner.upgrade_release = '2'  # Legacy conffile-mode revision bump.
         config = GuestConfig.from_share(self.root, certs=self.root / 'certs')
         self.assertEqual(config.mode, 'conffile')
         output = io.StringIO()
