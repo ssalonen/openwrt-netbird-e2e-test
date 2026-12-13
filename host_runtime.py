@@ -536,7 +536,7 @@ class GuestVM:
             unpack_failed = True
         if unpack_failed:
             raise HostGateError('image_unpack_failed')
-        for name in ('guest_e2e.py', 'guest_checks.py', 'guest_proof.py'):
+        for name in ('guest_e2e.py', 'guest_checks.py', 'guest_proof.py', 'guest_status_json.py'):
             shutil.copyfile(ROOT / name, config / name)
         _private_write(config / 'setup-key', self.setup_key)
         _private_write(config / 'management-url', self.management_url)

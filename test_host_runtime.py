@@ -2,6 +2,9 @@
 import hashlib
 import gzip
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -458,6 +461,39 @@ class ResourceTests(ConfigTests):
         self.assertIn('local,id=e2e,path=' + str(config.state / 'config') + ',security_model=none,readonly=on', qemu)
         self.assertNotIn('user', ' '.join(qemu))
         self.assertNotIn(SECRET, repr(fake.calls))
+
+    def test_guest_share_imports_all_modules_from_owned_config_not_ambient_paths(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        foreign = self.root / 'foreign'
+        foreign.mkdir()
+        (foreign / 'guest_status_json.py').write_text('raise RuntimeError("untrusted module")\n')
+        (foreign / 'rogue.py').write_text('raise RuntimeError("untrusted module")\n')
+        fake = FakeCLI()
+        with patch('host_runtime.run_checked', fake):
+            with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2', peer_ip='100.64.0.2'):
+                share = config.state / 'config'
+                modules = ('guest_e2e', 'guest_checks', 'guest_proof', 'guest_status_json')
+                result = subprocess.run(
+                    [sys.executable, '-I', '-B', '-c',
+                     'import importlib, pathlib, sys; '
+                     'share = pathlib.Path(sys.argv[1]).resolve(); '
+                     'sys.path.insert(0, str(share)); '
+                     'modules = [importlib.import_module(name) for name in sys.argv[2:]]; '
+                     'assert all(pathlib.Path(module.__file__).resolve().parent == share '
+                     'for module in modules)', str(share), *modules],
+                    cwd=foreign,
+                    env={**os.environ, 'PYTHONPATH': str(foreign)},
+                    capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual({path.name for path in share.glob('*.py')},
+                                 {name + '.py' for name in modules})
+                first = (share / 'guest_e2e.py').stat()
+                for name in modules:
+                    copied = (share / (name + '.py')).stat()
+                    self.assertEqual((copied.st_mode & 0o777, copied.st_uid, copied.st_gid),
+                                     (first.st_mode & 0o777, first.st_uid, first.st_gid))
+        self.assertFalse(config.state.exists())
+        self.assertFalse(fake.present)
 
     def test_guest_share_has_distinct_proof_and_warmup_paths(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)

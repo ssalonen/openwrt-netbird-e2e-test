@@ -128,7 +128,7 @@ run)
     mkdir -p "$state"
     gzip -dc "$IMAGE" > "$state/disk.img"
     mkdir -m 700 "$state/config"
-    for module in guest_e2e.py guest_checks.py guest_proof.py; do
+    for module in guest_e2e.py guest_checks.py guest_proof.py guest_status_json.py; do
         cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$module" "$state/config/$module"
     done
     if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
