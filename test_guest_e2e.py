@@ -10,7 +10,7 @@ from unittest.mock import patch
 from pathlib import Path
 
 from guest_checks import GuestFailure
-from guest_e2e import GuestConfig, SystemRunner, _versions, _ip, run_version_upgrade_guest, main
+from guest_e2e import GuestConfig, SystemRunner, _versions, _final_version, _ip, run_version_upgrade_guest, main
 
 STATUS = ('Management: Connected\nSignal: Connected\nPeers detail:\n  peer.example:\n'
           '    NetBird IP: 100.64.0.2\n    Status: Connected\n    Connection type: {kind}\n'
@@ -390,6 +390,68 @@ class StatusJsonAcquisitionTests(unittest.TestCase):
                 self.assertIsNone(self.run_child(script))
 
 class StatusProjectionTests(unittest.TestCase):
+    def test_final_version_read_failure_is_single_observation_and_private(self):
+        secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            reads = []
+            def fail_read():
+                reads.append('status-json')
+                raise RuntimeError(secret)
+            output = io.StringIO()
+            with patch.object(runner, 'status_json', side_effect=fail_read), contextlib.redirect_stdout(output):
+                with self.assertRaises(GuestFailure) as caught:
+                    _final_version(runner, '0.82.0')
+            self.assertEqual(reads, ['status-json'])
+            self.assertEqual(caught.exception.code, 'status-versions-invalid')
+            self.assertIsNone(caught.exception.__context__)
+            self.assertEqual(output.getvalue(), 'E2E-VERSION-DIAG: read-failed\n')
+            self.assertNotIn(secret, output.getvalue())
+            self.assertNotIn('E2E-GUEST-VERSION:', output.getvalue())
+
+    def test_final_version_schema_failure_is_single_observation_and_private(self):
+        secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            output = io.StringIO()
+            with patch('guest_e2e.decode_status_json', side_effect=ValueError(secret)), contextlib.redirect_stdout(output):
+                with self.assertRaises(GuestFailure) as caught:
+                    _final_version(runner, '0.82.0')
+            self.assertEqual(runner.events, ['status-json'])
+            self.assertEqual(caught.exception.code, 'status-versions-invalid')
+            self.assertIsNone(caught.exception.__context__)
+            self.assertEqual(output.getvalue(), 'E2E-VERSION-DIAG: schema-rejected\n')
+            self.assertNotIn(secret, output.getvalue())
+            self.assertNotIn('E2E-GUEST-VERSION:', output.getvalue())
+
+    def test_final_version_cli_or_daemon_mismatch_emits_one_closed_diagnostic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            for field in ('cliVersion', 'daemonVersion'):
+                runner.events.clear()
+                raw = json.loads(runner.status_json())
+                runner.events.clear()
+                raw[field] = '0.84.0'
+                raw['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+                output = io.StringIO()
+                with patch.object(runner, 'status_json', return_value=json.dumps(raw).encode()) as read, contextlib.redirect_stdout(output):
+                    with self.assertRaises(GuestFailure) as caught:
+                        _final_version(runner, '0.82.0')
+                read.assert_called_once_with()
+                self.assertEqual(caught.exception.code, 'status-versions-invalid')
+                self.assertIsNone(caught.exception.__context__)
+                self.assertEqual(output.getvalue(), 'E2E-VERSION-DIAG: version-mismatch\n')
+                self.assertNotIn('E2E-GUEST-VERSION:', output.getvalue())
+
+    def test_final_version_valid_observation_has_no_diagnostic(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(_final_version(runner, '0.82.0'), '0.82.0')
+            self.assertEqual(runner.events, ['status-json'])
+            self.assertEqual(output.getvalue(), '')
+
     def test_version_checkpoint_classifies_private_read_and_decode_failures(self):
         secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
         with tempfile.TemporaryDirectory() as directory:

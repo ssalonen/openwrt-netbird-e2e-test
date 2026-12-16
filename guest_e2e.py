@@ -7,6 +7,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 
 from guest_checks import GuestFailure, StateSnapshot, installed_package
 from guest_status_json import decode_status_json
@@ -180,34 +181,41 @@ def _package(config, runner, version, release):
         raise GuestFailure('package-invalid')
 
 
-def _versions(runner, expected):
-    for _ in range(20):
-        status = None
-        try:
-            raw = runner.status_json()
-        except Exception:
-            failed = 'read-failed'
-        else:
-            try:
-                status = decode_status_json(raw)
-            except Exception:
-                failed = 'schema-rejected'
-            else:
-                failed = None
-        # An exception raised inside a handler retains private __context__ even with `from None`.
-        if failed is not None:
-            print('E2E-VERSION-DIAG: ' + failed, flush=True)
-            raise GuestFailure('status-versions-invalid')
-        if status is not None and (status.daemon_version, status.cli_version) == (expected, expected): return expected
-        runner.sleep(1)
-    print('E2E-VERSION-DIAG: version-mismatch', flush=True)
+def _version_failure(reason) -> NoReturn:
+    # Only callers supply one of the three fixed, source-owned literals.
+    print('E2E-VERSION-DIAG: ' + reason, flush=True)
     raise GuestFailure('status-versions-invalid')
 
 
+def _version_observation(runner):
+    """One read, then one decode; never attach private exception context."""
+    try:
+        raw = runner.status_json()
+    except Exception:
+        failed = 'read-failed'
+    else:
+        try:
+            status = decode_status_json(raw)
+        except Exception:
+            failed = 'schema-rejected'
+        else:
+            return status
+    # Raising outside both handlers avoids retaining their exceptions in __context__.
+    _version_failure(failed)
+
+
+def _versions(runner, expected):
+    for _ in range(20):
+        status = _version_observation(runner)
+        if (status.daemon_version, status.cli_version) == (expected, expected): return expected
+        runner.sleep(1)
+    _version_failure('version-mismatch')
+
+
 def _final_version(runner, expected):
-    status = decode_status_json(runner.status_json())
+    status = _version_observation(runner)
     if (status.daemon_version, status.cli_version) != (expected, expected):
-        raise GuestFailure('status-versions-invalid')
+        _version_failure('version-mismatch')
     return status.daemon_version
 
 
