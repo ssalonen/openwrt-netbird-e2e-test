@@ -8,7 +8,20 @@ import json
 import unittest
 
 from guest_checks import GuestFailure
-from guest_status_json import decode_status_json, peer_state
+from guest_status_json import JSONRejection, StatusSchemaFailure, decode_status_json, peer_state
+
+
+def test_source_category_allowlist_matches_host_excerpt():
+    import importlib.util
+    from pathlib import Path
+    from host_scenario import _json_categories
+    spec = importlib.util.spec_from_file_location('guest_failure', Path(__file__).with_name('guest-failure.py'))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    expected = {'E2E-JSON-CATEGORY: ' + item.value for item in JSONRejection}
+    assert module.JSON_CATEGORIES == expected
+    assert _json_categories() == {item.encode('ascii') for item in expected}
 
 
 def peer(ip='100.90.0.2', state='Connected', transport='P2P', key='PeerKey', fqdn='peer.example.com'):
@@ -45,6 +58,32 @@ def encode(value):
 
 
 class JSONStatusEvidenceTests(unittest.TestCase):
+    def test_closed_rejection_locations_preserve_fail_closed_projection(self):
+        cases = []
+        cases.append((b'{"private":"SYNTHETIC_SECRET_DO_NOT_LOG",', JSONRejection.ENVELOPE_OR_BOUNDS))
+        data = overview(); data['cliVersion'] = 'development'
+        cases.append((encode(data), JSONRejection.VERSION_FIELD))
+        data = overview(); data['netbirdIp'] = ''
+        cases.append((encode(data), JSONRejection.ROOT_IP))
+        for field, value in (('management', False), ('signal', False)):
+            data = overview(); data[field]['connected'] = value
+            cases.append((encode(data), JSONRejection.CONTROL_FIELD_OR_STATE))
+        data = overview(); data['daemonStatus'] = 'Connecting'
+        cases.append((encode(data), JSONRejection.CONTROL_FIELD_OR_STATE))
+        data = overview(); data['peers']['details'][0]['connectionType'] = 'bad'
+        cases.append((encode(data), JSONRejection.PEER_FIELD_OR_STATE))
+        for raw, category in cases:
+            with self.subTest(category=category, raw=raw[:12]):
+                with self.assertRaises(StatusSchemaFailure) as caught:
+                    decode_status_json(raw)
+                error = caught.exception
+                self.assertEqual(error.code, 'status-transport-invalid')
+                self.assertIs(error.json_rejection, category)
+                self.assertEqual(str(error), 'status-transport-invalid')
+                self.assertIsNone(error.__context__)
+                self.assertIsNone(error.__cause__)
+                self.assertNotIn('SYNTHETIC_SECRET', repr(error))
+
     def assert_rejected(self, raw):
         try:
             decode_status_json(raw)

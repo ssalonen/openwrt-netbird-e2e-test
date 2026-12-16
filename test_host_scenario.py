@@ -55,6 +55,34 @@ def test_version_diagnostic_at_first_failure_only_never_weakens_phase_proof():
                 with unittest.TestCase().assertRaises(HostGateError):
                     evidence.proof() if accepted else await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
 
+def test_json_category_requires_exact_adjacent_schema_chain():
+    category = b'E2E-JSON-CATEGORY: control-field-or-state'
+    diag = b'E2E-VERSION-DIAG: schema-rejected'
+    fail = b'FAIL: status-versions-invalid'
+    valid = b'\n'.join((category, diag, fail)) + b'\n'
+    secret = b'SYNTHETIC_SECRET_DO_NOT_LOG'
+    for data, accepted in ((valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                           (category + b'\n', False), (valid[:-1], False),
+                           (valid.replace(category, category + b'\r\r'), False),
+                           (valid.replace(diag, diag + b'\r\r'), False),
+                           (valid.replace(fail, fail + b'\r\r'), False),
+                           (valid.replace(category, category + secret), False),
+                           (valid.replace(diag, b'E2E-VERSION-DIAG: read-failed'), False),
+                           (category + b'\nnoise\n' + diag + b'\n' + fail + b'\n', False),
+                           (category + b'\n' + category + b'\n' + diag + b'\n' + fail + b'\n', False),
+                           (b'FAIL: package-invalid\n' + valid, False)):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'serial'
+            path.write_bytes(b'private=' + secret + b'\n' + data)
+            evidence = SerialEvidence(path)
+            assert (evidence.json_category_record() == category.decode()) == accepted
+            err = StringIO()
+            with redirect_stderr(err):
+                with unittest.TestCase().assertRaises(HostGateError):
+                    await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+            assert (category.decode() in err.getvalue()) == accepted
+            assert secret.decode() not in err.getvalue()
+
 
 def test_late_baseline_ip_cannot_release_guest_or_server():
     with TemporaryDirectory() as tmp:

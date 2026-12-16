@@ -7,6 +7,7 @@ retained in evidence or exception objects. No legacy text-status fallback.
 import json
 import re
 from dataclasses import dataclass
+from enum import Enum
 
 from guest_checks import GuestFailure
 
@@ -18,6 +19,25 @@ _MAX_PEERS = 64
 _MAX_KEY_CHARS = 256
 _MAX_STRING_CHARS = 8192
 _VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
+
+class JSONRejection(Enum):
+    ENVELOPE_OR_BOUNDS = 'envelope-or-bounds'
+    VERSION_FIELD = 'version-field'
+    ROOT_IP = 'root-ip'
+    CONTROL_FIELD_OR_STATE = 'control-field-or-state'
+    PEER_FIELD_OR_STATE = 'peer-field-or-state'
+
+class StatusSchemaFailure(GuestFailure):
+    """Fixed code and source-owned location only; no status or exception context."""
+    def __init__(self, location: JSONRejection):
+        if not isinstance(location, JSONRejection):
+            raise ValueError('invalid-json-rejection')
+        super().__init__('status-transport-invalid')
+        self.json_rejection = location
+
+class _LocationError(Exception):
+    def __init__(self, location: JSONRejection):
+        self.location = location
 
 
 @dataclass(frozen=True)
@@ -143,19 +163,37 @@ def _peer(record):
 
 def _project(root):
     if type(root) is not dict:
-        raise ValueError()
-    cli = _field(root, 'cliVersion', str)
-    daemon = _field(root, 'daemonVersion', str)
-    if _VERSION.fullmatch(cli) is None or _VERSION.fullmatch(daemon) is None:
-        raise ValueError()
-    state = _field(root, 'daemonStatus', str)
-    if state != 'Connected':
-        raise ValueError()
-    own_ip = _ipv4(_field(root, 'netbirdIp', str), cidr=True)
-    management = _field(_field(root, 'management', dict), 'connected', bool)
-    signal = _field(_field(root, 'signal', dict), 'connected', bool)
-    if not management or not signal:
-        raise ValueError()
+        raise _LocationError(JSONRejection.ENVELOPE_OR_BOUNDS)
+    try:
+        cli = _field(root, 'cliVersion', str)
+        daemon = _field(root, 'daemonVersion', str)
+        if _VERSION.fullmatch(cli) is None or _VERSION.fullmatch(daemon) is None:
+            raise ValueError()
+    except ValueError:
+        raise _LocationError(JSONRejection.VERSION_FIELD) from None
+    try:
+        state = _field(root, 'daemonStatus', str)
+        if state != 'Connected':
+            raise ValueError()
+    except ValueError:
+        raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE) from None
+    try:
+        own_ip = _ipv4(_field(root, 'netbirdIp', str), cidr=True)
+    except ValueError:
+        raise _LocationError(JSONRejection.ROOT_IP) from None
+    try:
+        management = _field(_field(root, 'management', dict), 'connected', bool)
+        signal = _field(_field(root, 'signal', dict), 'connected', bool)
+        if not management or not signal:
+            raise ValueError()
+    except ValueError:
+        raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE) from None
+    try:
+        return _project_peers(root, cli, daemon, state, own_ip, management, signal)
+    except ValueError:
+        raise _LocationError(JSONRejection.PEER_FIELD_OR_STATE) from None
+
+def _project_peers(root, cli, daemon, state, own_ip, management, signal):
     peers = _field(root, 'peers', dict)
     total = _field(peers, 'total', int)
     connected = _field(peers, 'connected', int)
@@ -189,6 +227,7 @@ def _project(root):
 def decode_status_json(raw: bytes) -> StatusEvidence:
     """Accept one UTF-8 JSON object; reject ambiguous or reduced status."""
     result = None
+    location = JSONRejection.ENVELOPE_OR_BOUNDS
     try:
         if type(raw) is not bytes or not 0 < len(raw) <= _MAX_BYTES:
             raise ValueError()
@@ -196,10 +235,12 @@ def decode_status_json(raw: bytes) -> StatusEvidence:
                               parse_constant=_bad_constant)
         _bounded(document)
         result = _project(document)
+    except _LocationError as error:
+        location = error.location
     except (ValueError, UnicodeError, TypeError, RecursionError, OverflowError):
         pass  # JSONDecodeError.doc can contain the complete private status.
     if result is None:
-        raise GuestFailure('status-transport-invalid')
+        raise StatusSchemaFailure(location)
     return result
 
 

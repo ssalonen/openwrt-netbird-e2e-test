@@ -390,6 +390,23 @@ class StatusJsonAcquisitionTests(unittest.TestCase):
                 self.assertIsNone(self.run_child(script))
 
 class StatusProjectionTests(unittest.TestCase):
+    def test_schema_category_at_both_version_checkpoints_without_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            raw = json.loads(runner.status_json())
+            raw['management']['connected'] = False
+            raw['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+            for checkpoint in (_versions, _final_version):
+                output = io.StringIO()
+                with patch.object(runner, 'status_json', return_value=json.dumps(raw).encode()) as read, contextlib.redirect_stdout(output):
+                    with self.assertRaises(GuestFailure) as caught:
+                        checkpoint(runner, '0.82.0')
+                read.assert_called_once_with()
+                self.assertIsNone(caught.exception.__context__)
+                self.assertEqual(output.getvalue(),
+                                 'E2E-JSON-CATEGORY: control-field-or-state\n'
+                                 'E2E-VERSION-DIAG: schema-rejected\n')
+
     def test_final_version_read_failure_is_single_observation_and_private(self):
         secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
         with tempfile.TemporaryDirectory() as directory:

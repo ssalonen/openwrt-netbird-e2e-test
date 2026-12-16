@@ -107,6 +107,15 @@ def _version_diagnostics():
     spec.loader.exec_module(module)
     return {entry.encode('ascii') for entry in module.VERSION_DIAGNOSTICS}
 
+@lru_cache(maxsize=1)
+def _json_categories():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('guest_failure', ROOT / 'guest-failure.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {entry.encode('ascii') for entry in module.JSON_CATEGORIES}
+
 class SerialEvidence:
     def __init__(self, path: Path):
         self.path = path
@@ -181,6 +190,20 @@ class SerialEvidence:
                         and not any(previous in _version_diagnostics()
                                     for previous in records[:index - 1])):
                     return records[index - 1].decode('ascii')
+                break
+        return None
+
+    def json_category_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
+        """Closed location only in the first exact adjacent schema-failure chain."""
+        records = self.records(strict=False) if records is None else records
+        for index, record in enumerate(records):
+            if record.startswith(b'FAIL: '):
+                if (record == b'FAIL: status-versions-invalid' and index >= 2
+                        and records[index - 1] == b'E2E-VERSION-DIAG: schema-rejected'
+                        and records[index - 2] in _json_categories()
+                        and not any(previous in _json_categories() or previous in _version_diagnostics()
+                                    for previous in records[:index - 2])):
+                    return records[index - 2].decode('ascii')
                 break
         return None
 
@@ -315,6 +338,9 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
             if fixed is not None:
                 version_diagnostic = evidence.version_diagnostic_record(records)
                 if version_diagnostic is not None and fixed == 'FAIL: status-versions-invalid':
+                    json_category = evidence.json_category_record(records)
+                    if json_category is not None:
+                        print(json_category, file=sys.stderr)
                     print(version_diagnostic, file=sys.stderr)
                 diagnostic = evidence.transport_diagnostic_record(records)
                 if diagnostic is not None:

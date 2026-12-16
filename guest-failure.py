@@ -125,6 +125,9 @@ FETCH_REASONS = {
 }
 VERSION_DIAGNOSTICS = {'E2E-VERSION-DIAG: ' + reason for reason in
                        ('read-failed', 'schema-rejected', 'version-mismatch')}
+JSON_CATEGORIES = {'E2E-JSON-CATEGORY: ' + category for category in (
+    'envelope-or-bounds', 'version-field', 'root-ip',
+    'control-field-or-state', 'peer-field-or-state')}
 
 
 PHASE_MARKERS = (
@@ -244,7 +247,16 @@ def main(path):
                                   for record in records[:first_failure - 1])
                       and records[first_failure - 1] in
                       {entry.encode('ascii') for entry in VERSION_DIAGNOSTICS} else None)
+    paired_json = (first_failure - 2 if paired_version is not None and first_failure is not None
+                   and first_failure >= 2
+                   and records[paired_version] == b'E2E-VERSION-DIAG: schema-rejected'
+                   and records[first_failure - 2] in {entry.encode('ascii') for entry in JSON_CATEGORIES}
+                   and not any(record in {entry.encode('ascii') for entry in JSON_CATEGORIES | VERSION_DIAGNOSTICS}
+                               for record in records[:first_failure - 2]) else None)
     for index, record in enumerate(records):
+        if index == paired_json:
+            safe.append(record.decode('ascii'))
+            continue
         if index == paired_version:
             safe.append(record.decode('ascii'))
             continue

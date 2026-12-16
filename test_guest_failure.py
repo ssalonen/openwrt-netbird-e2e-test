@@ -23,6 +23,23 @@ MARKERS = (
 
 
 class FailureFilterTests(unittest.TestCase):
+    def test_json_category_only_in_exact_first_schema_chain(self):
+        category = b'E2E-JSON-CATEGORY: peer-field-or-state'
+        diag = b'E2E-VERSION-DIAG: schema-rejected'
+        fail = b'FAIL: status-versions-invalid'
+        valid = b'\n'.join((category, diag, fail)) + b'\n'
+        for data, accepted in ((valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                               (valid[:-1], False), (valid.replace(category, category + b'\r\r'), False),
+                               (valid.replace(diag, diag + b'\r\r'), False),
+                               (valid.replace(fail, fail + b'\r\r'), False),
+                               (valid.replace(category, category + SECRET), False),
+                               (valid.replace(diag, b'E2E-VERSION-DIAG: read-failed'), False),
+                               (category + b'\nnoise\n' + diag + b'\n' + fail + b'\n', False),
+                               (category + b'\n' + valid, False),
+                               (b'FAIL: package-invalid\n' + valid, False)):
+            with self.subTest(data=data):
+                self.assertEqual(category.decode() in self.run_filter(data), accepted)
+
     def test_version_diagnostics_only_pair_with_first_exact_adjacent_failure(self):
         failure = b'FAIL: status-versions-invalid'
         for reason in (b'read-failed', b'schema-rejected', b'version-mismatch'):

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from guest_checks import GuestFailure, StateSnapshot, installed_package
-from guest_status_json import decode_status_json
+from guest_status_json import StatusSchemaFailure, decode_status_json
 from guest_proof import Transport, prove_nonce
 
 _VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
@@ -181,14 +181,17 @@ def _package(config, runner, version, release):
         raise GuestFailure('package-invalid')
 
 
-def _version_failure(reason) -> NoReturn:
-    # Only callers supply one of the three fixed, source-owned literals.
+def _version_failure(reason, json_category=None) -> NoReturn:
+    # Only callers supply source-owned fixed literals and enum members.
+    if reason == 'schema-rejected' and json_category is not None:
+        print('E2E-JSON-CATEGORY: ' + json_category.value, flush=True)
     print('E2E-VERSION-DIAG: ' + reason, flush=True)
     raise GuestFailure('status-versions-invalid')
 
 
 def _version_observation(runner):
     """One read, then one decode; never attach private exception context."""
+    json_category = None
     try:
         raw = runner.status_json()
     except Exception:
@@ -196,12 +199,15 @@ def _version_observation(runner):
     else:
         try:
             status = decode_status_json(raw)
+        except StatusSchemaFailure as error:
+            json_category = error.json_rejection
+            failed = 'schema-rejected'
         except Exception:
             failed = 'schema-rejected'
         else:
             return status
     # Raising outside both handlers avoids retaining their exceptions in __context__.
-    _version_failure(failed)
+    _version_failure(failed, json_category)
 
 
 def _versions(runner, expected):
