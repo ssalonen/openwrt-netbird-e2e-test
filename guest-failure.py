@@ -123,6 +123,8 @@ FETCH_REASONS = {
     'target-ip-not-in-status', 'required-transport-not-in-status',
     'target-transport-parser-rejected', 'payload-unavailable-or-transport-changed',
 }
+VERSION_DIAGNOSTICS = {'E2E-VERSION-DIAG: ' + reason for reason in
+                       ('read-failed', 'schema-rejected', 'version-mismatch')}
 
 
 PHASE_MARKERS = (
@@ -236,7 +238,16 @@ def main(path):
                     and shape.startswith(b'E2E-SSH-REJECTION: ' + phase + b'-')):
                 paired_section = first_failure - 2
                 paired_ssh = first_failure - 1
+    paired_version = (first_failure - 1 if first_failure is not None and first_failure > 0
+                      and records[first_failure] == b'FAIL: status-versions-invalid'
+                      and not any(record in {entry.encode('ascii') for entry in VERSION_DIAGNOSTICS}
+                                  for record in records[:first_failure - 1])
+                      and records[first_failure - 1] in
+                      {entry.encode('ascii') for entry in VERSION_DIAGNOSTICS} else None)
     for index, record in enumerate(records):
+        if index == paired_version:
+            safe.append(record.decode('ascii'))
+            continue
         if index in (paired_section, paired_ssh, paired_line_class):
             safe.append(record.decode('ascii'))
             continue

@@ -22,6 +22,39 @@ PREFIX = (b'E2E-BASELINE-VERSION: 0.82.0\nE2E-BASELINE-IP: 100.4.5.6\n'
 FINAL = (b'UPGRADE-SERVER-P2P-PASS\nUPGRADE-SERVER-RELAY-PASS\n'
          b'E2E-GUEST-VERSION: 0.84.0\nVERSION-UPGRADE-PASS\nRELAY-OVERLAY-PASS\n')
 
+def test_version_diagnostic_at_first_failure_only_never_weakens_phase_proof():
+    secret = b'SYNTHETIC_SECRET_DO_NOT_LOG'
+    for reason in (b'read-failed', b'schema-rejected', b'version-mismatch'):
+        diag = b'E2E-VERSION-DIAG: ' + reason
+        fail = b'FAIL: status-versions-invalid'
+        for data, accepted in (
+            (diag + b'\n' + fail + b'\n', True),
+            (diag + b'\r\n' + fail + b'\r\n', True),
+            (diag + b'\n', False),
+            (diag + b'\nnoise\n' + fail + b'\n', False),
+            (diag + b'\nVERSION-UPGRADE-PASS\n' + fail + b'\n', False),
+            (diag + b'\n' + diag + b'\n' + fail + b'\n', False),
+            (b'FAIL: package-invalid\n' + diag + b'\n' + fail + b'\n', False),
+            (diag + b'\nFAIL: status-transport-invalid\n', False),
+            (diag + b'\n' + fail, False),
+            (diag + b'\r\r\n' + fail + b'\n', False),
+            (diag + b'\n' + fail + b'\r\r\n', False),
+            (diag + secret + b'\n' + fail + b'\n', False),
+        ):
+            with TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'console.log'
+                path.write_bytes(b'private=' + secret + b'\n' + data)
+                evidence = SerialEvidence(path)
+                assert (evidence.version_diagnostic_record() == diag.decode()) == accepted
+                err = StringIO()
+                with redirect_stderr(err):
+                    with unittest.TestCase().assertRaises(HostGateError):
+                        await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+                assert (diag.decode() in err.getvalue()) == accepted
+                assert secret.decode() not in err.getvalue()
+                with unittest.TestCase().assertRaises(HostGateError):
+                    evidence.proof() if accepted else await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+
 
 def test_late_baseline_ip_cannot_release_guest_or_server():
     with TemporaryDirectory() as tmp:

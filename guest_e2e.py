@@ -182,10 +182,25 @@ def _package(config, runner, version, release):
 
 def _versions(runner, expected):
     for _ in range(20):
-        try: status = decode_status_json(runner.status_json())
-        except GuestFailure: raise GuestFailure('status-versions-invalid') from None
-        if (status.daemon_version, status.cli_version) == (expected, expected): return expected
+        status = None
+        try:
+            raw = runner.status_json()
+        except Exception:
+            failed = 'read-failed'
+        else:
+            try:
+                status = decode_status_json(raw)
+            except Exception:
+                failed = 'schema-rejected'
+            else:
+                failed = None
+        # An exception raised inside a handler retains private __context__ even with `from None`.
+        if failed is not None:
+            print('E2E-VERSION-DIAG: ' + failed, flush=True)
+            raise GuestFailure('status-versions-invalid')
+        if status is not None and (status.daemon_version, status.cli_version) == (expected, expected): return expected
         runner.sleep(1)
+    print('E2E-VERSION-DIAG: version-mismatch', flush=True)
     raise GuestFailure('status-versions-invalid')
 
 

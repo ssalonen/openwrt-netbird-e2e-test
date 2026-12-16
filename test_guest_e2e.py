@@ -390,6 +390,41 @@ class StatusJsonAcquisitionTests(unittest.TestCase):
                 self.assertIsNone(self.run_child(script))
 
 class StatusProjectionTests(unittest.TestCase):
+    def test_version_checkpoint_classifies_private_read_and_decode_failures(self):
+        secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            output = io.StringIO()
+            def read_failure():
+                raise RuntimeError(secret)
+            with patch.object(runner, 'status_json', side_effect=read_failure), contextlib.redirect_stdout(output):
+                with self.assertRaises(GuestFailure) as caught:
+                    _versions(runner, '0.82.0')
+            self.assertEqual(caught.exception.code, 'status-versions-invalid')
+            self.assertIsNone(caught.exception.__context__)
+            self.assertEqual(output.getvalue(), 'E2E-VERSION-DIAG: read-failed\n')
+            self.assertEqual(runner.events, [])
+            output = io.StringIO()
+            with patch('guest_e2e.decode_status_json', side_effect=ValueError(secret)), contextlib.redirect_stdout(output):
+                with self.assertRaises(GuestFailure) as caught:
+                    _versions(runner, '0.82.0')
+            self.assertEqual(caught.exception.code, 'status-versions-invalid')
+            self.assertIsNone(caught.exception.__context__)
+            self.assertEqual(output.getvalue(), 'E2E-VERSION-DIAG: schema-rejected\n')
+            self.assertEqual(runner.events, ['status-json'])
+
+    def test_version_mismatch_only_after_twenty_decoded_observations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            runner.version = '0.84.0'
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                with self.assertRaises(GuestFailure) as caught:
+                    _versions(runner, '0.82.0')
+            self.assertEqual(caught.exception.code, 'status-versions-invalid')
+            self.assertEqual(runner.events.count('status-json'), 20)
+            self.assertEqual(output.getvalue(), 'E2E-VERSION-DIAG: version-mismatch\n')
+
     def test_versions_and_root_ip_read_json_not_text(self):
         with tempfile.TemporaryDirectory() as directory:
             runner = Runner(Path(directory))

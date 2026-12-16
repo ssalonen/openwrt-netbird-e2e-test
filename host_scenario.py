@@ -98,6 +98,15 @@ def _ssh_line_classes():
     spec.loader.exec_module(module)
     return {entry.encode('ascii') for entry in module.SSH_LINE_CLASSES}
 
+@lru_cache(maxsize=1)
+def _version_diagnostics():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('guest_failure', ROOT / 'guest-failure.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {entry.encode('ascii') for entry in module.VERSION_DIAGNOSTICS}
+
 class SerialEvidence:
     def __init__(self, path: Path):
         self.path = path
@@ -161,6 +170,19 @@ class SerialEvidence:
         """Return only a complete, exact, allowlisted guest FAIL record."""
         return next((record.decode('ascii') for record in self.records(strict=False)
                      if record in _guest_failures()), None)
+
+    def version_diagnostic_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
+        """Only a closed diagnostic immediately before the first exact version FAIL."""
+        records = self.records(strict=False) if records is None else records
+        for index, record in enumerate(records):
+            if record.startswith(b'FAIL: '):
+                if (record == b'FAIL: status-versions-invalid' and index > 0
+                        and records[index - 1] in _version_diagnostics()
+                        and not any(previous in _version_diagnostics()
+                                    for previous in records[:index - 1])):
+                    return records[index - 1].decode('ascii')
+                break
+        return None
 
     def transport_diagnostic_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
         """Pair an exact diagnostic with the first terminal transport FAIL."""
@@ -291,6 +313,9 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
             fixed = next((record.decode('ascii') for record in records
                           if record in _guest_failures()), None)
             if fixed is not None:
+                version_diagnostic = evidence.version_diagnostic_record(records)
+                if version_diagnostic is not None and fixed == 'FAIL: status-versions-invalid':
+                    print(version_diagnostic, file=sys.stderr)
                 diagnostic = evidence.transport_diagnostic_record(records)
                 if diagnostic is not None:
                     print(diagnostic, file=sys.stderr)

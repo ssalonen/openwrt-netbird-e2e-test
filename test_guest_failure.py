@@ -23,6 +23,30 @@ MARKERS = (
 
 
 class FailureFilterTests(unittest.TestCase):
+    def test_version_diagnostics_only_pair_with_first_exact_adjacent_failure(self):
+        failure = b'FAIL: status-versions-invalid'
+        for reason in (b'read-failed', b'schema-rejected', b'version-mismatch'):
+            marker = b'E2E-VERSION-DIAG: ' + reason
+            valid = marker + b'\n' + failure + b'\n'
+            for data, accepted in (
+                (valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                (marker + b'\n', False),
+                (marker + b'\nnoise\n' + failure + b'\n', False),
+                (b'FAIL: package-invalid\n' + valid, False),
+                (marker + b'\nFAIL: status-transport-invalid\n', False),
+                (marker + b'\nVERSION-UPGRADE-PASS\n' + failure + b'\n', False),
+                (marker + b'\n' + marker + b'\n' + failure + b'\n', False),
+                (valid + marker + b'\n' + failure + b'\n', True),
+                (valid[:-1], False),
+                (valid.replace(marker, marker + b'\r\r'), False),
+                (valid.replace(failure, failure + b'\r\r'), False),
+                (valid.replace(marker, marker + SECRET), False),
+                (valid.replace(marker, b'prefix' + marker), False),
+                (valid.replace(marker, marker + b'\x00'), False),
+            ):
+                with self.subTest(data=data):
+                    self.assertEqual(marker.decode() in self.run_filter(b'private=' + SECRET + b'\n' + data), accepted)
+
     def run_filter(self, data: bytes) -> list[str]:
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / 'serial'
