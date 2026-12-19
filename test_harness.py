@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Active Python host compatibility and serial verdict contracts."""
 import gzip
-import os
 import shutil
 import subprocess
 import tempfile
@@ -58,9 +57,10 @@ docker() { printf '%s\\n' "$@" > "$DOCKER_ARGS"; }
         arguments = root / 'docker-args'
         result = subprocess.run(['bash', str(script)], cwd=root, capture_output=True,
                                 text=True, timeout=10,
-                                env={**os.environ, 'STATE': str(state), 'IMAGE': str(image),
-                                     'DOCKER_ARGS': str(arguments)})
-        assert result.returncode == 0, result.stderr
+                                env={'PATH': '/usr/bin:/bin', 'HOME': str(root),
+                                     'LANG': 'C', 'STATE': str(state),
+                                     'IMAGE': str(image), 'DOCKER_ARGS': str(arguments)})
+        assert result.returncode == 0, 'fixture block failed'
         assert 'SYNTHETIC-PRIVATE-KEY' not in result.stdout + result.stderr
         names = ('p2p', 'relay', 'upgrade-p2p', 'upgrade-relay',
                  'server-p2p', 'server-relay', 'warmup')
@@ -84,6 +84,22 @@ docker() { printf '%s\\n' "$@" > "$DOCKER_ARGS"; }
         assert args[args.index('--network') + 1] == 'container:nbref-fixture'
         assert args[args.index('--directory') + 1] == '/payload'
         assert 'SYNTHETIC-PRIVATE-KEY' not in repr(args)
+
+
+def test_legacy_payload_fixture_ignores_inherited_upgrade_and_credentials():
+    # The real extracted fixture must run even when the parent requests another mode.
+    for upgrade in ('VERSION_UPGRADE_APK', 'UPGRADE_APK'):
+        inherited = {upgrade: '/nonexistent/ambient-upgrade.apk',
+                     'HTTPS_PROXY': 'http://synthetic-proxy.invalid',
+                     'SYNTHETIC_CREDENTIAL': 'synthetic-private-value'}
+        with patch.dict('os.environ', inherited), patch(
+                f'{__name__}.subprocess.run', wraps=subprocess.run) as run:
+            test_legacy_payload_fixture_exposes_only_nonces_without_running_docker()
+            assert run.call_count == 1
+            child_env = run.call_args.kwargs['env']
+            assert set(child_env) == {'PATH', 'HOME', 'LANG', 'STATE', 'IMAGE',
+                                      'DOCKER_ARGS'}
+            assert not set(inherited).intersection(child_env)
 
 
 def test_strict_serial_gate_cannot_promote_a_bad_line_to_pass():
@@ -131,6 +147,7 @@ def test_fresh_and_conffile_require_measured_daemon_marker():
 if __name__ == '__main__':
     for test in (test_launcher_executes_python_cli_without_a_shell_harness,
                  test_legacy_payload_fixture_exposes_only_nonces_without_running_docker,
+                 test_legacy_payload_fixture_ignores_inherited_upgrade_and_credentials,
                  test_strict_serial_gate_cannot_promote_a_bad_line_to_pass,
                  test_fresh_conffile_and_historical_have_distinct_mode_routes,
                  test_fresh_and_conffile_require_measured_daemon_marker):
