@@ -42,6 +42,15 @@ def _guest_failures():
     return {entry.encode('ascii') for entry in module.FAILURES}
 
 @lru_cache(maxsize=1)
+def _server_stage_pair():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('guest_failure', ROOT / 'guest-failure.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.paired_server_stage
+
+@lru_cache(maxsize=1)
 def _baseline_stages():
     # Share the fixed guest allowlist; do not infer a phase or guest cause.
     import importlib.util
@@ -213,6 +222,17 @@ class SerialEvidence:
         """Return only a complete, exact, allowlisted guest FAIL record."""
         return next((record.decode('ascii') for record in self.records(strict=False)
                      if record in _guest_failures()), None)
+
+    def server_proof_stage_record(self) -> str | None:
+        try:
+            raw = self.path.read_bytes().split(b'\n')[:-1]
+        except OSError:
+            return None
+        records = [record.removesuffix(b'\r') for record in raw]
+        first = next((index for index, record in enumerate(records)
+                      if record.startswith(b'FAIL: ')), None)
+        index = _server_stage_pair()(raw, records, first)
+        return records[index].decode('ascii') if index is not None else None
 
     def baseline_payload_stage(self, records: tuple[bytes, ...]) -> str | None:
         """Last safe baseline observation before the first exact payload failure."""
@@ -451,6 +471,10 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
                         print(json_category, file=sys.stderr)
                     print(version_diagnostic, file=sys.stderr)
                 diagnostic = evidence.transport_diagnostic_record(records)
+                if reason == 'final' and fixed == 'FAIL: status-transport-invalid':
+                    server_stage = evidence.server_proof_stage_record()
+                    if server_stage is not None:
+                        print(server_stage, file=sys.stderr)
                 if diagnostic is not None:
                     print(diagnostic, file=sys.stderr)
                 category = evidence.parser_category_record(records)

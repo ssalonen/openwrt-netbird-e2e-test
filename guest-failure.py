@@ -10,6 +10,8 @@ STAGES = {
     'UPGRADE-STAGE: baseline-enrollment',
     'UPGRADE-STAGE: baseline-state',
     'UPGRADE-STAGE: baseline-p2p',
+    'UPGRADE-STAGE: server-p2p-proof',
+    'UPGRADE-STAGE: server-relay-proof',
     'UPGRADE-BASELINE-P2P-PASS',
     'UPGRADE-BASELINE-READY',
     'UPGRADE-IP-PASS',
@@ -215,15 +217,49 @@ def has_fixed_failure(path):
     return any(record.removesuffix(b'\r') in fixed for record in records)
 
 
+def paired_server_stage(raw_records, records, failure):
+    """Only a uniquely positioned, complete stage for the first mismatch."""
+    if (failure is None or failure < 2 or
+            records[failure] != b'FAIL: status-transport-invalid' or
+            records[failure - 1] != b'E2E-TRANSPORT-DIAG: pre-target-mismatch'):
+        return None
+    stage_index = failure - 2
+    stage = records[stage_index]
+    p2p = b'UPGRADE-STAGE: server-p2p-proof'
+    relay = b'UPGRADE-STAGE: server-relay-proof'
+    passed = b'UPGRADE-SERVER-P2P-PASS'
+    if stage not in (p2p, relay):
+        return None
+    # Inspect original complete records, not filtered or CR-normalized output.
+    earlier = raw_records[:failure]
+    if any(b'E2E-TRANSPORT-DIAG:' in raw or b'FAIL: ' in raw
+           for raw in earlier[:stage_index]):
+        return None
+    for marker in (p2p, relay):
+        occurrences = [index for index, raw in enumerate(earlier) if marker in raw]
+        if any(records[index] != marker for index in occurrences) or len(occurrences) > 1:
+            return None
+    passes = [index for index, raw in enumerate(earlier) if passed in raw]
+    if stage == p2p:
+        if passes or any(relay in raw for raw in earlier):
+            return None
+    elif (stage_index == 0 or passes != [stage_index - 1] or
+          records[stage_index - 1] != passed):
+        return None
+    return stage_index
+
+
 def main(path):
     markers = STAGES | FAILURES | {'E2E-FETCH-DIAG: ' + reason for reason in FETCH_REASONS}
     fixed = {entry.encode('ascii') for entry in markers | TRANSPORT_DIAGNOSTICS | PARSER_CATEGORIES | OUTSIDE_LABELS}
     sections = {entry.encode('ascii') for entry in OUTSIDE_SECTIONS}
     candidate = re.compile(rb'E2E-CANDIDATE-ACTUAL: (?:unavailable|[0-9]+\.[0-9]+\.[0-9]+ [0-9]+\.[0-9]+\.[0-9]+)')
     safe = []
-    records = [raw.removesuffix(b'\r') for raw in lf_records(path)]
+    raw_records = lf_records(path)
+    records = [raw.removesuffix(b'\r') for raw in raw_records]
     first_failure = next((index for index, record in enumerate(records)
                           if record.startswith(b'FAIL: ')), None)
+    paired_stage = paired_server_stage(raw_records, records, first_failure)
     paired_section = None
     paired_ssh = None
     paired_line_class = None
@@ -295,6 +331,7 @@ def main(path):
                                       for record in records[:first_failure - 2]) else None)
     payload_chain_start = None
     version_chain_start = None
+    stage_chain_start = None
     version_chain_length = (4 if paired_control is not None else
                             3 if paired_json is not None else 2)
     # A rejected parent immediately before the diagnostic is not an independent
@@ -310,6 +347,10 @@ def main(path):
                                                   b'E2E-JSON-CATEGORY:', b'E2E-VERSION-DIAG:'))
                                for record in records[:version_source_start]))
     for index, record in enumerate(records):
+        if index == paired_stage:
+            stage_chain_start = len(safe)
+            safe.append(record.decode('ascii'))
+            continue
         if reserve_version and index == version_source_start:
             version_chain_start = len(safe)
         if paired_fetch_class is not None and index == paired_fetch_class - 1:
@@ -335,14 +376,18 @@ def main(path):
         if index in (paired_section, paired_ssh, paired_line_class):
             safe.append(record.decode('ascii'))
             continue
-        if record in fixed or candidate.fullmatch(record):
+        if ((record in fixed and record not in (b'UPGRADE-STAGE: server-p2p-proof',
+                                                b'UPGRADE-STAGE: server-relay-proof'))
+                or candidate.fullmatch(record)):
             safe.append(record.decode('ascii'))
     excerpt = safe[-8:]
-    chain_start = payload_chain_start if payload_chain_start is not None else version_chain_start
+    chain_start = (stage_chain_start if stage_chain_start is not None else
+                   payload_chain_start if payload_chain_start is not None else version_chain_start)
     if chain_start is not None:
         # Retain the validated first terminal chain intact, then take the newest
         # independent allowlisted records without changing their original order.
-        length = ((3 if paired_fetch_class is not None else 2)
+        length = (3 if stage_chain_start is not None else
+                  (3 if paired_fetch_class is not None else 2)
                   if payload_chain_start is not None else version_chain_length)
         selected = set(range(chain_start, chain_start + length))
         for index in range(len(safe) - 1, -1, -1):

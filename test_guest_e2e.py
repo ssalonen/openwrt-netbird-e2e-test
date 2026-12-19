@@ -136,6 +136,25 @@ class Runner:
     def configure_network(self): self.events.append('network')
 
 class GuestScenarioTests(unittest.TestCase):
+    def test_server_proof_stage_literals_match_host_fixed_allowlist(self):
+        import ast
+        import importlib.util
+        source = ast.parse(Path(__file__).with_name('guest_e2e.py').read_text())
+        emitted = {node.args[0].value for node in ast.walk(source)
+                   if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                   and node.func.id == 'print' and node.args
+                   and isinstance(node.args[0], ast.Constant)
+                   and isinstance(node.args[0].value, str)
+                   and node.args[0].value.startswith('UPGRADE-STAGE: server-')}
+        expected = {'UPGRADE-STAGE: server-p2p-proof', 'UPGRADE-STAGE: server-relay-proof'}
+        spec = importlib.util.spec_from_file_location('guest_failure', Path(__file__).with_name('guest-failure.py'))
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(emitted, expected)
+        self.assertEqual({stage for stage in module.STAGES if stage.startswith('UPGRADE-STAGE: server-')},
+                         emitted)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -241,6 +260,40 @@ class GuestScenarioTests(unittest.TestCase):
         self.assertEqual(final[-3:], ['E2E-GUEST-VERSION: 0.84.0', 'VERSION-UPGRADE-PASS', 'RELAY-OVERLAY-PASS'])
         self.assertLess(self.runner.events.index('fetch:/server-p2p-nonce'), self.runner.events.index('fetch:/server-relay-nonce'))
         self.assertEqual(len(set(p for p in self.runner.events if p.startswith('fetch:/'))), 5)
+    def _assert_server_stage_before_failed_proof(self, failing_path, stage):
+        with self.assertRaises(GuestFailure): run_version_upgrade_guest(self.config, self.runner)
+        self.runner.waits.add('continue-upgrade')
+        (self.root / 'setup-key').unlink()
+        run_version_upgrade_guest(self.config, self.runner)
+        with self.assertRaises(GuestFailure): run_version_upgrade_guest(self.config, self.runner)
+        self.runner.waits.add('continue-server-upgrade')
+        original_fetch = self.runner.fetch
+        def failing_fetch(path):
+            result = original_fetch(path)
+            return '' if path == failing_path else result
+        with patch.object(self.runner, 'fetch', side_effect=failing_fetch):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), self.assertRaises(GuestFailure) as caught:
+                run_version_upgrade_guest(self.config, self.runner)
+            self.assertEqual(caught.exception.code, 'payload-invalid')
+            lines = output.getvalue().splitlines()
+            self.assertEqual(lines.count(stage), 1)
+            self.assertNotIn('UPGRADE-SERVER-RELAY-PASS', lines)
+            if failing_path == '/server-p2p-nonce':
+                self.assertNotIn('UPGRADE-SERVER-P2P-PASS', lines)
+                self.assertNotIn('UPGRADE-STAGE: server-relay-proof', lines)
+            else:
+                self.assertLess(lines.index('UPGRADE-SERVER-P2P-PASS'), lines.index(stage))
+                self.assertNotIn('VERSION-UPGRADE-PASS', lines)
+
+    def test_server_p2p_stage_before_failed_proof(self):
+        self._assert_server_stage_before_failed_proof('/server-p2p-nonce',
+                                                      'UPGRADE-STAGE: server-p2p-proof')
+
+    def test_server_relay_stage_before_failed_proof(self):
+        self._assert_server_stage_before_failed_proof('/server-relay-nonce',
+                                                      'UPGRADE-STAGE: server-relay-proof')
+
     def test_new_process_server_checkpoint_rejects_before_network_or_relay_mutation(self):
         with self.assertRaises(GuestFailure): run_version_upgrade_guest(self.config, self.runner)
         self.runner.waits.add('continue-upgrade')

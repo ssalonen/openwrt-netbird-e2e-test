@@ -23,6 +23,57 @@ MARKERS = (
 
 
 class FailureFilterTests(unittest.TestCase):
+    def test_server_proof_stage_is_first_failure_paired_and_cap_atomic(self):
+        diag = b'E2E-TRANSPORT-DIAG: pre-target-mismatch'
+        fail = b'FAIL: status-transport-invalid'
+        p2p = b'UPGRADE-STAGE: server-p2p-proof'
+        relay = b'UPGRADE-STAGE: server-relay-proof'
+        passed = b'UPGRADE-SERVER-P2P-PASS'
+        later = b''.join(marker + b'\n' for marker in MARKERS[:9])
+        for prefix, stage in ((b'', p2p), (passed + b'\n', relay)):
+            for ending in (b'\n', b'\r\n'):
+                with self.subTest(stage=stage, ending=ending):
+                    chain = prefix + ending.join((stage, diag, fail, b''))
+                    lines = self.run_filter(chain + later)
+                    self.assertEqual(lines[:3], [stage.decode(), diag.decode(), fail.decode()])
+                    self.assertEqual(len(lines), 8)
+                    self.assertEqual(lines[3:], [marker.decode() for marker in MARKERS[4:9]])
+
+    def test_server_proof_stage_omitted_when_evidence_ambiguous(self):
+        diag = b'E2E-TRANSPORT-DIAG: pre-target-mismatch'
+        fail = b'FAIL: status-transport-invalid'
+        p2p = b'UPGRADE-STAGE: server-p2p-proof'
+        relay = b'UPGRADE-STAGE: server-relay-proof'
+        passed = b'UPGRADE-SERVER-P2P-PASS'
+        valid = p2p + b'\n' + diag + b'\n' + fail + b'\n'
+        cases = (
+            p2p + b'\n' + valid,
+            b'E2E-TRANSPORT-DIAG: pre-target-mismatch\r\r\n' + valid,
+            b'prefix' + diag + b'\n' + valid,
+            b'prefix' + p2p + b'\n' + valid,
+            p2p + b'\r\r\n' + valid,
+            p2p + b'=' + SECRET + b'\n' + valid,
+            valid.replace(p2p + b'\n' + diag, p2p + b'\nprivate=' + SECRET + b'\n' + diag),
+            valid.replace(p2p + b'\n', p2p + b'\r\r\n'),
+            valid.replace(diag + b'\n', diag + b'\r\r\n'),
+            valid.replace(diag + b'\n', diag + b'\n' + diag + b'\n'),
+            valid.replace(fail + b'\n', fail + b'\r\r\n'),
+            valid.replace(diag, b'E2E-TRANSPORT-DIAG: post-target-mismatch'),
+            valid.replace(fail, b'FAIL: payload-invalid'),
+            b'FAIL: package-invalid\n' + valid,
+            relay + b'\n' + diag + b'\n' + fail + b'\n',
+            passed + b'\r\r\n' + relay + b'\n' + diag + b'\n' + fail + b'\n',
+            passed + b'\nprivate=' + SECRET + b'\n' + relay + b'\n' + diag + b'\n' + fail + b'\n',
+            passed + b'\n' + relay + b'\n' + p2p + b'\n' + diag + b'\n' + fail + b'\n',
+            p2p + b'\n' + passed + b'\n' + diag + b'\n' + fail + b'\n',
+        )
+        for data in cases:
+            with self.subTest(data=data[:100]):
+                lines = self.run_filter(data)
+                self.assertNotIn(p2p.decode(), lines)
+                self.assertNotIn(relay.decode(), lines)
+                self.assertNotIn(SECRET.decode(), '\n'.join(lines))
+
     def test_retry_sleep_diagnostic_is_exact_first_failure_only(self):
         chain = (b'E2E-TRANSPORT-DIAG: pre-retry-sleep-failed\n'
                  b'FAIL: status-transport-invalid\n')

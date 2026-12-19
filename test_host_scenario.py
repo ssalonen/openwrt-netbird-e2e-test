@@ -460,6 +460,32 @@ def test_guest_failure_diagnostic_is_exact_and_phase_classification_unchanged():
                 assert output.getvalue() == (expected + '\n' if expected else '')
                 assert 'SYNTHETIC_SECRET' not in repr(error.exception) + output.getvalue()
 
+def test_final_guest_stage_uses_same_exact_paired_filter_as_excerpt():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('guest_failure', Path(__file__).with_name('guest-failure.py'))
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    for stage, prefix in ((b'UPGRADE-STAGE: server-p2p-proof', b''),
+                          (b'UPGRADE-STAGE: server-relay-proof', b'UPGRADE-SERVER-P2P-PASS\n')):
+        assert stage.decode() in module.STAGES
+        for invalid in (b'', b'prefix' + stage + b'\n', stage + b'\r\r\n',
+                        stage + b'\nprivate=SYNTHETIC_SECRET\n'):
+            data = (prefix + (stage + b'\r\n' if not invalid else invalid)
+                    + b'E2E-TRANSPORT-DIAG: pre-target-mismatch\n'
+                    + b'FAIL: status-transport-invalid\n')
+            with TemporaryDirectory() as tmp:
+                log = Path(tmp) / 'log'
+                log.write_bytes(data)
+                evidence = SerialEvidence(log)
+                output = StringIO()
+                with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                    await_final(evidence, BASE, NEW, collector=lambda: 1, attempts=1)
+                expected = stage.decode() + '\n' if not invalid else ''
+                assert output.getvalue() == (expected +
+                    'E2E-TRANSPORT-DIAG: pre-target-mismatch\nFAIL: status-transport-invalid\n')
+                assert 'SYNTHETIC_SECRET' not in output.getvalue()
+
 def test_transport_diagnostic_requires_complete_exact_lf_or_crlf_record():
     code = b'E2E-TRANSPORT-DIAG: pre-initial-idle'
     for ending, expected in ((b'\n', True), (b'\r\n', True), (b'', False),
