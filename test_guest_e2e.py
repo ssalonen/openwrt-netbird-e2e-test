@@ -390,13 +390,13 @@ class StatusJsonAcquisitionTests(unittest.TestCase):
                 self.assertIsNone(self.run_child(script))
 
 class StatusProjectionTests(unittest.TestCase):
-    def test_schema_category_at_both_version_checkpoints_without_values(self):
+    def test_final_checkpoint_remains_strict_on_false_link_without_values(self):
         with tempfile.TemporaryDirectory() as directory:
             runner = Runner(Path(directory))
             raw = json.loads(runner.status_json())
             raw['management']['connected'] = False
             raw['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
-            for checkpoint in (_versions, _final_version):
+            for checkpoint in (_final_version,):
                 output = io.StringIO()
                 with patch.object(runner, 'status_json', return_value=json.dumps(raw).encode()) as read, contextlib.redirect_stdout(output):
                     with self.assertRaises(GuestFailure) as caught:
@@ -407,6 +407,67 @@ class StatusProjectionTests(unittest.TestCase):
                                  'E2E-CONTROL-SUBCATEGORY: link-not-connected\n'
                                  'E2E-JSON-CATEGORY: control-field-or-state\n'
                                  'E2E-VERSION-DIAG: schema-rejected\n')
+
+    def test_initial_checkpoint_retries_fully_valid_false_links_then_connects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            good = json.loads(runner.status_json()); runner.events.clear()
+            waiting = json.loads(json.dumps(good))
+            waiting['management']['connected'] = False
+            waiting['signal']['connected'] = False
+            waiting['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+            frames = iter([json.dumps(waiting).encode(), json.dumps(good).encode()])
+            output = io.StringIO()
+            with patch.object(runner, 'status_json', side_effect=lambda: (runner.events.append('status-json'), next(frames))[1]), patch.object(runner, 'sleep', side_effect=lambda _: runner.events.append(('sleep', 1))), contextlib.redirect_stdout(output):
+                self.assertEqual(_versions(runner, '0.82.0'), '0.82.0')
+            self.assertEqual(runner.events, ['status-json', ('sleep', 1), 'status-json'])
+            self.assertEqual(output.getvalue(), '')
+
+    def test_false_link_exhausts_exactly_twenty_and_takes_priority_over_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            frame = json.loads(runner.status_json()); runner.events.clear()
+            frame['signal']['connected'] = False
+            frame['cliVersion'] = '0.84.0'
+            frame['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+            output = io.StringIO()
+            with patch.object(runner, 'status_json', return_value=json.dumps(frame).encode()) as read, patch.object(runner, 'sleep', side_effect=lambda _: runner.events.append(('sleep', 1))), contextlib.redirect_stdout(output):
+                with self.assertRaises(GuestFailure) as caught:
+                    _versions(runner, '0.82.0')
+            self.assertEqual(caught.exception.code, 'status-versions-invalid')
+            self.assertIsNone(caught.exception.__context__)
+            self.assertEqual(runner.events.count(('sleep', 1)), 19)
+            self.assertEqual(read.call_count, 20)
+            self.assertEqual(output.getvalue(), 'E2E-VERSION-DIAG: link-not-connected\n')
+
+    def test_persistent_matching_versions_with_false_management_never_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            frame = json.loads(runner.status_json()); runner.events.clear()
+            frame['management']['connected'] = False
+            frame['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+            output = io.StringIO()
+            with patch.object(runner, 'status_json', return_value=json.dumps(frame).encode()) as read, contextlib.redirect_stdout(output):
+                with self.assertRaises(GuestFailure) as caught: _versions(runner, '0.82.0')
+            self.assertEqual(read.call_count, 20)
+            self.assertEqual(caught.exception.code, 'status-versions-invalid')
+            self.assertEqual(output.getvalue(), 'E2E-VERSION-DIAG: link-not-connected\n')
+            self.assertNotIn('SYNTHETIC_SECRET', output.getvalue() + repr(caught.exception))
+            self.assertEqual(runner.events, [])
+
+    def test_false_link_with_malformed_unrelated_peer_fails_immediately(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            frame = json.loads(runner.status_json()); runner.events.clear()
+            frame['management']['connected'] = False
+            frame['peers']['details'][0]['connectionType'] = 'invalid'
+            frame['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+            output = io.StringIO()
+            with patch.object(runner, 'status_json', return_value=json.dumps(frame).encode()) as read, contextlib.redirect_stdout(output):
+                with self.assertRaises(GuestFailure): _versions(runner, '0.82.0')
+            read.assert_called_once_with()
+            self.assertEqual(runner.events, [])
+            self.assertEqual(output.getvalue(), 'E2E-JSON-CATEGORY: peer-field-or-state\nE2E-VERSION-DIAG: schema-rejected\n')
 
     def test_final_version_read_failure_is_single_observation_and_private(self):
         secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
@@ -485,7 +546,7 @@ class StatusProjectionTests(unittest.TestCase):
             self.assertEqual(output.getvalue(), 'E2E-VERSION-DIAG: read-failed\n')
             self.assertEqual(runner.events, [])
             output = io.StringIO()
-            with patch('guest_e2e.decode_status_json', side_effect=ValueError(secret)), contextlib.redirect_stdout(output):
+            with patch('guest_e2e.decode_readiness_json', side_effect=ValueError(secret)), contextlib.redirect_stdout(output):
                 with self.assertRaises(GuestFailure) as caught:
                     _versions(runner, '0.82.0')
             self.assertEqual(caught.exception.code, 'status-versions-invalid')

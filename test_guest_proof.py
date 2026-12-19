@@ -66,18 +66,22 @@ class ProofTests(unittest.TestCase):
         malformed = b'{"private":"' + SECRET.encode() + b'",'
         no_control = status()
         no_control['signal']['connected'] = False
+        no_management = status()
+        no_management['management']['connected'] = False
         stale = status()
         stale['cliVersion'] = '0.84.0'
         wrong_peer = status(target_ip='100.99.1.9')
         cases = (
             ('pre-parser-rejected', malformed, ['status']),
             ('pre-parser-rejected', no_control, ['status']),
+            ('pre-parser-rejected', no_management, ['status']),
             ('pre-parser-rejected', stale, ['status']),
             ('pre-status-read-failed', RuntimeError(SECRET), ['status']),
             ('pre-target-missing', wrong_peer, ['status']),
             ('pre-target-mismatch', status('Relayed'), ['status']),
             ('post-parser-rejected', malformed, ['status', ('fetch', PATH), 'status']),
             ('post-parser-rejected', no_control, ['status', ('fetch', PATH), 'status']),
+            ('post-parser-rejected', no_management, ['status', ('fetch', PATH), 'status']),
             ('post-parser-rejected', stale, ['status', ('fetch', PATH), 'status']),
             ('post-status-read-failed', RuntimeError(SECRET), ['status', ('fetch', PATH), 'status']),
             ('post-target-missing', wrong_peer, ['status', ('fetch', PATH), 'status']),

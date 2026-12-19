@@ -91,7 +91,7 @@ class FailureFilterTests(unittest.TestCase):
 
     def test_version_diagnostics_only_pair_with_first_exact_adjacent_failure(self):
         failure = b'FAIL: status-versions-invalid'
-        for reason in (b'read-failed', b'schema-rejected', b'version-mismatch'):
+        for reason in (b'read-failed', b'schema-rejected', b'version-mismatch', b'link-not-connected'):
             marker = b'E2E-VERSION-DIAG: ' + reason
             valid = marker + b'\n' + failure + b'\n'
             for data, accepted in (

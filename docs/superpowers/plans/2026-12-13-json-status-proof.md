@@ -10,6 +10,22 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-13-json-status-proof-design.md` (user approved 2026-12-13). Old overarching spec: `docs/superpowers/specs/2026-12-12-python-e2e-orchestration-design.md`.
 
+**Scoped hosted-readiness decision (follow-up, not a relaxation of the approved proof):**
+The initial `_versions` checkpoint may poll a source-valid boolean `false` on
+management or signal only after the same bounded JSON observation has passed
+UTF-8, duplicate-key, type, size/depth, independent-version, root-IP, daemon
+`Connected`, and *all-peer* validation. A false link is never proof: both links
+and both measured versions must match before this checkpoint passes. Within its
+existing 20 observations, a valid false link retries like a valid version
+mismatch; ambiguous reads, JSON, peer data or daemon states fail immediately.
+On exhaustion, the last observation's false link takes precedence over a
+simultaneous version mismatch and yields only fixed `link-not-connected` plus
+`status-versions-invalid`; otherwise a mismatch yields `version-mismatch`.
+Proof pre/post, `_ip`, and one-shot `_final_version` continue using the strict
+decoder, which rejects either false link. No nonce fetch or warm-up is allowed
+at the version checkpoint. This is limited to the initial readiness checkpoint;
+the earlier user-approved design does not approve any broader relaxation.
+
 ## Global Constraints
 
 - Exact historical inputs remain PR #31525, `version_upgrade=true`, `conffile_upgrade=false`, `before_packages_commit=3020ccdc87299dd64d2cfdc9a39c8a191b16191c`; the proof is not a current-master upgrade.

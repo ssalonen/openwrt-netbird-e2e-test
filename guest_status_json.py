@@ -172,7 +172,7 @@ def _peer(record):
     return PeerEvidence(ip, state, transport, record.get('publicKey', ''), record.get('fqdn', ''))
 
 
-def _project(root):
+def _project(root, *, readiness=False):
     if type(root) is not dict:
         raise _LocationError(JSONRejection.ENVELOPE_OR_BOUNDS)
     try:
@@ -200,7 +200,7 @@ def _project(root):
     except ValueError:
         raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE,
                              ControlSubcategory.LINK_SHAPE) from None
-    if not management or not signal:
+    if not readiness and (not management or not signal):
         raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE,
                              ControlSubcategory.LINK_NOT_CONNECTED)
     try:
@@ -239,8 +239,8 @@ def _project_peers(root, cli, daemon, state, own_ip, management, signal):
     return StatusEvidence(daemon, cli, own_ip, state, management, signal, tuple(parsed), True)
 
 
-def decode_status_json(raw: bytes) -> StatusEvidence:
-    """Accept one UTF-8 JSON object; reject ambiguous or reduced status."""
+def _decode(raw: bytes, *, readiness: bool) -> StatusEvidence:
+    """Shared complete, bounded projection; only readiness permits false links."""
     result = None
     location = JSONRejection.ENVELOPE_OR_BOUNDS
     control_subcategory = None
@@ -250,7 +250,7 @@ def decode_status_json(raw: bytes) -> StatusEvidence:
         document = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_pairs,
                               parse_constant=_bad_constant)
         _bounded(document)
-        result = _project(document)
+        result = _project(document, readiness=readiness)
     except _LocationError as error:
         location = error.location
         control_subcategory = error.control_subcategory
@@ -259,6 +259,16 @@ def decode_status_json(raw: bytes) -> StatusEvidence:
     if result is None:
         raise StatusSchemaFailure(location, control_subcategory)
     return result
+
+
+def decode_status_json(raw: bytes) -> StatusEvidence:
+    """Strict proof projection; control links must be connected."""
+    return _decode(raw, readiness=False)
+
+
+def decode_readiness_json(raw: bytes) -> StatusEvidence:
+    """Initial-version-only projection; false links are not proof, even with valid peers."""
+    return _decode(raw, readiness=True)
 
 
 def peer_state(evidence: StatusEvidence, peer_ip: str) -> str | None:

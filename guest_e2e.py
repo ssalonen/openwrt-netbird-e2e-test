@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from guest_checks import GuestFailure, StateSnapshot, installed_package
-from guest_status_json import StatusSchemaFailure, decode_status_json
+from guest_status_json import StatusSchemaFailure, decode_status_json, decode_readiness_json
 from guest_proof import Transport, prove_nonce
 
 _VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
@@ -191,7 +191,7 @@ def _version_failure(reason, json_category=None, control_subcategory=None) -> No
     raise GuestFailure('status-versions-invalid')
 
 
-def _version_observation(runner):
+def _version_observation(runner, *, readiness=False):
     """One read, then one decode; never attach private exception context."""
     json_category = None
     control_subcategory = None
@@ -201,7 +201,7 @@ def _version_observation(runner):
         failed = 'read-failed'
     else:
         try:
-            status = decode_status_json(raw)
+            status = decode_readiness_json(raw) if readiness else decode_status_json(raw)
         except StatusSchemaFailure as error:
             json_category = error.json_rejection
             control_subcategory = error.control_subcategory
@@ -215,11 +215,17 @@ def _version_observation(runner):
 
 
 def _versions(runner, expected):
+    disconnected = False
     for _ in range(20):
-        status = _version_observation(runner)
-        if (status.daemon_version, status.cli_version) == (expected, expected): return expected
-        runner.sleep(1)
-    _version_failure('version-mismatch')
+        status = _version_observation(runner, readiness=True)
+        # A false link wins over a simultaneous version mismatch on exhaustion.
+        disconnected = not (status.management_connected and status.signal_connected)
+        if (not disconnected and (status.daemon_version, status.cli_version) ==
+                (expected, expected)):
+            return expected
+        if _ < 19:
+            runner.sleep(1)
+    _version_failure('link-not-connected' if disconnected else 'version-mismatch')
 
 
 def _final_version(runner, expected):

@@ -9,7 +9,7 @@ import unittest
 
 from guest_checks import GuestFailure
 from guest_status_json import (ControlSubcategory, JSONRejection, StatusSchemaFailure,
-                               decode_status_json, peer_state)
+                               decode_status_json, decode_readiness_json, peer_state)
 
 
 def test_source_category_allowlist_matches_host_excerpt():
@@ -63,6 +63,39 @@ def encode(value):
 
 
 class JSONStatusEvidenceTests(unittest.TestCase):
+    def test_readiness_accepts_only_fully_validated_false_links(self):
+        for link in ('management', 'signal'):
+            data = overview(); data[link]['connected'] = False
+            data['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+            evidence = decode_readiness_json(encode(data))
+            self.assertIs(getattr(evidence, link + '_connected'), False)
+            self.assertEqual(len(evidence.peers), 1)
+            with self.assertRaises(StatusSchemaFailure):
+                decode_status_json(encode(data))
+            for bad in ('invalid peer', 'duplicate peer'):
+                corrupt = json.loads(encode(data))
+                if bad == 'invalid peer':
+                    corrupt['peers']['details'][0]['connectionType'] = 'bogus'
+                else:
+                    corrupt['peers']['details'].append(corrupt['peers']['details'][0].copy())
+                    corrupt['peers']['total'] = 2
+                    corrupt['peers']['connected'] = 2
+                with self.assertRaises(StatusSchemaFailure) as caught:
+                    decode_readiness_json(encode(corrupt))
+                self.assertIs(caught.exception.json_rejection, JSONRejection.PEER_FIELD_OR_STATE)
+                self.assertIsNone(caught.exception.__context__)
+                self.assertNotIn('SYNTHETIC_SECRET', repr(caught.exception.__dict__))
+
+    def test_readiness_rejects_nonapproved_daemon_and_malformed_links(self):
+        for value in ('Connecting', 'NeedsLogin', None):
+            data = overview(); data['management']['connected'] = False
+            data['daemonStatus'] = value
+            with self.assertRaises(StatusSchemaFailure):
+                decode_readiness_json(encode(data))
+        data = overview(); data['signal']['connected'] = 0
+        with self.assertRaises(StatusSchemaFailure):
+            decode_readiness_json(encode(data))
+
     def test_control_subcategories_preserve_rejection_without_private_values(self):
         secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
         cases = []
