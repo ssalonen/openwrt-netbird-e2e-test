@@ -149,6 +149,36 @@ def test_fetch_class_first_failure_chain_precedes_synthesized_stage():
                 assert output.getvalue() == (parent.decode() + '\n' + label.decode() +
                                              '\nE2E-PAYLOAD-LAST-STAGE: baseline-p2p\nFAIL: payload-invalid\n')
 
+def test_host_and_standalone_accept_only_exact_fixed_fetch_classes():
+    expected = ('executable-missing', 'python-deadline', 'decode-or-other',
+                'runner-unavailable', 'wrapper-deadline-possible',
+                'wrapper-failure-possible', 'child-uninvokable-possible',
+                'child-missing-possible', 'fetch-generic-possible',
+                'fetch-connect-or-timeout-possible', 'fetch-http-response-possible',
+                'other-command-nonzero')
+    import subprocess
+    import sys
+    from host_scenario import _payload_fetch_classes
+    from guest_proof import FetchClass
+    assert {member.value for member in FetchClass} == set(expected)
+    assert _payload_fetch_classes() == {
+        b'E2E-PAYLOAD-FETCH-CLASS: ' + value.encode() for value in expected}
+    for kind in (*expected, 'fetch-command-nonzero', 'unknown',
+                 'other-command-nonzero124'):
+        label = 'E2E-PAYLOAD-FETCH-CLASS: ' + kind
+        chain = ('E2E-PAYLOAD-DIAG: fetch-unavailable\n' + label +
+                 '\nFAIL: payload-invalid\n').encode()
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'serial'
+            path.write_bytes(b'UPGRADE-STAGE: baseline-p2p\n' + chain)
+            host = SerialEvidence(path).payload_fetch_class_record()
+            filtered = subprocess.run([sys.executable, str(Path(__file__).with_name('guest-failure.py')),
+                                       str(path)], capture_output=True, text=True, check=True)
+            accepted = kind in expected
+            assert (host == label) == accepted
+            assert (label in filtered.stdout.splitlines()) == accepted
+            assert filtered.stderr == ''
+
 def test_payload_stage_not_emitted_for_other_failure_or_host_phase():
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / 'serial'

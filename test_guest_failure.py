@@ -86,23 +86,23 @@ class FailureFilterTests(unittest.TestCase):
             MARKERS[0], MARKERS[1], MARKERS[3], MARKERS[4], MARKERS[5], MARKERS[6], MARKERS[7]))
         for chain, expected in (
             (b'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
-             b'E2E-PAYLOAD-FETCH-CLASS: fetch-command-nonzero\n'
+             b'E2E-PAYLOAD-FETCH-CLASS: other-command-nonzero\n'
              b'FAIL: payload-invalid\n',
              ['E2E-PAYLOAD-DIAG: fetch-unavailable',
-              'E2E-PAYLOAD-FETCH-CLASS: fetch-command-nonzero', 'FAIL: payload-invalid']),
+              'E2E-PAYLOAD-FETCH-CLASS: other-command-nonzero', 'FAIL: payload-invalid']),
             (b'E2E-PAYLOAD-DIAG: nonce-mismatch\nFAIL: payload-invalid\n',
              ['E2E-PAYLOAD-DIAG: nonce-mismatch', 'FAIL: payload-invalid']),
             (b'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
-             b'E2E-PAYLOAD-FETCH-CLASS: fetch-command-nonzero\r\r\n'
+             b'E2E-PAYLOAD-FETCH-CLASS: other-command-nonzero\r\r\n'
              b'FAIL: payload-invalid\n', []),
             (b'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
-             b'E2E-PAYLOAD-FETCH-CLASS: fetch-command-nonzero\n'
+             b'E2E-PAYLOAD-FETCH-CLASS: other-command-nonzero\n'
              b'FAIL: package-invalid\n', []),
         ):
             with self.subTest(chain=chain):
                 lines = self.run_filter(b'private=' + SECRET + b'\n' + chain + later)
                 for marker in ('E2E-PAYLOAD-DIAG: fetch-unavailable',
-                               'E2E-PAYLOAD-FETCH-CLASS: fetch-command-nonzero',
+                               'E2E-PAYLOAD-FETCH-CLASS: other-command-nonzero',
                                'E2E-PAYLOAD-DIAG: nonce-mismatch'):
                     self.assertEqual(marker in lines, marker in expected)
                 if expected:
@@ -116,7 +116,7 @@ class FailureFilterTests(unittest.TestCase):
 
     def test_fetch_class_only_in_unique_first_failure_chain(self):
         parent = b'E2E-PAYLOAD-DIAG: fetch-unavailable'
-        label = b'E2E-PAYLOAD-FETCH-CLASS: fetch-command-nonzero'
+        label = b'E2E-PAYLOAD-FETCH-CLASS: other-command-nonzero'
         fail = b'FAIL: payload-invalid'
         valid = b'\n'.join((parent, label, fail)) + b'\n'
         invalid = (valid[:-1], valid.replace(b'\n', b'\r\r\n'),

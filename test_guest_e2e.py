@@ -11,14 +11,15 @@ from pathlib import Path
 
 from guest_checks import GuestFailure
 from guest_e2e import GuestConfig, SystemRunner, _versions, _final_version, _ip, run_version_upgrade_guest, main
+from guest_proof import FetchClass, FetchUnavailable
 
 class FetchClassTests(unittest.TestCase):
     def test_subprocess_failure_classes_have_no_original_exception_chain(self):
         secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
         failures = ((FileNotFoundError(secret), 'executable-missing'),
                     (subprocess.TimeoutExpired('timeout ' + secret, 10), 'python-deadline'),
-                    (subprocess.CalledProcessError(124, 'timeout ' + secret, output=secret), 'fetch-command-nonzero'),
-                    (subprocess.CalledProcessError(127, 'timeout ' + secret, output=secret), 'fetch-command-nonzero'),
+                    (subprocess.CalledProcessError(124, 'timeout ' + secret, output=secret), 'wrapper-deadline-possible'),
+                    (subprocess.CalledProcessError(127, 'timeout ' + secret, output=secret), 'child-missing-possible'),
                     (UnicodeError(secret), 'decode-or-other'),
                     (OSError(secret), 'decode-or-other'))
         for failure, expected in failures:
@@ -31,6 +32,39 @@ class FetchClassTests(unittest.TestCase):
                 self.assertIsNone(error.__context__)
                 self.assertIsNone(error.__cause__)
                 self.assertNotIn(secret, repr(error) + repr(error.__dict__))
+
+    def test_numeric_exit_codes_only_map_to_fixed_possible_outcomes(self):
+        secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+        cases = ((124, 'wrapper-deadline-possible'), (125, 'wrapper-failure-possible'),
+                 (126, 'child-uninvokable-possible'), (127, 'child-missing-possible'),
+                 (1, 'fetch-generic-possible'), (4, 'fetch-connect-or-timeout-possible'),
+                 (8, 'fetch-http-response-possible'), (2, 'other-command-nonzero'),
+                 (3, 'other-command-nonzero'), (5, 'other-command-nonzero'),
+                 (255, 'other-command-nonzero'), (-9, 'other-command-nonzero'),
+                 (0, 'other-command-nonzero'),  # Malformed CalledProcessError, not a success.
+                 (True, 'other-command-nonzero'), (False, 'other-command-nonzero'),
+                 ('124', 'other-command-nonzero'), (None, 'other-command-nonzero'))
+        runner = SystemRunner(type('Config', (), {'peer_ip': '100.64.0.2', 'port': 8080})())
+        for code, expected in cases:
+            failure = subprocess.CalledProcessError(code, 'timeout ' + secret,
+                                                    output=secret, stderr=secret)
+            failure.__context__ = ValueError('context-' + secret)
+            with self.subTest(code=code), patch('guest_e2e.subprocess.run', side_effect=failure):
+                with self.assertRaises(FetchUnavailable) as caught:
+                    runner.fetch('/p2p-nonce')
+                error = caught.exception
+                self.assertIs(type(error.fetch_class), FetchClass)
+                self.assertEqual(error.fetch_class.value, expected)
+                self.assertEqual(error.args, (expected,))
+                self.assertIsNone(error.__context__)
+                self.assertIsNone(error.__cause__)
+                self.assertNotIn(secret, repr(error) + repr(error.__dict__))
+
+    def test_successful_command_does_not_classify_zero(self):
+        runner = SystemRunner(type('Config', (), {'peer_ip': '100.64.0.2', 'port': 8080})())
+        completed = subprocess.CompletedProcess(('timeout',), 0, stdout=' nonce \n', stderr=None)
+        with patch('guest_e2e.subprocess.run', return_value=completed):
+            self.assertEqual(runner.fetch('/p2p-nonce'), 'nonce')
 
     def test_successful_empty_fetch_is_still_empty_string(self):
         with patch('guest_e2e.subprocess.run', return_value=type('Result', (), {'stdout': '  '})()):

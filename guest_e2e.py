@@ -125,8 +125,21 @@ class SystemRunner:
             failure_class = FetchClass.EXECUTABLE_MISSING
         except subprocess.TimeoutExpired:
             failure_class = FetchClass.PYTHON_DEADLINE
-        except subprocess.CalledProcessError:
-            failure_class = FetchClass.FETCH_COMMAND_NONZERO
+        except subprocess.CalledProcessError as failure:
+            # timeout may pass through wget's code: these are possible outcomes only.
+            code = failure.returncode
+            if type(code) is int:
+                failure_class = {
+                    124: FetchClass.WRAPPER_DEADLINE_POSSIBLE,
+                    125: FetchClass.WRAPPER_FAILURE_POSSIBLE,
+                    126: FetchClass.CHILD_UNINVOKABLE_POSSIBLE,
+                    127: FetchClass.CHILD_MISSING_POSSIBLE,
+                    1: FetchClass.FETCH_GENERIC_POSSIBLE,
+                    4: FetchClass.FETCH_CONNECT_OR_TIMEOUT_POSSIBLE,
+                    8: FetchClass.FETCH_HTTP_RESPONSE_POSSIBLE,
+                }.get(code, FetchClass.OTHER_COMMAND_NONZERO)
+            else:
+                failure_class = FetchClass.OTHER_COMMAND_NONZERO
         except (OSError, UnicodeError, subprocess.SubprocessError):
             failure_class = FetchClass.DECODE_OR_OTHER
         raise FetchUnavailable(failure_class)

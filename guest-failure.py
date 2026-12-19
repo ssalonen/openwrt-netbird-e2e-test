@@ -135,8 +135,12 @@ CONTROL_SUBCATEGORIES = {'E2E-CONTROL-SUBCATEGORY: ' + subtype for subtype in (
 PAYLOAD_DIAGNOSTICS = {'E2E-PAYLOAD-DIAG: fetch-unavailable',
                        'E2E-PAYLOAD-DIAG: nonce-mismatch'}
 PAYLOAD_FETCH_CLASSES = {'E2E-PAYLOAD-FETCH-CLASS: ' + kind for kind in (
-    'executable-missing', 'python-deadline', 'fetch-command-nonzero',
-    'decode-or-other', 'runner-unavailable')}
+    'executable-missing', 'python-deadline', 'decode-or-other',
+    'runner-unavailable', 'wrapper-deadline-possible',
+    'wrapper-failure-possible', 'child-uninvokable-possible',
+    'child-missing-possible', 'fetch-generic-possible',
+    'fetch-connect-or-timeout-possible', 'fetch-http-response-possible',
+    'other-command-nonzero')}
 
 
 PHASE_MARKERS = (

@@ -139,8 +139,12 @@ def _control_subcategories():
 
 def _payload_fetch_classes():
     return {b'E2E-PAYLOAD-FETCH-CLASS: ' + value for value in (
-        b'executable-missing', b'python-deadline', b'fetch-command-nonzero',
-        b'decode-or-other', b'runner-unavailable')}
+        b'executable-missing', b'python-deadline', b'decode-or-other',
+        b'runner-unavailable', b'wrapper-deadline-possible',
+        b'wrapper-failure-possible', b'child-uninvokable-possible',
+        b'child-missing-possible', b'fetch-generic-possible',
+        b'fetch-connect-or-timeout-possible', b'fetch-http-response-possible',
+        b'other-command-nonzero')}
 
 def _prior_payload_marker(record):
     return record.startswith((b'E2E-PAYLOAD-DIAG:', b'E2E-PAYLOAD-FETCH-CLASS:'))

@@ -16,7 +16,14 @@ class Transport(str, Enum):
 class FetchClass(str, Enum):
     EXECUTABLE_MISSING = 'executable-missing'
     PYTHON_DEADLINE = 'python-deadline'
-    FETCH_COMMAND_NONZERO = 'fetch-command-nonzero'
+    WRAPPER_DEADLINE_POSSIBLE = 'wrapper-deadline-possible'
+    WRAPPER_FAILURE_POSSIBLE = 'wrapper-failure-possible'
+    CHILD_UNINVOKABLE_POSSIBLE = 'child-uninvokable-possible'
+    CHILD_MISSING_POSSIBLE = 'child-missing-possible'
+    FETCH_GENERIC_POSSIBLE = 'fetch-generic-possible'
+    FETCH_CONNECT_OR_TIMEOUT_POSSIBLE = 'fetch-connect-or-timeout-possible'
+    FETCH_HTTP_RESPONSE_POSSIBLE = 'fetch-http-response-possible'
+    OTHER_COMMAND_NONZERO = 'other-command-nonzero'
     DECODE_OR_OTHER = 'decode-or-other'
     RUNNER_UNAVAILABLE = 'runner-unavailable'
 
