@@ -46,11 +46,15 @@ FAIL status-versions-invalid`; cleanup passed. This is not transport evidence.
 Both pinned versions' `client/status/status.go` expose root `netbirdIp` as a Go
 string (possibly empty during Connecting), and the full renderer builds
 `sshServer.sessions` as an actual list even without an SSH server
-(`status.go:290–295`). The reduced `client/cmd/status.go:103–128` overview
-leaves `sessions:null`; it cannot authorize an empty root IP. Only initial
-`decode_readiness_json` accepts exact Connecting as a fully validated not-ready
-observation, with all peers, versions, link booleans and bounded envelope
-checked before returning. Empty IP additionally requires `sshServer` dict,
+(`status.go:290–295`). In v0.84 the reduced `client/cmd/status.go:103–128`
+overview leaves `sessions:null`, so the array excludes that reduced response.
+In v0.82 a nil full-status response passed through the converter can also
+produce an empty sessions array: this witness is not universal. Such an
+empty-IP Connecting observation remains **not ready** and cannot pass a
+version checkpoint or nonce proof. Only initial `decode_readiness_json`
+accepts exact Connecting as a fully projected not-ready observation, with
+all peers, versions, link booleans and bounded envelope checked before
+returning. Empty IP additionally requires `sshServer` dict,
 boolean `enabled` and list `sessions`. All other invalid/missing IPs and daemon
 states reject. `_versions` remains bounded at 20 reads/19 sleeps and succeeds
 only with Connected, both versions matching and both links true; on last valid
