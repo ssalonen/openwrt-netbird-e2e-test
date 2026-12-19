@@ -121,7 +121,7 @@ class FailureFilterTests(unittest.TestCase):
                                  'E2E-PAYLOAD-DIAG: nonce-mismatch', 'FAIL: payload-invalid'])
 
     def test_control_subcategory_only_in_first_exact_four_record_chain(self):
-        subtype = b'E2E-CONTROL-SUBCATEGORY: link-shape'
+        subtype = b'E2E-CONTROL-SUBCATEGORY: daemon-state-idle'
         category = b'E2E-JSON-CATEGORY: control-field-or-state'
         diag = b'E2E-VERSION-DIAG: schema-rejected'
         fail = b'FAIL: status-versions-invalid'
@@ -134,13 +134,22 @@ class FailureFilterTests(unittest.TestCase):
                    valid.replace(category, b'E2E-JSON-CATEGORY: peer-field-or-state'),
                    valid.replace(diag, b'E2E-VERSION-DIAG: read-failed'),
                    subtype + b'\n' + valid,
+                   subtype + SECRET + b'\n' + valid,
                    b'\n'.join((category, diag, fail)) + b'\n',
                    b'FAIL: package-invalid\n' + valid)
-        for data, accepted in ((valid, True), (valid.replace(b'\n', b'\r\n'), True),
-                               *((item, False) for item in invalid)):
-            with self.subTest(data=data[:60]):
-                self.assertEqual(subtype.decode() in self.run_filter(data), accepted)
-                self.assertEqual(category.decode() in self.run_filter(data), accepted)
+        from guest_status_json import ControlSubcategory
+        for member in ControlSubcategory:
+            candidate = b'E2E-CONTROL-SUBCATEGORY: ' + member.value.encode()
+            for data, accepted in ((valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                                   *((item, False) for item in invalid)):
+                data = data.replace(subtype, candidate)
+                with self.subTest(data=data[:60]):
+                    lines = self.run_filter(data)
+                    self.assertEqual(candidate.decode() in lines, accepted)
+                    self.assertEqual(category.decode() in lines, accepted)
+        lines = self.run_filter(valid.replace(subtype, b'E2E-CONTROL-SUBCATEGORY: daemon-state-not-connected'))
+        self.assertNotIn(category.decode(), lines)
+        self.assertNotIn(subtype.decode(), lines)
 
     def test_json_category_only_in_exact_first_schema_chain(self):
         category = b'E2E-JSON-CATEGORY: peer-field-or-state'

@@ -301,7 +301,7 @@ class SerialEvidence:
                         and records[index - 1] == b'E2E-VERSION-DIAG: schema-rejected'
                         and records[index - 2] == b'E2E-JSON-CATEGORY: control-field-or-state'
                         and records[index - 3] in _control_subcategories()
-                        and not any(previous in _control_subcategories() or
+                        and not any(previous.startswith(b'E2E-CONTROL-SUBCATEGORY:') or
                                     previous in _json_categories() or previous in _version_diagnostics()
                                     for previous in records[:index - 3])):
                     return records[index - 3].decode('ascii')

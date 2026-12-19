@@ -27,6 +27,10 @@ def test_source_category_allowlist_matches_host_excerpt():
     from host_scenario import _control_subcategories
     assert module.CONTROL_SUBCATEGORIES == subtypes
     assert _control_subcategories() == {item.encode('ascii') for item in subtypes}
+    assert {item.value for item in ControlSubcategory} == {
+        'daemon-state-idle', 'daemon-state-connecting', 'daemon-state-needs-login',
+        'daemon-state-login-failed', 'daemon-state-session-expired',
+        'daemon-state-unknown', 'daemon-state-shape', 'link-not-connected', 'link-shape'}
 
 
 def peer(ip='100.90.0.2', state='Connected', transport='P2P', key='PeerKey', fqdn='peer.example.com'):
@@ -102,10 +106,20 @@ class JSONStatusEvidenceTests(unittest.TestCase):
     def test_control_subcategories_preserve_rejection_without_private_values(self):
         secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
         cases = []
-        for value in ('Connecting', secret, 7, None):
+        daemon_cases = (('Idle', ControlSubcategory.DAEMON_STATE_IDLE),
+                        ('Connecting', ControlSubcategory.DAEMON_STATE_CONNECTING),
+                        ('NeedsLogin', ControlSubcategory.DAEMON_STATE_NEEDS_LOGIN),
+                        ('LoginFailed', ControlSubcategory.DAEMON_STATE_LOGIN_FAILED),
+                        ('SessionExpired', ControlSubcategory.DAEMON_STATE_SESSION_EXPIRED),
+                        *((value, ControlSubcategory.DAEMON_STATE_UNKNOWN)
+                          for value in (secret, 'Disconnected', 'connected', 'IDLE', 'Idle ')),
+                        *((value, ControlSubcategory.DAEMON_STATE_SHAPE)
+                          for value in (7, False, [], {}, None)))
+        for value, subtype in daemon_cases:
             data = overview(); data['daemonStatus'] = value; data['private'] = secret
-            cases.append((data, ControlSubcategory.DAEMON_STATE_SHAPE if type(value) is not str
-                          else ControlSubcategory.DAEMON_STATE_NOT_CONNECTED))
+            cases.append((data, subtype))
+        data = overview(); del data['daemonStatus']; data['private'] = secret
+        cases.append((data, ControlSubcategory.DAEMON_STATE_SHAPE))
         for link in ('management', 'signal'):
             for value, subtype in ((False, ControlSubcategory.LINK_NOT_CONNECTED),
                                    (secret, ControlSubcategory.LINK_SHAPE),
@@ -125,6 +139,7 @@ class JSONStatusEvidenceTests(unittest.TestCase):
                 self.assertEqual(str(error), 'status-transport-invalid')
                 self.assertIsNone(error.__context__)
                 self.assertNotIn(secret, repr(error) + repr(error.__dict__))
+                self.assertIsNone(error.__cause__)
 
     def test_envelope_duplicate_keys_and_bounds_have_no_control_subcategory(self):
         for raw in (b'{"daemonStatus":"Connected","daemonStatus":"Connecting"}',

@@ -129,7 +129,9 @@ JSON_CATEGORIES = {'E2E-JSON-CATEGORY: ' + category for category in (
     'envelope-or-bounds', 'version-field', 'root-ip',
     'control-field-or-state', 'peer-field-or-state')}
 CONTROL_SUBCATEGORIES = {'E2E-CONTROL-SUBCATEGORY: ' + subtype for subtype in (
-    'daemon-state-not-connected', 'daemon-state-shape', 'link-not-connected', 'link-shape')}
+    'daemon-state-idle', 'daemon-state-connecting', 'daemon-state-needs-login',
+    'daemon-state-login-failed', 'daemon-state-session-expired', 'daemon-state-unknown',
+    'daemon-state-shape', 'link-not-connected', 'link-shape')}
 PAYLOAD_DIAGNOSTICS = {'E2E-PAYLOAD-DIAG: fetch-unavailable',
                        'E2E-PAYLOAD-DIAG: nonce-mismatch'}
 PAYLOAD_FETCH_CLASSES = {'E2E-PAYLOAD-FETCH-CLASS: ' + kind for kind in (
@@ -265,7 +267,8 @@ def main(path):
                       and first_failure >= 3
                       and records[paired_json] == b'E2E-JSON-CATEGORY: control-field-or-state'
                       and records[first_failure - 3] in subtypes
-                      and not any(record in subtypes for record in records[:first_failure - 3])
+                      and not any(record.startswith(b'E2E-CONTROL-SUBCATEGORY:')
+                                  for record in records[:first_failure - 3])
                       else None)
     if paired_json is not None and records[paired_json] == b'E2E-JSON-CATEGORY: control-field-or-state' and paired_control is None:
         paired_json = None

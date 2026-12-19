@@ -415,6 +415,36 @@ class StatusJsonAcquisitionTests(unittest.TestCase):
                 self.assertIsNone(self.run_child(script))
 
 class StatusProjectionTests(unittest.TestCase):
+    def test_all_version_checkpoints_reject_daemon_states_without_retry_or_private_output(self):
+        secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+        for value, subtype in (('Idle', 'daemon-state-idle'),
+                               ('Connecting', 'daemon-state-connecting'),
+                               ('NeedsLogin', 'daemon-state-needs-login'),
+                               ('LoginFailed', 'daemon-state-login-failed'),
+                               ('SessionExpired', 'daemon-state-session-expired'),
+                               (secret, 'daemon-state-unknown'),
+                               ('idle', 'daemon-state-unknown'),
+                               (False, 'daemon-state-shape')):
+            for checkpoint in (_versions, _final_version):
+                with self.subTest(value=value, checkpoint=checkpoint.__name__), tempfile.TemporaryDirectory() as directory:
+                    runner = Runner(Path(directory))
+                    frame = json.loads(runner.status_json()); runner.events.clear()
+                    frame['daemonStatus'] = value
+                    frame['private'] = secret
+                    output = io.StringIO()
+                    with patch.object(runner, 'status_json', return_value=json.dumps(frame).encode()) as read, \
+                            contextlib.redirect_stdout(output), self.assertRaises(GuestFailure) as caught:
+                        checkpoint(runner, '0.82.0')
+                    read.assert_called_once_with()
+                    self.assertEqual(runner.events, [])
+                    self.assertEqual(caught.exception.code, 'status-versions-invalid')
+                    self.assertIsNone(caught.exception.__context__)
+                    self.assertEqual(output.getvalue(),
+                                     f'E2E-CONTROL-SUBCATEGORY: {subtype}\n'
+                                     'E2E-JSON-CATEGORY: control-field-or-state\n'
+                                     'E2E-VERSION-DIAG: schema-rejected\n')
+                    self.assertNotIn(secret, output.getvalue())
+
     def test_final_checkpoint_remains_strict_on_false_link_without_values(self):
         with tempfile.TemporaryDirectory() as directory:
             runner = Runner(Path(directory))

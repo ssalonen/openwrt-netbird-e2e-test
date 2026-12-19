@@ -240,7 +240,7 @@ def test_json_category_requires_exact_adjacent_schema_chain():
 
 
 def test_control_subcategory_requires_exact_four_record_chain():
-    subtype = b'E2E-CONTROL-SUBCATEGORY: daemon-state-not-connected'
+    subtype = b'E2E-CONTROL-SUBCATEGORY: daemon-state-idle'
     category = b'E2E-JSON-CATEGORY: control-field-or-state'
     diag = b'E2E-VERSION-DIAG: schema-rejected'
     fail = b'FAIL: status-versions-invalid'
@@ -254,22 +254,31 @@ def test_control_subcategory_requires_exact_four_record_chain():
                valid.replace(category, b'E2E-JSON-CATEGORY: peer-field-or-state'),
                valid.replace(diag, b'E2E-VERSION-DIAG: read-failed'),
                subtype + b'\n' + valid,
+               subtype + secret + b'\n' + valid,
                subtype + b'\nnoise\n' + b'\n'.join((category, diag, fail)) + b'\n',
                b'\n'.join((category, diag, fail)) + b'\n',
                b'FAIL: package-invalid\n' + valid)
-    for data, accepted in ((valid, True), (valid.replace(b'\n', b'\r\n'), True),
-                           *((item, False) for item in invalid)):
-        with TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'serial'
-            path.write_bytes(b'private=' + secret + b'\n' + data)
-            evidence = SerialEvidence(path)
-            assert (evidence.control_subcategory_record() == subtype.decode()) == accepted
-            assert (evidence.json_category_record() == category.decode()) == accepted
-            err = StringIO()
-            with redirect_stderr(err), unittest.TestCase().assertRaises(HostGateError):
-                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
-            assert (subtype.decode() in err.getvalue()) == accepted
-            assert secret.decode() not in err.getvalue()
+    from guest_status_json import ControlSubcategory
+    for member in ControlSubcategory:
+        candidate = b'E2E-CONTROL-SUBCATEGORY: ' + member.value.encode()
+        for data, accepted in ((valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                               *((item, False) for item in invalid)):
+            data = data.replace(subtype, candidate)
+            with TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'serial'
+                path.write_bytes(b'private=' + secret + b'\n' + data)
+                evidence = SerialEvidence(path)
+                assert (evidence.control_subcategory_record() == candidate.decode()) == accepted
+                assert (evidence.json_category_record() == category.decode()) == accepted
+                err = StringIO()
+                with redirect_stderr(err), unittest.TestCase().assertRaises(HostGateError):
+                    await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+                assert (candidate.decode() in err.getvalue()) == accepted
+                assert secret.decode() not in err.getvalue()
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'serial'
+        path.write_bytes(valid.replace(subtype, b'E2E-CONTROL-SUBCATEGORY: daemon-state-not-connected'))
+        assert SerialEvidence(path).control_subcategory_record() is None
 
 
 def test_late_baseline_ip_cannot_release_guest_or_server():

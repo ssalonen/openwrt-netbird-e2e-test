@@ -28,10 +28,23 @@ class JSONRejection(Enum):
     PEER_FIELD_OR_STATE = 'peer-field-or-state'
 
 class ControlSubcategory(Enum):
-    DAEMON_STATE_NOT_CONNECTED = 'daemon-state-not-connected'
+    DAEMON_STATE_IDLE = 'daemon-state-idle'
+    DAEMON_STATE_CONNECTING = 'daemon-state-connecting'
+    DAEMON_STATE_NEEDS_LOGIN = 'daemon-state-needs-login'
+    DAEMON_STATE_LOGIN_FAILED = 'daemon-state-login-failed'
+    DAEMON_STATE_SESSION_EXPIRED = 'daemon-state-session-expired'
+    DAEMON_STATE_UNKNOWN = 'daemon-state-unknown'
     DAEMON_STATE_SHAPE = 'daemon-state-shape'
     LINK_NOT_CONNECTED = 'link-not-connected'
     LINK_SHAPE = 'link-shape'
+
+_NONCONNECTED_DAEMON_STATES = {
+    'Idle': ControlSubcategory.DAEMON_STATE_IDLE,
+    'Connecting': ControlSubcategory.DAEMON_STATE_CONNECTING,
+    'NeedsLogin': ControlSubcategory.DAEMON_STATE_NEEDS_LOGIN,
+    'LoginFailed': ControlSubcategory.DAEMON_STATE_LOGIN_FAILED,
+    'SessionExpired': ControlSubcategory.DAEMON_STATE_SESSION_EXPIRED,
+}
 
 class StatusSchemaFailure(GuestFailure):
     """Fixed code and source-owned location only; no status or exception context."""
@@ -189,7 +202,7 @@ def _project(root, *, readiness=False):
                              ControlSubcategory.DAEMON_STATE_SHAPE) from None
     if state != 'Connected':
         raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE,
-                             ControlSubcategory.DAEMON_STATE_NOT_CONNECTED)
+                             _NONCONNECTED_DAEMON_STATES.get(state, ControlSubcategory.DAEMON_STATE_UNKNOWN))
     try:
         own_ip = _ipv4(_field(root, 'netbirdIp', str), cidr=True)
     except ValueError:
