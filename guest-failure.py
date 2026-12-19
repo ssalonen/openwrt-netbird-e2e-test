@@ -125,7 +125,8 @@ FETCH_REASONS = {
     'target-transport-parser-rejected', 'payload-unavailable-or-transport-changed',
 }
 VERSION_DIAGNOSTICS = {'E2E-VERSION-DIAG: ' + reason for reason in
-                       ('read-failed', 'schema-rejected', 'version-mismatch', 'link-not-connected')}
+                       ('read-failed', 'schema-rejected', 'version-mismatch', 'link-not-connected',
+                        'daemon-connecting')}
 JSON_CATEGORIES = {'E2E-JSON-CATEGORY: ' + category for category in (
     'envelope-or-bounds', 'version-field', 'root-ip',
     'control-field-or-state', 'peer-field-or-state')}

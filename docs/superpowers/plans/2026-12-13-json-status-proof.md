@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-13-json-status-proof-design.md` (user approved 2026-12-13). Old overarching spec: `docs/superpowers/specs/2026-12-12-python-e2e-orchestration-design.md`.
 
-**Scoped hosted-readiness decision (follow-up, not a relaxation of the approved proof):**
+**Earlier scoped hosted-readiness decision (false-link subset; extended by the narrow Connecting follow-up below, not a relaxation of proof):**
 The initial `_versions` checkpoint may poll a source-valid boolean `false` on
 management or signal only after the same bounded JSON observation has passed
 UTF-8, duplicate-key, type, size/depth, independent-version, root-IP, daemon
@@ -37,6 +37,26 @@ the earlier user-approved design does not approve any broader relaxation.
 - Keep serial LF/one CRLF complete-record allowlist, host prefix/server migration gate, cleanup readback, report artifact fields and PR #1 OPEN/draft. Do not merge or publish upstream. Do not install Python on a user's router.
 
 ## Review Focus
+
+**Narrow initial-version Connecting follow-up (historical run 50524177042):**
+Tagged v0.82/v0.84 `client/status/status.go` emits `netbirdIp` as a Go string:
+Connecting may carry `""`. Its full renderer supplies `sshServer` with boolean
+`enabled` and actual list `sessions` even when SSH is absent (`status.go:290–295`);
+the reduced overview from `client/cmd/status.go:103–128` leaves `sessions:null`.
+Only `decode_readiness_json` may project exact `Connecting` after complete
+bounded JSON, independent numeric versions, both link booleans and *every* peer
+validate. Empty root IP requires that full SSH witness; missing/null/invalid
+IP remains invalid and valid bare/CIDR IP still validates all peers. Other
+daemon states reject immediately. `_versions` polls at most 20 observations
+and 19 sleeps; it passes only Connected + both expected versions + both true
+links. On exhaustion, the last valid Connecting emits fixed
+`E2E-VERSION-DIAG: daemon-connecting` immediately before first terminal
+`FAIL: status-versions-invalid`, ahead of simultaneous false link/mismatch.
+Read/schema errors reject immediately; no early control-subcategory catch/retry.
+`decode_status_json`, `_final_version`, `_ip` and pre/post nonce proof remain
+strict and one-shot where applicable. Host/filter exact-record allowlists pair
+only complete LF or single-CRLF records. Local RED/GREEN and full gates do not
+replace parent review or both-architecture exact-head hosted verification.
 
 - Oversized or hung `status --json` child: stdout bound is enforced while reading, child killed/reaped before fixed error; Task 2 tests exact limit, over-limit, timeout and process cleanup.
 - v0.84 reduced overview with versions but no detailed peer status: never counted as target missing/ready; Task 1 explicitly rejects it.

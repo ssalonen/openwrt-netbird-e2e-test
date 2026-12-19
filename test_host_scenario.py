@@ -209,7 +209,8 @@ def test_payload_diagnostic_remains_separate_from_nonbaseline_stage_context():
 
 def test_version_diagnostic_at_first_failure_only_never_weakens_phase_proof():
     secret = b'SYNTHETIC_SECRET_DO_NOT_LOG'
-    for reason in (b'read-failed', b'schema-rejected', b'version-mismatch', b'link-not-connected'):
+    for reason in (b'read-failed', b'schema-rejected', b'version-mismatch', b'link-not-connected',
+                   b'daemon-connecting'):
         diag = b'E2E-VERSION-DIAG: ' + reason
         fail = b'FAIL: status-versions-invalid'
         for data, accepted in (

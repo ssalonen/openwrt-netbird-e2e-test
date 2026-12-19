@@ -452,7 +452,6 @@ class StatusProjectionTests(unittest.TestCase):
     def test_all_version_checkpoints_reject_daemon_states_without_retry_or_private_output(self):
         secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
         for value, subtype in (('Idle', 'daemon-state-idle'),
-                               ('Connecting', 'daemon-state-connecting'),
                                ('NeedsLogin', 'daemon-state-needs-login'),
                                ('LoginFailed', 'daemon-state-login-failed'),
                                ('SessionExpired', 'daemon-state-session-expired'),
@@ -497,6 +496,29 @@ class StatusProjectionTests(unittest.TestCase):
                                  'E2E-JSON-CATEGORY: control-field-or-state\n'
                                  'E2E-VERSION-DIAG: schema-rejected\n')
 
+    def test_final_version_and_ip_reject_connecting_with_full_empty_ip_witness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            frame = json.loads(runner.status_json()); runner.events.clear()
+            frame.update(daemonStatus='Connecting', netbirdIp='',
+                         sshServer={'enabled': False, 'sessions': []},
+                         private='SYNTHETIC_SECRET_DO_NOT_LOG')
+            raw = json.dumps(frame).encode()
+            with patch.object(runner, 'status_json', return_value=raw) as read:
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output), self.assertRaises(GuestFailure) as caught:
+                    _final_version(runner, '0.82.0')
+                self.assertEqual(caught.exception.code, 'status-versions-invalid')
+                self.assertEqual(output.getvalue(),
+                    'E2E-CONTROL-SUBCATEGORY: daemon-state-connecting\n'
+                    'E2E-JSON-CATEGORY: control-field-or-state\n'
+                    'E2E-VERSION-DIAG: schema-rejected\n')
+                with self.assertRaises(GuestFailure) as caught:
+                    _ip(None, runner)
+                self.assertEqual(caught.exception.code, 'state-invalid')
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(runner.events, [])
+
     def test_initial_checkpoint_retries_fully_valid_false_links_then_connects(self):
         with tempfile.TemporaryDirectory() as directory:
             runner = Runner(Path(directory))
@@ -511,6 +533,64 @@ class StatusProjectionTests(unittest.TestCase):
                 self.assertEqual(_versions(runner, '0.82.0'), '0.82.0')
             self.assertEqual(runner.events, ['status-json', ('sleep', 1), 'status-json'])
             self.assertEqual(output.getvalue(), '')
+
+    def test_initial_connecting_empty_or_cidr_ip_then_connected(self):
+        for ip in ('', '100.64.0.1/16'):
+            with self.subTest(ip=ip), tempfile.TemporaryDirectory() as directory:
+                runner = Runner(Path(directory))
+                good = json.loads(runner.status_json()); runner.events.clear()
+                waiting = json.loads(json.dumps(good))
+                waiting['daemonStatus'] = 'Connecting'
+                waiting['netbirdIp'] = ip
+                waiting['management']['connected'] = False
+                waiting['signal']['connected'] = False
+                waiting['sshServer'] = {'enabled': False, 'sessions': []}
+                waiting['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+                frames = iter((json.dumps(waiting).encode(), json.dumps(good).encode()))
+                output = io.StringIO()
+                with patch.object(runner, 'status_json', side_effect=lambda: (runner.events.append('status-json'), next(frames))[1]), patch.object(runner, 'sleep', side_effect=lambda _: runner.events.append(('sleep', 1))), contextlib.redirect_stdout(output):
+                    self.assertEqual(_versions(runner, '0.82.0'), '0.82.0')
+                self.assertEqual(runner.events, ['status-json', ('sleep', 1), 'status-json'])
+                self.assertEqual(output.getvalue(), '')
+
+    def test_connecting_exhausts_twenty_with_priority_over_links_and_versions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            frame = json.loads(runner.status_json()); runner.events.clear()
+            frame.update(daemonStatus='Connecting', netbirdIp='', cliVersion='0.84.0',
+                         sshServer={'enabled': False, 'sessions': []},
+                         private='SYNTHETIC_SECRET_DO_NOT_LOG')
+            frame['signal']['connected'] = False
+            output = io.StringIO()
+            with patch.object(runner, 'status_json', return_value=json.dumps(frame).encode()) as read, patch.object(runner, 'sleep', side_effect=lambda seconds: runner.events.append(('sleep', seconds))), contextlib.redirect_stdout(output):
+                with self.assertRaises(GuestFailure) as caught: _versions(runner, '0.82.0')
+            self.assertEqual(read.call_count, 20)
+            self.assertEqual(runner.events, [('sleep', 1)] * 19)
+            self.assertEqual(caught.exception.code, 'status-versions-invalid')
+            self.assertIsNone(caught.exception.__context__)
+            self.assertEqual(output.getvalue(), 'E2E-VERSION-DIAG: daemon-connecting\n')
+
+    def test_connecting_bad_unrelated_peer_immediate_on_first_or_second_read(self):
+        for bad_on in (1, 2):
+            with self.subTest(bad_on=bad_on), tempfile.TemporaryDirectory() as directory:
+                runner = Runner(Path(directory))
+                valid = json.loads(runner.status_json()); runner.events.clear()
+                valid['daemonStatus'] = 'Connecting'; valid['netbirdIp'] = ''
+                valid['sshServer'] = {'enabled': False, 'sessions': []}
+                bad = json.loads(json.dumps(valid))
+                bad['peers']['details'].append(dict(bad['peers']['details'][0],
+                    netbirdIp='100.64.0.3', publicKey='other-key', fqdn='other.example',
+                    connectionType='invalid'))
+                bad['peers']['total'] = 2; bad['peers']['connected'] = 2
+                bad['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+                frames = iter((bad,) if bad_on == 1 else (valid, bad))
+                output = io.StringIO()
+                with patch.object(runner, 'status_json', side_effect=lambda: (runner.events.append('status-json'), json.dumps(next(frames)).encode())[1]) as read, patch.object(runner, 'sleep', side_effect=lambda _: runner.events.append(('sleep', 1))), contextlib.redirect_stdout(output):
+                    with self.assertRaises(GuestFailure) as caught: _versions(runner, '0.82.0')
+                self.assertEqual(read.call_count, bad_on)
+                self.assertEqual(runner.events, ['status-json', ('sleep', 1)] * (bad_on - 1) + ['status-json'])
+                self.assertEqual(caught.exception.code, 'status-versions-invalid')
+                self.assertEqual(output.getvalue(), 'E2E-JSON-CATEGORY: peer-field-or-state\nE2E-VERSION-DIAG: schema-rejected\n')
 
     def test_false_link_exhausts_exactly_twenty_and_takes_priority_over_mismatch(self):
         with tempfile.TemporaryDirectory() as directory:

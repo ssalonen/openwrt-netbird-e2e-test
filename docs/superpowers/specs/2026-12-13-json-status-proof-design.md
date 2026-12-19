@@ -38,6 +38,29 @@ Historical hosted run 50519849544 (x86 full PASS; ARM baseline P2P fetch class `
 
 ## Implementation check status (local evidence versus hosted gate)
 
+### Narrow Connecting readiness interpretation
+
+Historical run 50524177042 passed x86, while ARM's initial client wait saw
+fixed `daemon-state-connecting → control-field-or-state → schema-rejected →
+FAIL status-versions-invalid`; cleanup passed. This is not transport evidence.
+Both pinned versions' `client/status/status.go` expose root `netbirdIp` as a Go
+string (possibly empty during Connecting), and the full renderer builds
+`sshServer.sessions` as an actual list even without an SSH server
+(`status.go:290–295`). The reduced `client/cmd/status.go:103–128` overview
+leaves `sessions:null`; it cannot authorize an empty root IP. Only initial
+`decode_readiness_json` accepts exact Connecting as a fully validated not-ready
+observation, with all peers, versions, link booleans and bounded envelope
+checked before returning. Empty IP additionally requires `sshServer` dict,
+boolean `enabled` and list `sessions`. All other invalid/missing IPs and daemon
+states reject. `_versions` remains bounded at 20 reads/19 sleeps and succeeds
+only with Connected, both versions matching and both links true; on last valid
+Connecting a fixed `daemon-connecting` diagnostic takes precedence over link
+and version mismatches. Strict default decoder, final/IP checkpoints and
+pre/post nonce proof do not inherit this exception. No raw status is published;
+only an exact paired terminal record can enter host/filter excerpts. Parent
+independent review and exact-head hosted results on both architectures remain
+required to claim runtime PASS.
+
 - Local source-shaped v0.82/v0.84 JSON fixtures exercise `daemonStatus`, `details:null`/empty, root-IP CIDR and exact peer-IP matching. The active decoder accepts root CIDR but requires a plain IPv4 peer address; these fixture/source boundaries are not an observation of private hosted guest output.
 - The implementation limits stdout to 256 KiB before UTF-8 decoding, JSON nesting to 32 (root=1), peer count to 64 and other keys/arrays/strings to finite caps. Local adversarial and boundary tests cover the limits and the bounded subprocess read/termination. Their sufficiency for **real** pinned-client responses in both hosted guests remains unconfirmed; do not raise a limit on speculation.
 - Guest image import/inventory smoke and local status subprocess tests exercise the `json` dependency and byte cap, but only a real booted guest on each architecture can confirm imports and status behavior in that image. No hosted run of the JSON-proof exact head has been verified here. Before a runtime PASS, verify that exact head's full historical workflow, both architecture reports, all baseline/client-only/server-only target nonce and version gates, and cleanup. The earlier hosted text-parser head's build/cleanup result cannot satisfy this gate.

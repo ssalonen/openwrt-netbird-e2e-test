@@ -200,11 +200,18 @@ def _project(root, *, readiness=False):
     except ValueError:
         raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE,
                              ControlSubcategory.DAEMON_STATE_SHAPE) from None
-    if state != 'Connected':
+    if state != 'Connected' and not (readiness and state == 'Connecting'):
         raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE,
                              _NONCONNECTED_DAEMON_STATES.get(state, ControlSubcategory.DAEMON_STATE_UNKNOWN))
     try:
-        own_ip = _ipv4(_field(root, 'netbirdIp', str), cidr=True)
+        ip = _field(root, 'netbirdIp', str)
+        if readiness and state == 'Connecting' and ip == '':
+            ssh = _field(root, 'sshServer', dict)
+            _field(ssh, 'enabled', bool)
+            _field(ssh, 'sessions', list)
+            own_ip = ''
+        else:
+            own_ip = _ipv4(ip, cidr=True)
     except ValueError:
         raise _LocationError(JSONRejection.ROOT_IP) from None
     try:
@@ -253,7 +260,7 @@ def _project_peers(root, cli, daemon, state, own_ip, management, signal):
 
 
 def _decode(raw: bytes, *, readiness: bool) -> StatusEvidence:
-    """Shared complete, bounded projection; only readiness permits false links."""
+    """Shared complete, bounded projection; readiness permits validated not-ready states."""
     result = None
     location = JSONRejection.ENVELOPE_OR_BOUNDS
     control_subcategory = None
@@ -280,7 +287,7 @@ def decode_status_json(raw: bytes) -> StatusEvidence:
 
 
 def decode_readiness_json(raw: bytes) -> StatusEvidence:
-    """Initial-version-only projection; false links are not proof, even with valid peers."""
+    """Initial-version-only projection; false links/Connecting are never proof."""
     return _decode(raw, readiness=True)
 
 

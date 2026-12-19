@@ -71,6 +71,18 @@ class SequenceRunner(Runner):
 
 
 class ProofTests(unittest.TestCase):
+    def test_connecting_full_status_cannot_enter_pre_or_post_nonce_proof(self):
+        connecting = status()
+        connecting['daemonStatus'] = 'Connecting'
+        connecting['netbirdIp'] = ''
+        connecting['sshServer'] = {'enabled': False, 'sessions': []}
+        connecting['private'] = SECRET
+        for observations, events in (([connecting], ['status']),
+                                     ([status(), connecting], ['status', ('fetch', PATH), 'status'])):
+            runner = Runner(observations)
+            self.fails(runner)
+            self.assertEqual(runner.events, events)
+
     def test_system_runner_class_reaches_proof_without_secret_or_post_status(self):
         runner = SystemRunner(type('Config', (), {'peer_ip': PEER, 'port': 18080})())
         observations = []

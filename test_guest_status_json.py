@@ -94,7 +94,7 @@ class JSONStatusEvidenceTests(unittest.TestCase):
                 self.assertNotIn('SYNTHETIC_SECRET', repr(caught.exception.__dict__))
 
     def test_readiness_rejects_nonapproved_daemon_and_malformed_links(self):
-        for value in ('Connecting', 'NeedsLogin', None):
+        for value in ('Idle', 'NeedsLogin', 'LoginFailed', 'SessionExpired', 'unknown', None):
             data = overview(); data['management']['connected'] = False
             data['daemonStatus'] = value
             with self.assertRaises(StatusSchemaFailure):
@@ -102,6 +102,52 @@ class JSONStatusEvidenceTests(unittest.TestCase):
         data = overview(); data['signal']['connected'] = 0
         with self.assertRaises(StatusSchemaFailure):
             decode_readiness_json(encode(data))
+
+    def test_connecting_readiness_validates_entire_document_and_empty_ip_witness(self):
+        for version in ('0.82.0', '0.84.0'):
+            for ip in ('100.90.0.1/16', ''):
+                data = overview(version, [peer(), peer('100.90.0.3', key='OtherKey', fqdn='other.example')])
+                data['daemonStatus'] = 'Connecting'
+                data['netbirdIp'] = ip
+                data['management']['connected'] = False
+                data['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+                evidence = decode_readiness_json(encode(data))
+                self.assertEqual(evidence.daemon_status, 'Connecting')
+                self.assertEqual(evidence.own_ip, '100.90.0.1' if ip else '')
+                self.assertEqual(len(evidence.peers), 2)
+                with self.assertRaises(StatusSchemaFailure):
+                    decode_status_json(encode(data))
+                data['peers']['details'][1]['connectionType'] = 'invalid'
+                with self.assertRaises(StatusSchemaFailure) as caught:
+                    decode_readiness_json(encode(data))
+                self.assertIs(caught.exception.json_rejection, JSONRejection.PEER_FIELD_OR_STATE)
+                self.assertIsNone(caught.exception.__context__)
+                self.assertNotIn('SYNTHETIC_SECRET', repr(caught.exception.__dict__))
+
+    def test_empty_ip_only_connecting_with_full_ssh_witness(self):
+        for state in ('Connecting', 'Connected', 'Idle'):
+            for witness in ('missing', None, {}, {'enabled': False, 'sessions': None},
+                            {'enabled': 0, 'sessions': []}, {'enabled': True, 'sessions': {}},
+                            {'enabled': False, 'sessions': []}):
+                data = overview(); data['netbirdIp'] = ''; data['daemonStatus'] = state
+                if witness == 'missing': del data['sshServer']
+                else: data['sshServer'] = witness
+                if state == 'Connecting' and type(witness) is dict and type(witness.get('enabled')) is bool and witness == {'enabled': False, 'sessions': []}:
+                    self.assertEqual(decode_readiness_json(encode(data)).own_ip, '')
+                else:
+                    with self.assertRaises(StatusSchemaFailure) as caught:
+                        decode_readiness_json(encode(data))
+                    self.assertIn(caught.exception.json_rejection,
+                                  (JSONRejection.ROOT_IP, JSONRejection.CONTROL_FIELD_OR_STATE))
+        for bad in (None, 'private-setup-key', '100.90.0.1/33', '100.999.0.1'):
+            data = overview(); data['daemonStatus'] = 'Connecting'; data['netbirdIp'] = bad
+            with self.assertRaises(StatusSchemaFailure) as caught:
+                decode_readiness_json(encode(data))
+            self.assertIs(caught.exception.json_rejection, JSONRejection.ROOT_IP)
+        data = overview(); data['daemonStatus'] = 'Connecting'; del data['netbirdIp']
+        with self.assertRaises(StatusSchemaFailure) as caught:
+            decode_readiness_json(encode(data))
+        self.assertIs(caught.exception.json_rejection, JSONRejection.ROOT_IP)
 
     def test_control_subcategories_preserve_rejection_without_private_values(self):
         secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'

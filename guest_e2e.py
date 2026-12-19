@@ -237,16 +237,19 @@ def _version_observation(runner, *, readiness=False):
 
 def _versions(runner, expected):
     disconnected = False
+    connecting = False
     for _ in range(20):
         status = _version_observation(runner, readiness=True)
-        # A false link wins over a simultaneous version mismatch on exhaustion.
+        # A validated Connecting observation wins over link/version mismatch.
+        connecting = status.daemon_status == 'Connecting'
         disconnected = not (status.management_connected and status.signal_connected)
-        if (not disconnected and (status.daemon_version, status.cli_version) ==
+        if (not connecting and not disconnected and (status.daemon_version, status.cli_version) ==
                 (expected, expected)):
             return expected
         if _ < 19:
             runner.sleep(1)
-    _version_failure('link-not-connected' if disconnected else 'version-mismatch')
+    _version_failure('daemon-connecting' if connecting else
+                     'link-not-connected' if disconnected else 'version-mismatch')
 
 
 def _final_version(runner, expected):
