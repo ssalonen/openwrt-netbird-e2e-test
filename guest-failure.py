@@ -284,14 +284,17 @@ def main(path):
                           and not any(record.startswith((b'E2E-PAYLOAD-DIAG:',
                                                          b'E2E-PAYLOAD-FETCH-CLASS:'))
                                       for record in records[:first_failure - 2]) else None)
+    payload_chain_start = None
     for index, record in enumerate(records):
         if paired_fetch_class is not None and index == paired_fetch_class - 1:
+            payload_chain_start = len(safe)
             safe.append(record.decode('ascii'))
             continue
         if index == paired_fetch_class:
             safe.append(record.decode('ascii'))
             continue
         if index == paired_payload:
+            payload_chain_start = len(safe)
             safe.append(record.decode('ascii'))
             continue
         if index == paired_control:
@@ -308,7 +311,18 @@ def main(path):
             continue
         if record in fixed or candidate.fullmatch(record):
             safe.append(record.decode('ascii'))
-    for line in safe[-8:]:
+    excerpt = safe[-8:]
+    if payload_chain_start is not None:
+        # Reserve the first terminal payload chain as one unit; fill the remaining
+        # budget from the latest independently allowlisted records, in order.
+        length = 3 if paired_fetch_class is not None else 2
+        selected = set(range(payload_chain_start, payload_chain_start + length))
+        for index in range(len(safe) - 1, -1, -1):
+            if len(selected) == 8:
+                break
+            selected.add(index)
+        excerpt = [line for index, line in enumerate(safe) if index in selected]
+    for line in excerpt:
         print(line)
     if not safe:
         print('guest failed without a recognized safe marker')

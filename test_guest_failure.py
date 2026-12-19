@@ -23,6 +23,39 @@ MARKERS = (
 
 
 class FailureFilterTests(unittest.TestCase):
+    def test_tail_limit_keeps_first_failure_payload_chain_atomic(self):
+        later = b''.join(marker + b'\n' for marker in (
+            MARKERS[0], MARKERS[1], MARKERS[3], MARKERS[4], MARKERS[5], MARKERS[6], MARKERS[7]))
+        for chain, expected in (
+            (b'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+             b'E2E-PAYLOAD-FETCH-CLASS: wget-nonzero\n'
+             b'FAIL: payload-invalid\n',
+             ['E2E-PAYLOAD-DIAG: fetch-unavailable',
+              'E2E-PAYLOAD-FETCH-CLASS: wget-nonzero', 'FAIL: payload-invalid']),
+            (b'E2E-PAYLOAD-DIAG: nonce-mismatch\nFAIL: payload-invalid\n',
+             ['E2E-PAYLOAD-DIAG: nonce-mismatch', 'FAIL: payload-invalid']),
+            (b'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+             b'E2E-PAYLOAD-FETCH-CLASS: wget-nonzero\r\r\n'
+             b'FAIL: payload-invalid\n', []),
+            (b'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+             b'E2E-PAYLOAD-FETCH-CLASS: wget-nonzero\n'
+             b'FAIL: package-invalid\n', []),
+        ):
+            with self.subTest(chain=chain):
+                lines = self.run_filter(b'private=' + SECRET + b'\n' + chain + later)
+                for marker in ('E2E-PAYLOAD-DIAG: fetch-unavailable',
+                               'E2E-PAYLOAD-FETCH-CLASS: wget-nonzero',
+                               'E2E-PAYLOAD-DIAG: nonce-mismatch'):
+                    self.assertEqual(marker in lines, marker in expected)
+                if expected:
+                    self.assertEqual(lines[:len(expected)], expected)
+                    self.assertEqual(len(lines), 8)
+                    remaining = ((MARKERS[3], MARKERS[4], MARKERS[5], MARKERS[6], MARKERS[7])
+                                 if len(expected) == 3 else
+                                 (MARKERS[1], MARKERS[3], MARKERS[4], MARKERS[5], MARKERS[6], MARKERS[7]))
+                    self.assertEqual(lines[len(expected):], [marker.decode() for marker in remaining])
+                self.assertNotIn(SECRET.decode(), '\n'.join(lines))
+
     def test_fetch_class_only_in_unique_first_failure_chain(self):
         parent = b'E2E-PAYLOAD-DIAG: fetch-unavailable'
         label = b'E2E-PAYLOAD-FETCH-CLASS: wget-nonzero'
