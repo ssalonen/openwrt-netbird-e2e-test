@@ -105,11 +105,39 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
 
     initially_idle = False
     warmed = False
+    fetches = 0
     state = None
     for index in range(attempts):
         state = _observation(runner, peer_ip, expected_version, 'pre')
         if state == transport.value:
-            break
+            # This pre observation directly precedes this fetch, including retries.
+            payload, fetch_class = _fetch(runner, path)
+            fetches += 1
+            if payload is not None:
+                # No sleep, I/O or warm-up between completed fetch and post observation.
+                post = _observation(runner, peer_ip, expected_version, 'post')
+                if post != transport.value:
+                    _failure('post-' + ('target-idle' if post == 'Idle' else
+                                        'target-missing' if post is None else 'target-mismatch'))
+                if payload != expected:
+                    print('E2E-PAYLOAD-DIAG: nonce-mismatch', file=sys.stderr, flush=True)
+                    raise GuestFailure('payload-invalid')
+                return
+            if (fetch_class is not FetchClass.FETCH_CONNECT_OR_TIMEOUT_POSSIBLE
+                    or fetches == 3 or index + 1 == attempts):
+                print('E2E-PAYLOAD-DIAG: fetch-unavailable', file=sys.stderr, flush=True)
+                assert fetch_class is not None
+                print('E2E-PAYLOAD-FETCH-CLASS: ' + fetch_class.value, file=sys.stderr, flush=True)
+                raise GuestFailure('payload-invalid')
+            # Only the source-supported possible network failure may retry.
+            sleep_failed = False
+            try:
+                runner.sleep(1)
+            except Exception:
+                sleep_failed = True
+            if sleep_failed:
+                _failure('pre-retry-sleep-failed')
+            continue
         if state == 'Idle' and not warmed:
             initially_idle = index == 0
             warmed = True
@@ -127,18 +155,3 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
         _failure('pre-' + ('initial-idle' if initially_idle and state == 'Idle' else
                            'target-idle' if state == 'Idle' else
                            'target-missing' if state is None else 'target-mismatch'))
-
-    payload, fetch_class = _fetch(runner, path)
-    if payload is None:
-        print('E2E-PAYLOAD-DIAG: fetch-unavailable', file=sys.stderr, flush=True)
-        assert fetch_class is not None
-        print('E2E-PAYLOAD-FETCH-CLASS: ' + fetch_class.value, file=sys.stderr, flush=True)
-        raise GuestFailure('payload-invalid')
-    # No sleep or additional status between the payload and post observation.
-    state = _observation(runner, peer_ip, expected_version, 'post')
-    if state != transport.value:
-        _failure('post-' + ('target-idle' if state == 'Idle' else
-                            'target-missing' if state is None else 'target-mismatch'))
-    if payload != expected:
-        print('E2E-PAYLOAD-DIAG: nonce-mismatch', file=sys.stderr, flush=True)
-        raise GuestFailure('payload-invalid')

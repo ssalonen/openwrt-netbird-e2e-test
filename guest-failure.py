@@ -84,6 +84,7 @@ TRANSPORT_DIAGNOSTICS = {
     'E2E-TRANSPORT-DIAG: ' + reason for reason in (
         'pre-initial-idle', 'pre-target-idle', 'pre-target-mismatch',
         'pre-target-missing', 'pre-parser-rejected', 'pre-status-read-failed',
+        'pre-retry-sleep-failed',
         'post-target-idle', 'post-target-mismatch', 'post-target-missing',
         'post-parser-rejected', 'post-status-read-failed',
     )

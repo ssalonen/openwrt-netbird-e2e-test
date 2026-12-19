@@ -23,6 +23,15 @@ MARKERS = (
 
 
 class FailureFilterTests(unittest.TestCase):
+    def test_retry_sleep_diagnostic_is_exact_first_failure_only(self):
+        chain = (b'E2E-TRANSPORT-DIAG: pre-retry-sleep-failed\n'
+                 b'FAIL: status-transport-invalid\n')
+        self.assertEqual(self.run_filter(b'private=' + SECRET + b'\n' + chain),
+                         ['E2E-TRANSPORT-DIAG: pre-retry-sleep-failed',
+                          'FAIL: status-transport-invalid'])
+        self.assertEqual(self.run_filter(chain.replace(b'pre-retry-', b'pre-retry-' + SECRET)),
+                         ['FAIL: status-transport-invalid'])
+
     def test_tail_limit_keeps_first_version_chain_atomic(self):
         subtype = b'E2E-CONTROL-SUBCATEGORY: daemon-state-idle'
         control = b'E2E-JSON-CATEGORY: control-field-or-state'

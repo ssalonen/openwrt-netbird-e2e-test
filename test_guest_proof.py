@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from guest_checks import GuestFailure
 from guest_e2e import SystemRunner
-from guest_proof import Transport, prove_nonce
+from guest_proof import FetchClass, FetchUnavailable, Transport, prove_nonce
 
 SECRET = 'SYNTHETIC_SECRET_DO_NOT_LOG'
 PEER = '100.99.1.3'
@@ -50,6 +50,26 @@ class Runner:
         self.events.append(('sleep', seconds))
 
 
+class SequenceRunner(Runner):
+    """External fetch outcome is scripted; proof/status logic stays real."""
+    def __init__(self, observations, outcomes, *, sleep_failure=False):
+        super().__init__(observations)
+        self.outcomes = iter(outcomes)
+        self.sleep_failure = sleep_failure
+    def fetch(self, path):
+        self.events.append(('fetch', path))
+        if path == '/warmup-nonce':
+            return SECRET
+        item = next(self.outcomes)
+        if isinstance(item, Exception):
+            raise item
+        return item
+    def sleep(self, seconds):
+        super().sleep(seconds)
+        if self.sleep_failure:
+            raise RuntimeError(SECRET)
+
+
 class ProofTests(unittest.TestCase):
     def test_system_runner_class_reaches_proof_without_secret_or_post_status(self):
         runner = SystemRunner(type('Config', (), {'peer_ip': PEER, 'port': 18080})())
@@ -84,6 +104,105 @@ class ProofTests(unittest.TestCase):
         self.assertNotIn(SECRET, output.getvalue() + repr(caught.exception))
         self.assertEqual(success.getvalue(), '', 'failed proof must not emit a success marker')
         return output.getvalue()
+
+    def test_network_class_only_retries_with_fresh_pre_and_immediate_post(self):
+        network = FetchUnavailable(FetchClass.FETCH_CONNECT_OR_TIMEOUT_POSSIBLE)
+        for kind in (Transport.P2P, Transport.Relayed):
+            for failures in (1, 2):
+                with self.subTest(kind=kind, failures=failures):
+                    runner = SequenceRunner([status(kind.value)] * (failures + 2),
+                                            [network] * failures + [NONCE])
+                    self.prove(runner, kind)
+                    self.assertEqual(runner.events,
+                        ['status', ('fetch', PATH), ('sleep', 1)] * failures +
+                        ['status', ('fetch', PATH), 'status'])
+
+    def test_three_network_failures_exhaust_without_post_or_extra_fetch(self):
+        network = FetchUnavailable(FetchClass.FETCH_CONNECT_OR_TIMEOUT_POSSIBLE)
+        for kind in (Transport.P2P, Transport.Relayed):
+            runner = SequenceRunner([status(kind.value)] * 3, [network] * 3)
+            self.assertEqual(self.fails(runner, 'payload-invalid', kind),
+                'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+                'E2E-PAYLOAD-FETCH-CLASS: fetch-connect-or-timeout-possible\n')
+            self.assertEqual(runner.events,
+                ['status', ('fetch', PATH), ('sleep', 1)] * 2 + ['status', ('fetch', PATH)])
+
+    def test_network_retry_shares_poll_budget_and_late_idle_warms_once(self):
+        network = FetchUnavailable(FetchClass.FETCH_CONNECT_OR_TIMEOUT_POSSIBLE)
+        for kind in (Transport.P2P, Transport.Relayed):
+            runner = SequenceRunner([status(target_ip='100.99.1.9'), status('Idle'),
+                                     status(kind.value), status(kind.value), status(kind.value)],
+                                    [network, NONCE])
+            self.prove(runner, kind, attempts=4)
+            self.assertEqual(runner.events, [
+                'status', ('sleep', 1), 'status', ('fetch', '/warmup-nonce'),
+                ('sleep', 1), 'status', ('fetch', PATH), ('sleep', 1),
+                'status', ('fetch', PATH), 'status'])
+            exhausted = SequenceRunner([status(kind.value)] * 2, [network] * 2)
+            self.assertEqual(self.fails(exhausted, 'payload-invalid', kind, attempts=2),
+                'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+                'E2E-PAYLOAD-FETCH-CLASS: fetch-connect-or-timeout-possible\n')
+            self.assertEqual(exhausted.events,
+                ['status', ('fetch', PATH), ('sleep', 1), 'status', ('fetch', PATH)])
+
+    def test_after_network_failure_bad_pre_status_is_terminal_without_fetch(self):
+        network = FetchUnavailable(FetchClass.FETCH_CONNECT_OR_TIMEOUT_POSSIBLE)
+        bad_peer = status(target_ip='100.99.1.9')
+        malformed_peer = status()
+        malformed_peer['peers']['details'][0]['connectionType'] = SECRET
+        stale = status()
+        stale['daemonVersion'] = '0.84.0'
+        for kind in (Transport.P2P, Transport.Relayed):
+            opposite = 'Relayed' if kind == Transport.P2P else 'P2P'
+            for bad, reason in ((bad_peer, 'pre-target-missing'),
+                                (status(opposite), 'pre-target-mismatch'),
+                                (malformed_peer, 'pre-parser-rejected'),
+                                (stale, 'pre-parser-rejected'),
+                                (b'{"private":"' + SECRET.encode() + b'",', 'pre-parser-rejected')):
+                with self.subTest(kind=kind, reason=reason, bad=bad):
+                    runner = SequenceRunner([status(kind.value), bad], [network])
+                    self.assertEqual(self.fails(runner, transport=kind, attempts=2),
+                                     'E2E-TRANSPORT-DIAG: ' + reason + '\n')
+                    self.assertEqual(runner.events,
+                        ['status', ('fetch', PATH), ('sleep', 1), 'status'])
+
+    def test_network_failure_then_idle_never_proves_without_new_target_ready(self):
+        network = FetchUnavailable(FetchClass.FETCH_CONNECT_OR_TIMEOUT_POSSIBLE)
+        runner = SequenceRunner([status(), status('Idle')], [network, NONCE])
+        self.assertEqual(self.fails(runner, attempts=2),
+                         'E2E-TRANSPORT-DIAG: pre-target-idle\n')
+        self.assertEqual(runner.events, ['status', ('fetch', PATH), ('sleep', 1),
+                                         'status', ('fetch', '/warmup-nonce')])
+
+    def test_retry_sleep_error_is_fixed_and_never_fetches_again(self):
+        network = FetchUnavailable(FetchClass.FETCH_CONNECT_OR_TIMEOUT_POSSIBLE)
+        runner = SequenceRunner([status()], [network], sleep_failure=True)
+        self.assertEqual(self.fails(runner, attempts=2),
+                         'E2E-TRANSPORT-DIAG: pre-retry-sleep-failed\n')
+        self.assertEqual(runner.events, ['status', ('fetch', PATH), ('sleep', 1)])
+
+    def test_other_fetch_classes_never_retry_or_observe_post(self):
+        for kind in (Transport.P2P, Transport.Relayed):
+            for fetch_class in FetchClass:
+                if fetch_class is FetchClass.FETCH_CONNECT_OR_TIMEOUT_POSSIBLE:
+                    continue
+                with self.subTest(kind=kind, fetch_class=fetch_class):
+                    runner = SequenceRunner([status(kind.value)], [FetchUnavailable(fetch_class)])
+                    self.assertEqual(self.fails(runner, 'payload-invalid', kind),
+                        'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+                        'E2E-PAYLOAD-FETCH-CLASS: ' + fetch_class.value + '\n')
+                    self.assertEqual(runner.events, ['status', ('fetch', PATH)])
+
+    def test_successful_fetch_after_failure_requires_post_and_exact_nonce(self):
+        network = FetchUnavailable(FetchClass.FETCH_CONNECT_OR_TIMEOUT_POSSIBLE)
+        for payload, post, reason, code in (
+                ('', status(), 'E2E-PAYLOAD-DIAG: nonce-mismatch\n', 'payload-invalid'),
+                (SECRET, status(), 'E2E-PAYLOAD-DIAG: nonce-mismatch\n', 'payload-invalid'),
+                (NONCE, status('Relayed'), 'E2E-TRANSPORT-DIAG: post-target-mismatch\n', 'status-transport-invalid')):
+            runner = SequenceRunner([status(), status(), post], [network, payload])
+            self.assertEqual(self.fails(runner, code), reason)
+            self.assertEqual(runner.events, ['status', ('fetch', PATH), ('sleep', 1),
+                                             'status', ('fetch', PATH), 'status'])
 
     def test_exact_failure_diagnostics_are_phase_bound_without_success_or_extra_fetch(self):
         malformed = b'{"private":"' + SECRET.encode() + b'",'
