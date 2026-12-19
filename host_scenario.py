@@ -139,7 +139,7 @@ def _control_subcategories():
 
 def _payload_fetch_classes():
     return {b'E2E-PAYLOAD-FETCH-CLASS: ' + value for value in (
-        b'executable-missing', b'python-deadline', b'wget-nonzero',
+        b'executable-missing', b'python-deadline', b'fetch-command-nonzero',
         b'decode-or-other', b'runner-unavailable')}
 
 def _prior_payload_marker(record):
@@ -245,14 +245,12 @@ class SerialEvidence:
     def payload_diagnostic_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
         """Only a unique, complete diagnostic adjacent to the first payload FAIL."""
         records = self.records(strict=False) if records is None else records
-        allowed = {b'E2E-PAYLOAD-DIAG: fetch-unavailable',
-                   b'E2E-PAYLOAD-DIAG: nonce-mismatch'}
         fetch_classes = _payload_fetch_classes()
         for index, record in enumerate(records):
             if record.startswith(b'FAIL: '):
                 if (record == b'FAIL: payload-invalid' and index > 0
                         and records[index - 1] == b'E2E-PAYLOAD-DIAG: nonce-mismatch'
-                        and not any(previous in allowed or previous in fetch_classes
+                        and not any(_prior_payload_marker(previous)
                                     for previous in records[:index - 1])):
                     return records[index - 1].decode('ascii')
                 if (record == b'FAIL: payload-invalid' and index >= 2

@@ -16,7 +16,7 @@ class Transport(str, Enum):
 class FetchClass(str, Enum):
     EXECUTABLE_MISSING = 'executable-missing'
     PYTHON_DEADLINE = 'python-deadline'
-    WGET_NONZERO = 'wget-nonzero'
+    FETCH_COMMAND_NONZERO = 'fetch-command-nonzero'
     DECODE_OR_OTHER = 'decode-or-other'
     RUNNER_UNAVAILABLE = 'runner-unavailable'
 

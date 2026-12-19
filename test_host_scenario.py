@@ -105,6 +105,25 @@ def test_payload_diagnostic_pairs_first_exact_terminal_and_precedes_stage_contex
                                                  'FAIL: payload-invalid\n')
                 assert secret.decode() not in output.getvalue()
 
+def test_malformed_earlier_payload_prefix_blocks_nonce_pair_on_host():
+    secret = b'SYNTHETIC_SECRET_DO_NOT_LOG'
+    nonce = b'E2E-PAYLOAD-DIAG: nonce-mismatch'
+    for earlier in (b'E2E-PAYLOAD-DIAG: malformed-' + secret,
+                    b'E2E-PAYLOAD-FETCH-CLASS: malformed-' + secret):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'serial'
+            path.write_bytes(b'UPGRADE-STAGE: baseline-p2p\n' + earlier + b'\n' +
+                             nonce + b'\nFAIL: payload-invalid\n')
+            evidence = SerialEvidence(path)
+            assert evidence.payload_diagnostic_record() is None
+            output = StringIO()
+            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+            assert output.getvalue() == ('E2E-PAYLOAD-LAST-STAGE: baseline-p2p\n'
+                                         'FAIL: payload-invalid\n')
+            assert secret.decode() not in output.getvalue()
+
+
 def test_fetch_class_first_failure_chain_precedes_synthesized_stage():
     parent = b'E2E-PAYLOAD-DIAG: fetch-unavailable'
     label = b'E2E-PAYLOAD-FETCH-CLASS: python-deadline'

@@ -126,7 +126,7 @@ class SystemRunner:
         except subprocess.TimeoutExpired:
             failure_class = FetchClass.PYTHON_DEADLINE
         except subprocess.CalledProcessError:
-            failure_class = FetchClass.WGET_NONZERO
+            failure_class = FetchClass.FETCH_COMMAND_NONZERO
         except (OSError, UnicodeError, subprocess.SubprocessError):
             failure_class = FetchClass.DECODE_OR_OTHER
         raise FetchUnavailable(failure_class)

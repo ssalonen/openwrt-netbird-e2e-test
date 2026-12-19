@@ -65,7 +65,7 @@ class ProofTests(unittest.TestCase):
             self.prove(runner)
         self.assertEqual(observations, ['status'])
         self.assertEqual(output.getvalue(), 'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
-                         'E2E-PAYLOAD-FETCH-CLASS: wget-nonzero\n')
+                         'E2E-PAYLOAD-FETCH-CLASS: fetch-command-nonzero\n')
         self.assertEqual(caught.exception.code, 'payload-invalid')
         self.assertIsNone(caught.exception.__context__)
         self.assertIsNone(caught.exception.__cause__)

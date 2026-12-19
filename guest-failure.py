@@ -133,7 +133,7 @@ CONTROL_SUBCATEGORIES = {'E2E-CONTROL-SUBCATEGORY: ' + subtype for subtype in (
 PAYLOAD_DIAGNOSTICS = {'E2E-PAYLOAD-DIAG: fetch-unavailable',
                        'E2E-PAYLOAD-DIAG: nonce-mismatch'}
 PAYLOAD_FETCH_CLASSES = {'E2E-PAYLOAD-FETCH-CLASS: ' + kind for kind in (
-    'executable-missing', 'python-deadline', 'wget-nonzero',
+    'executable-missing', 'python-deadline', 'fetch-command-nonzero',
     'decode-or-other', 'runner-unavailable')}
 
 
@@ -269,12 +269,12 @@ def main(path):
                       else None)
     if paired_json is not None and records[paired_json] == b'E2E-JSON-CATEGORY: control-field-or-state' and paired_control is None:
         paired_json = None
-    payload_codes = {entry.encode('ascii') for entry in PAYLOAD_DIAGNOSTICS}
     fetch_classes = {entry.encode('ascii') for entry in PAYLOAD_FETCH_CLASSES}
     paired_payload = (first_failure - 1 if first_failure is not None and first_failure > 0
                       and records[first_failure] == b'FAIL: payload-invalid'
                       and records[first_failure - 1] == b'E2E-PAYLOAD-DIAG: nonce-mismatch'
-                      and not any(record in payload_codes or record in fetch_classes
+                      and not any(record.startswith((b'E2E-PAYLOAD-DIAG:',
+                                                     b'E2E-PAYLOAD-FETCH-CLASS:'))
                                   for record in records[:first_failure - 1])
                       else None)
     paired_fetch_class = (first_failure - 1 if first_failure is not None and first_failure >= 2

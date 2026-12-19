@@ -17,7 +17,8 @@ class FetchClassTests(unittest.TestCase):
         secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
         failures = ((FileNotFoundError(secret), 'executable-missing'),
                     (subprocess.TimeoutExpired('timeout ' + secret, 10), 'python-deadline'),
-                    (subprocess.CalledProcessError(124, 'timeout ' + secret, output=secret), 'wget-nonzero'),
+                    (subprocess.CalledProcessError(124, 'timeout ' + secret, output=secret), 'fetch-command-nonzero'),
+                    (subprocess.CalledProcessError(127, 'timeout ' + secret, output=secret), 'fetch-command-nonzero'),
                     (UnicodeError(secret), 'decode-or-other'),
                     (OSError(secret), 'decode-or-other'))
         for failure, expected in failures:
