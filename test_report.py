@@ -336,6 +336,35 @@ class ReportTests(unittest.TestCase):
             self.assertFalse(passed)
             self.assertNotIn('SETUP_KEY', text)
 
+    def test_migration_stage_is_rendered_only_for_valid_failed_reason_pair(self):
+        for reason, stage, visible in (
+                ('reference_after_changed', 'status-check', True),
+                ('reference_after_changed', 'identity-compare', True),
+                ('server_transition_failed', 'verify_health_api_invalid', True),
+                ('reference_after_changed', 'verify_health_api_invalid', False),
+                ('server_transition_failed', 'status-check', False),
+                ('reference_before_invalid', 'status-check', False),
+                ('reference_final_changed', 'identity-compare', False),
+                ('cleanup_failed', 'status-check', False),
+                ('reference_after_changed', 'SYNTHETIC_SECRET_DO_NOT_LOG', False),
+        ):
+            self.staged()
+            result = {'version_upgrade': True, 'server_migration': False,
+                      'server_migration_reason': reason, 'server_migration_stage': stage}
+            with self.subTest(reason=reason, stage=stage):
+                text, passed = report.render_arch(self.selection, self.provenance, result,
+                                                  'x86_64', 'failure', 'success')
+                self.assertFalse(passed)
+                self.assertEqual('Server migration stage: ' + stage in text, visible)
+                self.assertNotIn('SYNTHETIC_SECRET', text)
+        self.staged()
+        complete = dict(self.result, server_migration_stage='status-check',
+                        server_migration_reason='reference_after_changed')
+        text, passed = report.render_arch(self.selection, self.provenance, complete,
+                                          'x86_64', 'success', 'success')
+        self.assertTrue(passed)
+        self.assertNotIn('Server migration stage:', text)
+
     def test_fresh_and_conffile_do_not_require_staged_fields(self):
         for mode in ('fresh_install', 'conffile_upgrade'):
             with self.subTest(mode=mode):

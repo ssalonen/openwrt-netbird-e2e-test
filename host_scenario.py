@@ -637,8 +637,21 @@ def migrate_server(config, fixture, evidence, guest_ip, *, collector=None, pause
     server_after, new_id = _server_image(config, config.candidate_version, upgraded=True)
     if new_id == old_id or new_id != helper_match[1]:
         raise HostGateError('server_image_invalid')
-    after = _peer_status(config, fixture, 'reference_after_changed')
-    _identity(config, fixture, fixture.peer_ip, 'reference-peer-id', 'compare', 'reference_after_changed')
+    status_failed = False
+    after = ''
+    try:
+        after = _peer_status(config, fixture, 'reference_after_changed')
+    except HostGateError:
+        status_failed = True
+    if status_failed:
+        raise HostGateError('reference_after_changed', 'status-check')
+    identity_failed = False
+    try:
+        _identity(config, fixture, fixture.peer_ip, 'reference-peer-id', 'compare', 'reference_after_changed')
+    except HostGateError:
+        identity_failed = True
+    if identity_failed:
+        raise HostGateError('reference_after_changed', 'identity-compare')
     _identity(config, fixture, guest_ip, 'baseline-peer-id', 'compare', 'guest_identity_changed')
     try:
         (config.state / 'config/continue-server-upgrade').touch(exist_ok=False)
@@ -694,6 +707,10 @@ def _execute(config, scenario):
                           'baseline_phase_invalid', 'final_phase_invalid', 'final_phase_timeout',
                           'final_guest_failure', 'final_collector_exit', 'serial_invalid'):
             reason = 'server_transition_failed'
+        if not ((reason == 'reference_after_changed' and isinstance(stage, str) and
+                 stage in ('status-check', 'identity-compare')) or
+                (reason == 'server_transition_failed' and isinstance(stage, str) and stage in STAGES)):
+            stage = None
         failure = HostGateError(reason, stage)
     # Always read resources back after the ownership contexts leave, even on
     # failure. Run outside the exception handler to discard private contexts.
@@ -702,8 +719,11 @@ def _execute(config, scenario):
     except Exception:
         failure = HostGateError('cleanup_failed')
     if failure is not None:
-        _write_result(config, {'version_upgrade': config.mode == RunMode.VERSION,
-                               'server_migration': False, 'server_migration_reason': failure.reason})
+        result = {'version_upgrade': config.mode == RunMode.VERSION,
+                  'server_migration': False, 'server_migration_reason': failure.reason}
+        if failure.stage is not None:
+            result['server_migration_stage'] = failure.stage
+        _write_result(config, result)
         raise failure
     _write_result(config, payload)
 

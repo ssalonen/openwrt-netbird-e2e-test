@@ -26,6 +26,14 @@ MIGRATION_REASONS = frozenset(('client_phase_timeout', 'client_guest_failure', '
                                'baseline_collector_exit', 'baseline_phase_invalid',
                                'final_phase_invalid', 'final_phase_timeout',
                                'final_guest_failure', 'final_collector_exit', 'serial_invalid'))
+MIGRATION_STAGES = frozenset(('preflight', 'compose_before', 'inspect_before', 'override_write',
+                               'compose_after', 'config_invariant', 'recreate', 'verify_health',
+                               'verify_health_no_container', 'verify_health_inspect_failed',
+                               'verify_health_image_mismatch', 'verify_health_mounts_changed',
+                               'verify_health_not_running', 'verify_health_unhealthy',
+                               'verify_health_http_curl_failed', 'verify_health_api_invalid',
+                               'verify_health_api_not_ready', 'verify_health_http_status',
+                               'verify_health_network_invalid', 'verify_health_malformed_json'))
 
 
 def render_arch(selection, provenance, result, arch, runtime, cleanup):
@@ -164,6 +172,11 @@ def render_arch(selection, provenance, result, arch, runtime, cleanup):
         reason = result.get('server_migration_reason')
         if result.get('server_migration') is False and isinstance(reason, str) and reason in MIGRATION_REASONS:
             lines.append(f'- Server migration failure: {reason}')
+            stage = result.get('server_migration_stage')
+            if runtime != 'success' and cleanup == 'success' and isinstance(stage, str) and (
+                    (reason == 'reference_after_changed' and stage in ('status-check', 'identity-compare')) or
+                    (reason == 'server_transition_failed' and stage in MIGRATION_STAGES)):
+                lines.append(f'- Server migration stage: {stage}')
         lines.extend([f"- **Baseline guest daemon:** `{result.get('baseline_version', 'unavailable') if result.get('baseline_version') == selection.get('base_version') else 'unavailable'}`",
                       f"- **Candidate guest daemon:** `{versions['guest_version'] or 'unavailable'}`",
                       f"- **Server image before:** `{result.get('server_before_version') if result.get('server_before_version') == selection.get('base_version') else 'unavailable'}`",

@@ -4,6 +4,7 @@ from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any, cast
 from unittest.mock import patch
 
 import unittest
@@ -1061,6 +1062,91 @@ def test_failed_resume_signal_yields_fixed_reason_after_migration():
             with unittest.TestCase().assertRaises(HostGateError) as error:
                 migrate_server(c, fixture, SerialEvidence(c.state / 'console.log'), '100.4.5.6')
             assert error.exception.reason == 'resume_signal_failed'
+
+
+def test_post_server_reference_failure_distinguishes_status_from_identity_without_resume():
+    from host_scenario import _execute
+    secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+    for boundary, expected in (('status', 'status-check'), ('identity', 'identity-compare')):
+        with TemporaryDirectory() as tmp:
+            c = config(tmp)
+            c.state.mkdir()
+            (c.state / 'config').mkdir()
+            (c.state / 'console.log').write_bytes(PREFIX)
+            fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
+                                            'peer_token': 'owned'})()
+            events = []
+            def status(_config, _fixture, reason):
+                events.append(('status', reason))
+                if reason == 'reference_after_changed' and boundary == 'status':
+                    raise HostGateError(reason) from ValueError(secret)
+                return BASE
+            def identity(_config, _fixture, ip, filename, mode, reason):
+                events.append(('identity', reason, mode))
+                if reason == 'reference_after_changed' and boundary == 'identity':
+                    raise HostGateError(reason) from ValueError(secret)
+            def cli(argv, **kwargs):
+                if argv[0].endswith('upgrade-server.sh'):
+                    return 'Server migration verified (image, management API, mounts)\nSERVER-CONTAINER-ID: ' + 'b'*64 + '\n'
+                raise AssertionError('unexpected command')
+            with patch('host_scenario._server_image', side_effect=[(BASE, 'a'*64), (NEW, 'b'*64)]), \
+                 patch('host_scenario._peer_status', side_effect=status), \
+                 patch('host_scenario._identity', side_effect=identity), \
+                 patch('host_scenario.run_checked', side_effect=cli), \
+                 patch('host_scenario._verify_cleanup'):
+                with unittest.TestCase().assertRaises(HostGateError) as error:
+                    _execute(c, lambda _: migrate_server(c, fixture, SerialEvidence(c.state / 'console.log'),
+                                                         '100.4.5.6', collector=lambda: None, pause=lambda _: None))
+            assert error.exception.reason == 'reference_after_changed'
+            assert error.exception.stage == expected
+            assert error.exception.__context__ is None
+            assert not (c.state / 'config/continue-server-upgrade').exists()
+            assert events[:4] == [('status', 'reference_before_invalid'),
+                                  ('identity', 'reference_before_invalid', 'baseline'),
+                                  ('identity', 'guest_identity_changed', 'compare'),
+                                  ('status', 'reference_after_changed')]
+            if boundary == 'identity':
+                assert events[4] == ('identity', 'reference_after_changed', 'compare')
+            else:
+                assert len(events) == 4
+            result = json.loads((Path(tmp) / 'e2e-result.json').read_text())
+            assert result == {'version_upgrade': True, 'server_migration': False,
+                              'server_migration_reason': 'reference_after_changed',
+                              'server_migration_stage': expected}
+            assert secret not in repr(error.exception) + json.dumps(result)
+
+
+def test_partial_stage_requires_exact_reason_pair_and_surviving_cleanup():
+    from host_scenario import _execute
+    for reason, stage, expected in (
+            ('reference_after_changed', 'status-check', 'status-check'),
+            ('reference_after_changed', 'identity-compare', 'identity-compare'),
+            ('reference_after_changed', 'arbitrary-secret', None),
+            ('reference_after_changed', ['status-check'], None),
+            ('reference_after_changed', {'stage': 'status-check'}, None),
+            ('server_transition_failed', 'verify_health_api_invalid', 'verify_health_api_invalid'),
+            ('server_transition_failed', 'status-check', None),
+            ('reference_before_invalid', 'status-check', None),
+            ('guest_identity_changed', 'identity-compare', None),
+            ('reference_final_changed', 'identity-compare', None)):
+        with TemporaryDirectory() as tmp:
+            c = config(tmp)
+            with patch('host_scenario._verify_cleanup'):
+                with unittest.TestCase().assertRaises(HostGateError) as error:
+                    _execute(c, lambda _: (_ for _ in ()).throw(HostGateError(reason, cast(Any, stage))))
+            result = json.loads((Path(tmp) / 'e2e-result.json').read_text())
+            assert result.get('server_migration_stage') == expected
+            assert error.exception.stage == expected
+            assert result['server_migration_reason'] == reason
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        with patch('host_scenario._verify_cleanup', side_effect=HostGateError('cleanup_failed')):
+            with unittest.TestCase().assertRaises(HostGateError) as error:
+                _execute(c, lambda _: (_ for _ in ()).throw(
+                    HostGateError('reference_after_changed', 'status-check')))
+        assert error.exception.stage is None
+        assert json.loads((Path(tmp) / 'e2e-result.json').read_text()) == {
+            'version_upgrade': True, 'server_migration': False, 'server_migration_reason': 'cleanup_failed'}
 
 
 def test_remaining_tunnel_preserves_fixture_recovery_state():
