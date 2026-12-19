@@ -97,13 +97,15 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
         raise GuestFailure('status-transport-invalid')
 
     initially_idle = False
+    warmed = False
     state = None
     for index in range(attempts):
         state = _observation(runner, peer_ip, expected_version, 'pre')
         if state == transport.value:
             break
-        if index == 0 and state == 'Idle':
-            initially_idle = True
+        if state == 'Idle' and not warmed:
+            initially_idle = index == 0
+            warmed = True
             _fetch(runner, _WARMUP_PATH)  # Best effort; response is never evidence.
         if index + 1 < attempts:
             sleep_failed = False

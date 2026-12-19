@@ -136,6 +136,94 @@ class ProofTests(unittest.TestCase):
             self.assertEqual(runner.events, ['status', ('fetch', '/warmup-nonce'),
                                              ('sleep', 1), 'status', ('fetch', PATH), 'status'])
 
+    def test_late_target_idle_warms_once_then_proves_each_transport(self):
+        missing = status(target_ip='100.99.1.9')
+        for kind in (Transport.P2P, Transport.Relayed):
+            with self.subTest(kind=kind):
+                runner = Runner([missing, status('Idle'), status('Idle'),
+                                 status(kind.value), status(kind.value)], warmup=SECRET)
+                self.prove(runner, kind, attempts=4)
+                self.assertEqual(runner.events, [
+                    'status', ('sleep', 1), 'status', ('fetch', '/warmup-nonce'),
+                    ('sleep', 1), 'status', ('sleep', 1), 'status',
+                    ('fetch', PATH), 'status'])
+
+    def test_wrong_peer_and_connecting_before_late_idle_do_not_warm(self):
+        connecting = status('Idle')
+        connecting['peers']['details'][-1]['status'] = 'Connecting'
+        connecting['peers']['details'][-1]['connectionType'] = '-'
+        runner = Runner([status(target_ip='100.99.1.9'), connecting,
+                         status('Idle'), status(), status()])
+        self.prove(runner, attempts=4)
+        self.assertEqual(runner.events, [
+            'status', ('sleep', 1), 'status', ('sleep', 1), 'status',
+            ('fetch', '/warmup-nonce'), ('sleep', 1), 'status',
+            ('fetch', PATH), 'status'])
+
+    def test_late_idle_failed_warmup_is_not_evidence_or_repeated(self):
+        class BadWarmup(Runner):
+            def fetch(self, path):
+                self.events.append(('fetch', path))
+                if path == '/warmup-nonce':
+                    raise RuntimeError(SECRET)
+                return self.payload
+        runner = BadWarmup([status(target_ip='100.99.1.9'), status('Idle'),
+                            status('Idle')], warmup=NONCE)
+        self.assertEqual(self.fails(runner, attempts=3),
+                         'E2E-TRANSPORT-DIAG: pre-target-idle\n')
+        self.assertEqual(runner.events, [
+            'status', ('sleep', 1), 'status', ('fetch', '/warmup-nonce'),
+            ('sleep', 1), 'status'])
+
+    def test_late_idle_malformed_or_wrong_version_never_warms(self):
+        malformed = b'{"private":"' + SECRET.encode() + b'",'
+        wrong_version = status('Idle')
+        wrong_version['daemonVersion'] = '0.84.0'
+        for bad in (malformed, wrong_version):
+            with self.subTest(bad=bad):
+                runner = Runner([status(target_ip='100.99.1.9'), bad])
+                self.assertEqual(self.fails(runner, attempts=3),
+                                 'E2E-TRANSPORT-DIAG: pre-parser-rejected\n')
+                self.assertEqual(runner.events, ['status', ('sleep', 1), 'status'])
+
+    def test_late_idle_after_wrong_transport_exhausts_thirty_polls_without_proof(self):
+        runner = Runner([status('Relayed'), status('Idle')] + [status('Idle')] * 28)
+        self.assertEqual(self.fails(runner, attempts=30),
+                         'E2E-TRANSPORT-DIAG: pre-target-idle\n')
+        self.assertEqual(runner.events,
+                         ['status', ('sleep', 1), 'status', ('fetch', '/warmup-nonce')]
+                         + [('sleep', 1), 'status'] * 28)
+
+    def test_late_idle_warmup_payload_cannot_replace_missing_proof_nonce(self):
+        runner = Runner([status(target_ip='100.99.1.9'), status('Idle'),
+                         status('P2P'), status('P2P')],
+                        warmup=NONCE, payload=SECRET)
+        self.assertEqual(self.fails(runner, code='payload-invalid', attempts=3),
+                         'E2E-PAYLOAD-DIAG: nonce-mismatch\n')
+        self.assertEqual(runner.events,
+                         ['status', ('sleep', 1), 'status', ('fetch', '/warmup-nonce'),
+                          ('sleep', 1), 'status', ('fetch', PATH), 'status'])
+
+    def test_malformed_target_idle_shape_never_warms(self):
+        bad = status('Idle')
+        bad['peers']['details'][-1]['connectionType'] = 'P2P'
+        runner = Runner([status(target_ip='100.99.1.9'), bad])
+        self.assertEqual(self.fails(runner, attempts=3),
+                         'E2E-TRANSPORT-DIAG: pre-parser-rejected\n')
+        self.assertEqual(runner.events, ['status', ('sleep', 1), 'status'])
+
+    def test_late_idle_sleep_failure_keeps_target_idle_reason(self):
+        class BadSleep(Runner):
+            def sleep(self, seconds):
+                self.events.append(('sleep', seconds))
+                if len([event for event in self.events if event == ('sleep', 1)]) == 2:
+                    raise RuntimeError(SECRET)
+        runner = BadSleep([status(target_ip='100.99.1.9'), status('Idle')])
+        self.assertEqual(self.fails(runner, attempts=3),
+                         'E2E-TRANSPORT-DIAG: pre-target-idle\n')
+        self.assertEqual(runner.events, [
+            'status', ('sleep', 1), 'status', ('fetch', '/warmup-nonce'), ('sleep', 1)])
+
     def test_connected_wrong_peer_and_idle_target_never_borrows_connection(self):
         runner = Runner([status('Idle', other='P2P')])
         self.fails(runner, attempts=1)
