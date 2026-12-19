@@ -1,0 +1,301 @@
+"""Active JSON nonce gate: both transport and version surround the payload."""
+import contextlib
+import io
+import json
+import subprocess
+import unittest
+from typing import cast
+from urllib.parse import urlsplit
+from unittest.mock import patch
+
+from guest_checks import GuestFailure
+from guest_e2e import SystemRunner
+from guest_proof import Transport, prove_nonce
+
+SECRET = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+PEER = '100.99.1.3'
+PATH = '/proof/fresh-7'
+NONCE = 'fresh-proof-nonce-7'
+
+
+def status(target='P2P', *, version='0.82.0', other='Relayed', target_ip=PEER):
+    details = [{'netbirdIp': '100.99.1.4', 'status': 'Connected',
+                'connectionType': other, 'publicKey': 'other-key', 'fqdn': 'other.example'},
+               {'netbirdIp': target_ip, 'status': 'Idle' if target == 'Idle' else 'Connected',
+                'connectionType': '-' if target == 'Idle' else target,
+                'publicKey': 'target-key', 'fqdn': 'target.example'}]
+    return {'cliVersion': version, 'daemonVersion': version, 'daemonStatus': 'Connected',
+            'management': {'connected': True}, 'signal': {'connected': True},
+            'netbirdIp': '100.99.1.2/16',
+            'peers': {'total': 2, 'connected': sum(p['status'] == 'Connected' for p in details),
+                      'details': details}}
+
+
+class Runner:
+    def __init__(self, observations, payload=NONCE, warmup=SECRET):
+        self.observations = iter(observations)
+        self.payload = payload
+        self.warmup = warmup
+        self.events = []
+    def status(self):
+        self.events.append('status')
+        item = next(self.observations)
+        if isinstance(item, Exception):
+            raise item
+        return item if isinstance(item, bytes) else json.dumps(item).encode()
+    def fetch(self, path):
+        self.events.append(('fetch', path))
+        return self.warmup if path == '/warmup-nonce' else self.payload
+    def sleep(self, seconds):
+        self.events.append(('sleep', seconds))
+
+
+class ProofTests(unittest.TestCase):
+    def test_system_runner_class_reaches_proof_without_secret_or_post_status(self):
+        runner = SystemRunner(type('Config', (), {'peer_ip': PEER, 'port': 18080})())
+        observations = []
+        def pre_status():
+            observations.append('status')
+            return json.dumps(status()).encode()
+        runner.status = pre_status
+        output = io.StringIO()
+        with patch('guest_e2e.subprocess.run', side_effect=subprocess.CalledProcessError(
+                124, 'timeout ' + SECRET, output=SECRET, stderr=SECRET)), \
+                contextlib.redirect_stderr(output), self.assertRaises(GuestFailure) as caught:
+            self.prove(runner)
+        self.assertEqual(observations, ['status'])
+        self.assertEqual(output.getvalue(), 'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+                         'E2E-PAYLOAD-FETCH-CLASS: fetch-command-nonzero\n')
+        self.assertEqual(caught.exception.code, 'payload-invalid')
+        self.assertIsNone(caught.exception.__context__)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertNotIn(SECRET, repr(caught.exception) + output.getvalue())
+
+    def prove(self, runner, transport=Transport.P2P, **kwargs):
+        prove_nonce(runner, peer_ip=PEER, path=PATH, expected=NONCE,
+                    expected_version='0.82.0', transport=transport, **kwargs)
+
+    def fails(self, runner, code='status-transport-invalid', transport=Transport.P2P, **kwargs):
+        output, success = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(output), contextlib.redirect_stdout(success), self.assertRaises(GuestFailure) as caught:
+            self.prove(runner, transport, **kwargs)
+        self.assertEqual(caught.exception.code, code)
+        self.assertIsNone(caught.exception.__context__)
+        self.assertNotIn(SECRET, output.getvalue() + repr(caught.exception))
+        self.assertEqual(success.getvalue(), '', 'failed proof must not emit a success marker')
+        return output.getvalue()
+
+    def test_exact_failure_diagnostics_are_phase_bound_without_success_or_extra_fetch(self):
+        malformed = b'{"private":"' + SECRET.encode() + b'",'
+        no_control = status()
+        no_control['signal']['connected'] = False
+        no_management = status()
+        no_management['management']['connected'] = False
+        stale = status()
+        stale['cliVersion'] = '0.84.0'
+        wrong_peer = status(target_ip='100.99.1.9')
+        cases = (
+            ('pre-parser-rejected', malformed, ['status']),
+            ('pre-parser-rejected', no_control, ['status']),
+            ('pre-parser-rejected', no_management, ['status']),
+            ('pre-parser-rejected', stale, ['status']),
+            ('pre-status-read-failed', RuntimeError(SECRET), ['status']),
+            ('pre-target-missing', wrong_peer, ['status']),
+            ('pre-target-mismatch', status('Relayed'), ['status']),
+            ('post-parser-rejected', malformed, ['status', ('fetch', PATH), 'status']),
+            ('post-parser-rejected', no_control, ['status', ('fetch', PATH), 'status']),
+            ('post-parser-rejected', no_management, ['status', ('fetch', PATH), 'status']),
+            ('post-parser-rejected', stale, ['status', ('fetch', PATH), 'status']),
+            ('post-status-read-failed', RuntimeError(SECRET), ['status', ('fetch', PATH), 'status']),
+            ('post-target-missing', wrong_peer, ['status', ('fetch', PATH), 'status']),
+            ('post-target-mismatch', status('Relayed'), ['status', ('fetch', PATH), 'status']),
+            ('post-target-idle', status('Idle'), ['status', ('fetch', PATH), 'status']),
+        )
+        for reason, bad, events in cases:
+            with self.subTest(reason=reason, events=events):
+                runner = Runner([bad] if reason.startswith('pre-') else [status(), bad])
+                self.assertEqual(self.fails(runner, attempts=1),
+                                 'E2E-TRANSPORT-DIAG: ' + reason + '\n')
+                self.assertEqual(runner.events, events)
+
+    def test_idle_exhaustion_and_wrong_target_use_exact_fixed_pre_diagnostics(self):
+        for frames, reason, events in (
+            ([status('Idle')], 'pre-initial-idle', ['status', ('fetch', '/warmup-nonce')]),
+            ([status(target_ip='100.99.1.9')], 'pre-target-missing', ['status']),
+            ([status('Relayed')], 'pre-target-mismatch', ['status']),
+        ):
+            runner = Runner(frames)
+            self.assertEqual(self.fails(runner, attempts=1),
+                             'E2E-TRANSPORT-DIAG: ' + reason + '\n')
+            self.assertEqual(runner.events, events)
+
+    def test_idle_only_on_exact_target_discards_one_warmup_for_both_transports(self):
+        for kind in (Transport.P2P, Transport.Relayed):
+            runner = Runner([status('Idle'), status(kind.value), status(kind.value)])
+            self.prove(runner, kind)
+            self.assertEqual(runner.events, ['status', ('fetch', '/warmup-nonce'),
+                                             ('sleep', 1), 'status', ('fetch', PATH), 'status'])
+
+    def test_connected_wrong_peer_and_idle_target_never_borrows_connection(self):
+        runner = Runner([status('Idle', other='P2P')])
+        self.fails(runner, attempts=1)
+        self.assertEqual(runner.events, ['status', ('fetch', '/warmup-nonce')])
+
+    def test_missing_target_never_warms_even_if_other_is_connected(self):
+        runner = Runner([status(target_ip='100.99.1.9')] * 2)
+        self.fails(runner, attempts=2)
+        self.assertEqual(runner.events, ['status', ('sleep', 1), 'status'])
+
+    def test_wrong_pre_transport_retries_without_proof_fetch(self):
+        runner = Runner([status('Relayed')] * 3)
+        self.fails(runner, attempts=3)
+        self.assertEqual(runner.events, ['status', ('sleep', 1), 'status', ('sleep', 1), 'status'])
+
+    def test_secret_bearing_sleep_error_has_no_exception_context(self):
+        class BadSleep(Runner):
+            def sleep(self, seconds):
+                raise RuntimeError(SECRET)
+        runner = BadSleep([status('Relayed')])
+        self.fails(runner, attempts=2)
+        self.assertEqual(runner.events, ['status'])
+
+    def test_pre_transport_can_settle_but_post_transition_fails_immediately(self):
+        for kind, other in ((Transport.P2P, 'Relayed'), (Transport.Relayed, 'P2P')):
+            runner = Runner([status(other), status(kind.value), status(other)])
+            self.assertEqual(self.fails(runner, transport=kind, attempts=2),
+                             'E2E-TRANSPORT-DIAG: post-target-mismatch\n')
+            self.assertEqual(runner.events, ['status', ('sleep', 1), 'status', ('fetch', PATH), 'status'])
+
+    def test_invalid_pre_or_post_versions_fail_without_retry_or_success(self):
+        for position in (0, 1):
+            for field in ('cliVersion', 'daemonVersion'):
+                frames = [status(), status()]
+                frames[position][field] = '0.84.0'
+                runner = Runner(frames)
+                self.assertIn('parser-rejected', self.fails(runner))
+                self.assertEqual(runner.events, ['status'] if position == 0 else
+                                 ['status', ('fetch', PATH), 'status'])
+
+    def test_invalid_controls_json_and_read_error_fail_closed_on_both_boundaries(self):
+        malformed = b'{"secret":"' + SECRET.encode() + b'",'
+        duplicate = status()
+        duplicate['peers']['details'].append(dict(duplicate['peers']['details'][-1]))
+        duplicate['peers']['total'] += 1
+        duplicate['peers']['connected'] += 1
+        unrelated = status()
+        unrelated['peers']['details'][0]['connectionType'] = 'BAD-' + SECRET
+        missing = status()
+        missing['management']['connected'] = False
+        for bad in (malformed, RuntimeError(SECRET), duplicate, unrelated, missing):
+            for position in (0, 1):
+                runner = Runner([bad, status()] if position == 0 else [status(), bad])
+                self.fails(runner)
+                self.assertEqual(runner.events, ['status'] if position == 0 else
+                                 ['status', ('fetch', PATH), 'status'])
+
+    def test_wrong_payload_is_not_success_even_with_both_boundaries(self):
+        runner = Runner([status(), status()], payload=SECRET)
+        self.assertEqual(self.fails(runner, code='payload-invalid'),
+                         'E2E-PAYLOAD-DIAG: nonce-mismatch\n')
+        self.assertEqual(runner.events, ['status', ('fetch', PATH), 'status'])
+
+    def test_proof_fetch_unavailable_never_observes_post_transport(self):
+        for value in (None, RuntimeError(SECRET)):
+            class Unavailable(Runner):
+                def fetch(self, path):
+                    self.events.append(('fetch', path))
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+            for kind in (Transport.P2P, Transport.Relayed):
+                runner = Unavailable([status(kind.value)])
+                self.assertEqual(self.fails(runner, code='payload-invalid', transport=kind),
+                                 'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+                                 'E2E-PAYLOAD-FETCH-CLASS: runner-unavailable\n')
+                self.assertEqual(runner.events, ['status', ('fetch', PATH)])
+
+    def test_payload_diagnostic_only_after_valid_post_transport(self):
+        for kind in (Transport.P2P, Transport.Relayed):
+            runner = Runner([status(kind.value), status(kind.value)], payload=SECRET)
+            self.assertEqual(self.fails(runner, code='payload-invalid', transport=kind),
+                             'E2E-PAYLOAD-DIAG: nonce-mismatch\n')
+            self.assertEqual(runner.events, ['status', ('fetch', PATH), 'status'])
+        runner = Runner([status(), status('Relayed')], payload=SECRET)
+        self.assertEqual(self.fails(runner), 'E2E-TRANSPORT-DIAG: post-target-mismatch\n')
+
+    def test_failed_warmup_never_emits_payload_diagnostic(self):
+        class BadWarmup(Runner):
+            def fetch(self, path):
+                self.events.append(('fetch', path))
+                if path == '/warmup-nonce':
+                    raise RuntimeError(SECRET)
+                return self.payload
+        runner = BadWarmup([status('Idle')])
+        self.assertEqual(self.fails(runner, attempts=1),
+                         'E2E-TRANSPORT-DIAG: pre-initial-idle\n')
+        self.assertEqual(runner.events, ['status', ('fetch', '/warmup-nonce')])
+
+    def test_invalid_peer_ip_rejected_before_io_with_fixed_failure(self):
+        for peer_ip in (None, 42, SECRET, PEER + SECRET, '100.256.1.3',
+                        '100.099.1.3', '100.99.1.3/16', '192.0.2.3'):
+            with self.subTest(peer_ip=peer_ip):
+                runner = Runner([])
+                with self.assertRaises(GuestFailure) as caught:
+                    prove_nonce(runner, peer_ip=cast(str, peer_ip), path=PATH, expected=NONCE,
+                                transport=Transport.P2P, expected_version='0.82.0')
+                self.assertEqual(caught.exception.code, 'status-transport-invalid')
+                self.assertEqual(runner.events, [])
+
+    def test_noncanonical_paths_and_url_aliases_rejected_before_io(self):
+        bad_paths = ('/warmup-nonce', '/warmup-nonce#proof', '/warmup-nonce?proof',
+                     '/warmup-nonce%23proof', '/proof//fresh-7', '/proof/../warmup-nonce',
+                     '/./proof', '/proof/', '/Proof/fresh-7', '/proof/fresh_7',
+                     '/proof/fresh%2d7', '/proof/fresh-7?x=1', '/proof/fresh-7#x',
+                     '/proof/frésh-7', '//proof', '/proof/ fresh-7', '', 42)
+        self.assertEqual(urlsplit('http://100.99.1.3:18080/warmup-nonce#proof').path,
+                         '/warmup-nonce')
+        for path in bad_paths:
+            with self.subTest(path=path):
+                runner = Runner([])
+                output = io.StringIO()
+                with contextlib.redirect_stderr(output), self.assertRaises(GuestFailure) as caught:
+                    prove_nonce(runner, peer_ip=PEER, path=cast(str, path), expected=NONCE,
+                                transport=Transport.P2P, expected_version='0.82.0')
+                self.assertEqual(caught.exception.code, 'payload-invalid')
+                self.assertEqual(runner.events, [])
+                self.assertEqual(output.getvalue(), '')
+
+    def test_attempts_and_version_boundaries_rejected_before_io(self):
+        for attempts, version in ((0, '0.82.0'), (31, '0.82.0'),
+                                  (True, '0.82.0'), (1, 'bad-' + SECRET)):
+            runner = Runner([])
+            with self.assertRaises(GuestFailure) as caught:
+                prove_nonce(runner, peer_ip=PEER, path=PATH, expected=NONCE,
+                            transport=Transport.P2P, expected_version=version,
+                            attempts=attempts)
+            self.assertEqual(caught.exception.code, 'status-transport-invalid')
+            self.assertEqual(runner.events, [])
+
+    def test_warmup_payload_never_substitutes_for_proof_and_nonce_must_be_nonempty(self):
+        runner = Runner([status('Idle'), status(), status()], payload='', warmup=NONCE)
+        self.assertEqual(self.fails(runner, code='payload-invalid', attempts=2),
+                         'E2E-PAYLOAD-DIAG: nonce-mismatch\n')
+        self.assertEqual(runner.events, ['status', ('fetch', '/warmup-nonce'),
+                                         ('sleep', 1), 'status', ('fetch', PATH), 'status'])
+        runner = Runner([])
+        with self.assertRaises(GuestFailure) as caught:
+            prove_nonce(runner, peer_ip=PEER, path=PATH, expected='',
+                        transport=Transport.P2P, expected_version='0.82.0')
+        self.assertEqual(caught.exception.code, 'payload-invalid')
+        self.assertEqual(runner.events, [])
+
+    def test_distinct_canonical_nonce_paths_each_require_own_pre_and_post_status(self):
+        for path in ('/p2p-nonce', '/upgrade-p2p-nonce', '/server-relay-nonce', PATH):
+            runner = Runner([status(), status()])
+            prove_nonce(runner, peer_ip=PEER, path=path, expected=NONCE,
+                        transport=Transport.P2P, expected_version='0.82.0')
+            self.assertEqual(runner.events, ['status', ('fetch', path), 'status'])
+
+
+if __name__ == '__main__':
+    unittest.main()

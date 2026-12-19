@@ -8,7 +8,11 @@
   while [ "$n" -lt 20 ]; do
     if mount -t 9p -o trans=virtio,ro netbirdcfg /mnt/e2e; then
       echo E2E-MOUNT-OK
-      sh /mnt/e2e/guest-e2e.sh
+      if ! PYTHONPATH=/mnt/e2e python3 -c 'import json, pathlib, re, subprocess, dataclasses, enum, typing, stat, guest_checks, guest_proof, guest_e2e' >/dev/null 2>&1; then
+        echo 'FAIL: guest-python-import-invalid'
+        exit 1
+      fi
+      PYTHONUNBUFFERED=1 python3 /mnt/e2e/guest_e2e.py
       exit $?
     fi
     n=$((n + 1))

@@ -20,8 +20,19 @@ if [[ -e "$work" ]]; then
     exit 1
 fi
 mkdir -p "$fixture_root"
-mkdir -m 700 "$work"
-printf '%s\n' "$work" > "$work/owner-marker"
+staging="$(mktemp -d "$fixture_root/.${run_id}.XXXXXX")"
+cleanup_unpublished() {
+    if [[ -n ${staging:-} && -d "$staging" ]]; then rm -rf -- "$staging"; fi
+}
+trap cleanup_unpublished EXIT
+printf '%s\n' "$work" > "$staging/owner-marker"
+# Publish the marker and directory together; never replace an existing run.
+mv -Tn -- "$staging" "$work"
+[[ ! -e "$staging" && -f "$work/owner-marker" && $(<"$work/owner-marker") == "$work" ]] || {
+    echo 'fixture ownership publication failed' >&2
+    exit 1
+}
+staging=''
 cd "$work"
 if [[ -e docker-compose.yml || -e config.yaml ]]; then
     echo "fixture work directory is not empty: $work" >&2

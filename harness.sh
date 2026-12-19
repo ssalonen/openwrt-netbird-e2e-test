@@ -66,6 +66,21 @@ run)
     : "${PEER_OVERLAY_IP:?set PEER_OVERLAY_IP to the reference peer NetBird overlay IP}"
     : "${GUEST_ARCH:=x86_64}"
     : "${PEER_PAYLOAD_PORT:=18080}"
+    [[ -z ${VERSION_UPGRADE_APK:-} || -z ${UPGRADE_APK:-} ]] || { echo 'upgrade modes are mutually exclusive' >&2; exit 2; }
+    if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
+        : "${BASELINE_VERSION:?baseline version required}"
+        : "${BASELINE_RELEASE:?baseline release required}"
+        : "${CANDIDATE_VERSION:?candidate version required}"
+        : "${CANDIDATE_RELEASE:?candidate release required}"
+        [[ "$BASELINE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$BASELINE_RELEASE" =~ ^[0-9]+$ && "$CANDIDATE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$CANDIDATE_RELEASE" =~ ^[0-9]+$ && "$EXPECTED_UPGRADE_SHA256" =~ ^[a-f0-9]{64}$ ]] || exit 2
+        : "${SERVER_FIXTURE_WORKDIR:?version mode requires owned server fixture}"
+        : "${SERVER_BASELINE_VERSION:?server baseline version required}"
+        : "${SERVER_CANDIDATE_VERSION:?server candidate version required}"
+        [[ "$SERVER_BASELINE_VERSION" == "$BASELINE_VERSION" && "$SERVER_CANDIDATE_VERSION" == "$CANDIDATE_VERSION" ]] || { echo 'server fixture versions differ from guest provenance' >&2; exit 2; }
+        [[ "$SERVER_FIXTURE_WORKDIR" == /*/nbfixture-* && -f "$SERVER_FIXTURE_WORKDIR/owner-marker" && $(<"$SERVER_FIXTURE_WORKDIR/owner-marker") == "$SERVER_FIXTURE_WORKDIR" ]] || { echo 'server fixture ownership invalid' >&2; exit 2; }
+        test -s "$VERSION_UPGRADE_APK"
+        [[ $(sha256sum "$VERSION_UPGRADE_APK" | cut -d' ' -f1) == "$EXPECTED_UPGRADE_SHA256" ]] || { echo 'candidate APK checksum mismatch' >&2; exit 1; }
+    fi
     test -s "$IMAGE"
     [[ "$NB_MANAGEMENT_URL" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "NB_MANAGEMENT_URL must be a simple http(s) URL" >&2; exit 2; }
     [[ "$PEER_OVERLAY_IP" =~ ^100\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "PEER_OVERLAY_IP must be a NetBird overlay IPv4 address" >&2; exit 2; }
@@ -86,6 +101,13 @@ run)
     p2p_nonce="$(openssl rand -hex 24)"
     relay_nonce="$(openssl rand -hex 24)"
     [[ "$p2p_nonce" != "$relay_nonce" ]]
+    upgrade_p2p_nonce="$(openssl rand -hex 24)"
+    upgrade_relay_nonce="$(openssl rand -hex 24)"
+    server_p2p_nonce="$(openssl rand -hex 24)"
+    server_relay_nonce="$(openssl rand -hex 24)"
+    warmup_nonce="$(openssl rand -hex 24)"
+    nonces=("$p2p_nonce" "$relay_nonce" "$upgrade_p2p_nonce" "$upgrade_relay_nonce" "$server_p2p_nonce" "$server_relay_nonce" "$warmup_nonce")
+    [[ "$(printf '%s\n' "${nonces[@]}" | sort -u | wc -l)" -eq "${#nonces[@]}" ]]
     forwarding_before="$(sysctl -n net.ipv4.ip_forward)"
     sysctl -w net.ipv4.ip_forward=1 >/dev/null
     nat_comment="openwrt-netbird-e2e-$run_id"
@@ -106,7 +128,21 @@ run)
     mkdir -p "$state"
     gzip -dc "$IMAGE" > "$state/disk.img"
     mkdir -m 700 "$state/config"
-    cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/guest-e2e.sh" "$state/config/guest-e2e.sh"
+    for module in guest_e2e.py guest_checks.py guest_proof.py guest_status_json.py; do
+        cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$module" "$state/config/$module"
+    done
+    if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
+        cp "$VERSION_UPGRADE_APK" "$state/config/upgrade-netbird.apk"
+        touch "$state/config/version-upgrade"
+        printf '%s\n' "$BASELINE_VERSION" > "$state/config/baseline-version"
+        printf '%s\n' "$BASELINE_RELEASE" > "$state/config/baseline-release"
+        printf '%s\n' "$CANDIDATE_VERSION" > "$state/config/candidate-version"
+        printf '%s\n' "$CANDIDATE_RELEASE" > "$state/config/candidate-release"
+    fi
+    if [[ -n ${UPGRADE_APK:-} ]]; then
+        test -s "$UPGRADE_APK"
+        cp "$UPGRADE_APK" "$state/config/upgrade-netbird.apk"
+    fi
     printf '%s\n' "$NB_SETUP_KEY" > "$state/config/setup-key"
     printf '%s\n' "$NB_MANAGEMENT_URL" > "$state/config/management-url"
     printf '%s\n' "$PEER_OVERLAY_IP" > "$state/config/peer-ip"
@@ -115,6 +151,16 @@ run)
     printf '%s\n' "$relay_nonce" > "$state/config/relay-nonce"
     printf '%s\n' "$p2p_nonce" > "$state/p2p-nonce"
     printf '%s\n' "$relay_nonce" > "$state/relay-nonce"
+    printf '%s\n' "$upgrade_p2p_nonce" > "$state/config/upgrade-p2p-nonce"
+    printf '%s\n' "$upgrade_relay_nonce" > "$state/config/upgrade-relay-nonce"
+    printf '%s\n' "$upgrade_p2p_nonce" > "$state/upgrade-p2p-nonce"
+    printf '%s\n' "$upgrade_relay_nonce" > "$state/upgrade-relay-nonce"
+    printf '%s\n' "$server_p2p_nonce" > "$state/config/server-p2p-nonce"
+    printf '%s\n' "$server_relay_nonce" > "$state/config/server-relay-nonce"
+    printf '%s\n' "$server_p2p_nonce" > "$state/server-p2p-nonce"
+    printf '%s\n' "$server_relay_nonce" > "$state/server-relay-nonce"
+    # HTTP-only disposable trigger; never shared as a proof nonce with the guest.
+    printf '%s\n' "$warmup_nonce" > "$state/warmup-nonce"
     docker run -d --rm --name "$payload" --network "container:$PEER_CONTAINER" \
         --mount "type=bind,src=$state,dst=/payload,readonly" python:3.12-alpine \
         python3 -m http.server "$PEER_PAYLOAD_PORT" --bind 0.0.0.0 --directory /payload >/dev/null
@@ -151,24 +197,79 @@ run)
     for _ in $(seq 1 30); do test -S "$state/serial.sock" && break; sleep 1; done
     test -S "$state/serial.sock"
     serial_rc=0
-    python3 "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/serial-console.py" \
-        "$state/serial.sock" "$state/console.log" || serial_rc=$?
+    root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
+        SERIAL_TIMEOUT=1200 python3 "$root/serial-console.py" "$state/serial.sock" "$state/console.log" &
+        serial_pid=$!
+        ready=0
+        for _ in $(seq 1 240); do
+            if grep -Fq 'UPGRADE-BASELINE-READY' "$state/console.log" 2>/dev/null; then ready=1; break; fi
+            kill -0 "$serial_pid" 2>/dev/null || break
+            sleep 2
+        done
+        if (( ready == 0 )); then
+            wait "$serial_pid" || true
+            python3 "$root/guest-failure.py" "$state/console.log" >&2
+            echo 'baseline checkpoint missing' >&2
+            exit 1
+        fi
+        baseline_ip=$(sed -nE 's/^E2E-BASELINE-IP: (100\.[0-9]+\.[0-9]+\.[0-9]+)\r?$/\1/p' "$state/console.log" | sed -n '1p')
+        [[ "$baseline_ip" =~ ^100\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'baseline IP missing' >&2; exit 1; }
+        python3 "$root/peer-identity.py" "$NB_MANAGEMENT_URL" "$FIXTURE_PAT" "$baseline_ip" "$state/baseline-peer-id" baseline
+        rm -f "$state/config/setup-key"
+        touch "$state/config/continue-upgrade"
+        if ! SERVER_SERIAL_PID="$serial_pid" bash "$root/server-phase.sh" "$state" "$baseline_ip"; then
+            kill "$serial_pid" 2>/dev/null || true
+            wait "$serial_pid" 2>/dev/null || true
+            python3 "$root/guest-failure.py" "$state/console.log" >&2
+            exit 1
+        fi
+        wait "$serial_pid" || serial_rc=$?
+        reference_final_version=$(bash "$root/server-phase.sh" --verify-final "$state" "$baseline_ip")
+        reference_after_version=$reference_final_version
+    else
+        python3 "$root/serial-console.py" "$state/serial.sock" "$state/console.log" || serial_rc=$?
+    fi
     tr -d '\r' < "$state/console.log" > "$state/console.normalized"
     if (( serial_rc != 0 )) || ! grep -Fxq 'RELAY-OVERLAY-PASS' "$state/console.normalized"; then
-        tail -100 "$state/console.normalized" >&2
+        if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
+            python3 "$root/guest-failure.py" "$state/console.log" >&2
+        else
+            echo 'guest serial gate failed (fresh/conffile); raw console withheld' >&2
+        fi
         exit 1
     fi
-    grep -F 'Connection type: P2P' "$state/console.normalized"
-    grep -F 'Connection type: Relayed' "$state/console.normalized"
+    grep -Fq 'Connection type: P2P' "$state/console.normalized"
+    echo 'Connection type: P2P (guest console marker present)'
+    grep -Fq 'Connection type: Relayed' "$state/console.normalized"
+    echo 'Connection type: Relayed (guest console marker present)'
     grep -Fx 'P2P-OVERLAY-PASS' "$state/console.normalized"
     grep -Fx 'RELAY-OVERLAY-PASS' "$state/console.normalized"
+    if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
+        grep -Fx 'VERSION-UPGRADE-PASS' "$state/console.normalized"
+        grep -Fx 'UPGRADE-BASELINE-READY' "$state/console.normalized"
+        for marker in UPGRADE-BASELINE-P2P-PASS UPGRADE-IN-PLACE-PASS UPGRADE-STATE-PASS UPGRADE-IP-PASS UPGRADE-KEYLESS-PASS UPGRADE-REBOOT-PASS UPGRADE-P2P-PASS UPGRADE-RELAY-PASS UPGRADE-CLIENT-PHASE-READY UPGRADE-SERVER-P2P-PASS UPGRADE-SERVER-RELAY-PASS; do
+            grep -Fx "$marker" "$state/console.normalized"
+        done
+        python3 "$root/guest-failure.py" --verify-phases "$state/console.normalized"
+    fi
+    if [[ -n ${UPGRADE_APK:-} ]]; then grep -Fx 'CONFFILE-UPGRADE-PASS' "$state/console.normalized"; fi
     if [[ -n ${E2E_RESULT_DIR:-} ]]; then
-        guest_version=$(sed -nE 's/^E2E-GUEST-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized" | sed -n '1p')
+        guest_version=$(sed -nE 's/^E2E-GUEST-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized")
         [[ "$guest_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'guest NetBird version marker missing' >&2; exit 1; }
         [[ "${REFERENCE_NETBIRD_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'reference NetBird version missing' >&2; exit 1; }
         mkdir -p "$E2E_RESULT_DIR"
-        (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s"}\n' \
-            "$guest_version" "$REFERENCE_NETBIRD_VERSION" > "$E2E_RESULT_DIR/e2e-result.json")
+        if [[ -n ${VERSION_UPGRADE_APK:-} ]]; then
+            baseline_version=$(sed -nE 's/^E2E-BASELINE-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized")
+            client_version=$(sed -nE 's/^E2E-CLIENT-VERSION: ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' "$state/console.normalized")
+            [[ "$baseline_version" == "$BASELINE_VERSION" && "$client_version" == "$CANDIDATE_VERSION" && "$guest_version" == "$CANDIDATE_VERSION" ]] || { echo 'guest phase daemon version marker mismatch' >&2; exit 1; }
+            [[ "$reference_after_version" == "$REFERENCE_NETBIRD_VERSION" && "$reference_final_version" == "$reference_after_version" ]] || { echo 'reference daemon version changed' >&2; exit 1; }
+            (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s","version_upgrade":true,"baseline_p2p_connection":true,"baseline_p2p_payload":true,"baseline_phase":true,"client_phase":true,"server_phase":true,"baseline_enrolled":true,"in_place_apk":true,"state_preserved":true,"identity_preserved":true,"ip_preserved":true,"keyless_reconnect":true,"reboot_reconnect":true,"upgrade_p2p_payload":true,"upgrade_relay_payload":true,"server_migration":true,"server_p2p_payload":true,"server_relay_payload":true,"server_before_version":"%s","server_after_version":"%s","reference_before_version":"%s","reference_after_version":"%s","reference_ip_preserved":true,"reference_identity_preserved":true,"guest_identity_preserved":true,"baseline_version":"%s","candidate_guest_version":"%s"}\n' \
+                "$guest_version" "$reference_final_version" "$SERVER_BASELINE_VERSION" "$SERVER_CANDIDATE_VERSION" "$REFERENCE_NETBIRD_VERSION" "$reference_after_version" "$baseline_version" "$client_version" > "$E2E_RESULT_DIR/e2e-result.json")
+        else
+            (umask 022; printf '{"p2p_connection":true,"p2p_payload":true,"relay_connection":true,"relay_payload":true,"guest_version":"%s","reference_version":"%s"}\n' \
+                "$guest_version" "$REFERENCE_NETBIRD_VERSION" > "$E2E_RESULT_DIR/e2e-result.json")
+        fi
     fi
     echo 'PASS: NetBird enrollment, P2P overlay nonce, and forced-relay overlay nonce'
     ;;

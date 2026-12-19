@@ -1,125 +1,72 @@
 #!/usr/bin/env python3
-"""Contract tests for the disposable OpenWrt QEMU NetBird harness."""
+"""Active Python host compatibility and serial verdict contracts."""
+import subprocess
+import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
-HARNESS = Path(__file__).resolve().with_name("harness.sh")
+from host_runtime import HostGateError, RunMode
+from host_scenario import SerialEvidence, _simple_final, await_client_prefix
+from test_host_scenario import BASE, NEW, PREFIX, config
 
-
-def test_harness_has_separate_image_build_and_tap_only_run_modes():
-    text = HARNESS.read_text()
-    assert 'case "$mode" in' in text
-    assert 'build-image)' in text
-    assert 'run)' in text
+ROOT = Path(__file__).resolve().parent
 
 
-def test_image_build_indexes_pr_package_before_imagebuilder_runs():
-    text = HARNESS.read_text()
-    build = text.split('build-image)', 1)[1].split(';;', 1)[0]
-    assert 'mkndx' in build
-    assert '--output' in build
-    assert 'local-repository' in build
-    assert 'netbird-*.apk' in build
+def test_launcher_executes_python_cli_without_a_shell_harness():
+    with tempfile.TemporaryDirectory():
+        result = subprocess.run(['bash', str(ROOT / 'run-e2e.sh')], cwd=ROOT,
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == 2
+        assert 'usage: run_e2e.py ARCH IMAGE' in result.stderr
+        assert 'harness.sh run' not in result.stderr
 
 
-def test_image_build_trusts_the_explicit_sdk_public_key():
-    text = HARNESS.read_text()
-    build = text.split('build-image)', 1)[1].split(';;', 1)[0]
-    assert 'SDK_PUBLIC_KEY' in build
-    assert 'keys/' in build
+def test_strict_serial_gate_cannot_promote_a_bad_line_to_pass():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'console.log'
+        path.write_bytes(PREFIX.replace(b'UPGRADE-P2P-PASS\n', b'UPGRADE-P2P-PASS\v\n'))
+        try:
+            await_client_prefix(SerialEvidence(path), BASE, NEW, attempts=1, pause=lambda _: None)
+        except HostGateError as error:
+            assert error.reason == 'serial_invalid'
+        else:
+            assert False, 'embedded controls cannot count as proof'
 
 
-def test_image_build_resigns_only_the_local_copy_with_sdk_key():
-    text = HARNESS.read_text()
-    build = text.split('build-image)', 1)[1].split(';;', 1)[0]
-    assert 'SDK_PRIVATE_KEY' in build
-    assert 'adbsign --allow-untrusted --reset-signatures' in build
-    assert 'mkndx' in build
-    assert '--sign-key' in build
+def test_fresh_conffile_and_historical_have_distinct_mode_routes():
+    from host_scenario import run_fresh, run_conffile_upgrade, run_version_upgrade
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch('host_scenario._execute') as execute:
+            for mode, route in ((RunMode.FRESH, run_fresh),
+                                (RunMode.CONFFILE, run_conffile_upgrade),
+                                (RunMode.VERSION, run_version_upgrade)):
+                c = config(tmp, mode)
+                route(c)
+                assert execute.call_args.args[0] == c
+        assert execute.call_count == 3
 
 
-def test_runtime_mode_has_no_user_nat_netdev():
-    text = HARNESS.read_text()
-    runtime = text.split('run)', 1)[1].rsplit('\n*)', 1)[0]
-    assert '-netdev user' not in runtime
-    assert 'ifname="$tap"' in runtime
-
-
-def test_runtime_mode_normalizes_serial_crlf_before_assertions():
-    text = HARNESS.read_text()
-    assert "tr -d '\\r'" in text
-
-
-def test_runtime_requires_explicit_enrollment_and_payload_inputs():
-    text = HARNESS.read_text()
-    runtime = text.split('run)', 1)[1].rsplit('\n*)', 1)[0]
-    for required in ('NB_SETUP_KEY', 'NB_MANAGEMENT_URL', 'PEER_OVERLAY_IP'):
-        assert required in runtime
-
-
-def test_runtime_uses_ephemeral_readonly_9p_share_not_guest_fw_cfg_sysfs():
-    runtime = HARNESS.read_text().split('run)', 1)[1].rsplit('\n*)', 1)[0]
-    guest = HARNESS.with_name('guest-e2e.sh').read_text()
-    boot = HARNESS.parent.joinpath('image-overlay/etc/rc.local').read_text()
-    assert '-fsdev local' in runtime
-    assert 'readonly=on' in runtime
-    assert 'mount -t 9p' in boot
-    assert 'qemu_fw_cfg' not in guest
-    assert '/mnt/e2e/setup-key' in guest
-
-
-def test_baked_guest_boots_9p_script_without_serial_input():
-    build = HARNESS.with_name('build-image.sh').read_text()
-    boot = HARNESS.parent.joinpath('image-overlay/etc/rc.local').read_text()
-    assert 'FILES=' in build
-    assert 'mount -t 9p' in boot
-    assert '/mnt/e2e/guest-e2e.sh' in boot
-    assert '/dev/console' in boot
-
-
-def test_runtime_has_separate_p2p_and_relay_assertions():
-    text = HARNESS.read_text()
-    runtime = text.split('run)', 1)[1].rsplit('\n*)', 1)[0]
-    guest = HARNESS.with_name('guest-e2e.sh').read_text()
-    assert 'Connection type: P2P' in runtime
-    assert 'Connection type: Relayed' in runtime
-    assert 'NB_FORCE_RELAY=true' in guest
-    assert 'netbird up --setup-key' in guest
-    assert 'p2p-nonce' in guest and 'relay-nonce' in guest
-    assert '/mnt/e2e/guest-e2e.sh' in HARNESS.parent.joinpath('image-overlay/etc/rc.local').read_text()
-
-
-def test_runtime_emits_machine_readable_evidence_only_after_assertions():
-    runtime = HARNESS.read_text().split('run)', 1)[1].rsplit('\n*)', 1)[0]
-    self_check = runtime.index("grep -Fx 'RELAY-OVERLAY-PASS'")
-    result = runtime.index('E2E_RESULT_DIR')
-    assert self_check < result
-    assert '"p2p_connection":true' in runtime
-    assert '"relay_payload":true' in runtime
-
-
-def test_runtime_versions_come_from_guest_and_reference_peer():
-    guest = HARNESS.with_name('guest-e2e.sh').read_text()
-    runtime = HARNESS.read_text()
-    launcher = HARNESS.with_name('run-e2e.sh').read_text()
-    assert 'E2E-GUEST-VERSION:' in guest
-    assert 'Daemon version:' in guest
-    assert 'REFERENCE_NETBIRD_VERSION=' in launcher
-    assert 'Daemon version:' in launcher
-    assert 'E2E-GUEST-VERSION:' in runtime
-    assert '"guest_version"' in runtime and '"reference_version"' in runtime
+def test_fresh_and_conffile_require_measured_daemon_marker():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'console.log'
+        for mode, prefix in ((RunMode.FRESH, b''),
+                             (RunMode.CONFFILE, b'CONFFILE-UPGRADE-PASS\n')):
+            path.write_bytes(prefix + b'P2P-OVERLAY-PASS\r\n'
+                             b'E2E-GUEST-VERSION: 0.84.0\r\nRELAY-OVERLAY-PASS\r\n')
+            assert _simple_final(SerialEvidence(path), NEW, mode, collector=lambda: None) == NEW
+            path.write_bytes(path.read_bytes().replace(b'0.84.0', b'0.82.0'))
+            try:
+                _simple_final(SerialEvidence(path), NEW, mode, collector=lambda: None)
+            except HostGateError as error:
+                assert error.reason == 'final_phase_invalid'
+            else:
+                assert False, 'wrong measured daemon must fail'
 
 
 if __name__ == '__main__':
-    test_harness_has_separate_image_build_and_tap_only_run_modes()
-    test_image_build_indexes_pr_package_before_imagebuilder_runs()
-    test_image_build_trusts_the_explicit_sdk_public_key()
-    test_image_build_resigns_only_the_local_copy_with_sdk_key()
-    test_runtime_mode_has_no_user_nat_netdev()
-    test_runtime_mode_normalizes_serial_crlf_before_assertions()
-    test_runtime_requires_explicit_enrollment_and_payload_inputs()
-    test_runtime_uses_ephemeral_readonly_9p_share_not_guest_fw_cfg_sysfs()
-    test_baked_guest_boots_9p_script_without_serial_input()
-    test_runtime_has_separate_p2p_and_relay_assertions()
-    test_runtime_emits_machine_readable_evidence_only_after_assertions()
-    test_runtime_versions_come_from_guest_and_reference_peer()
-    print('PASS: QEMU NetBird harness contract')
+    for test in (test_launcher_executes_python_cli_without_a_shell_harness,
+                 test_strict_serial_gate_cannot_promote_a_bad_line_to_pass,
+                 test_fresh_conffile_and_historical_have_distinct_mode_routes,
+                 test_fresh_and_conffile_require_measured_daemon_marker):
+        test()
+    print('PASS: Python host NetBird harness contract')

@@ -11,11 +11,37 @@ spec.loader.exec_module(resolver)
 
 def pr(base, sha='a' * 40, number=30895):
     return {'number': number, 'html_url': f'https://github.com/openwrt/packages/pull/{number}',
-            'base': {'ref': base, 'repo': {'full_name': 'openwrt/packages'}},
+            'base': {'ref': base, 'sha': 'b' * 40,
+                     'repo': {'full_name': 'openwrt/packages'}},
             'head': {'sha': sha}, 'changed_files': 1}
 
 
 class ResolvePRTests(unittest.TestCase):
+    def test_explicit_baseline_requires_ancestor_of_live_master(self):
+        live, before = 'c' * 40, 'b' * 40
+        selected = resolver.choose_baseline(live, before,
+            lambda older, current: {'status': 'ahead', 'merge_base_commit': {'sha': older}})
+        self.assertEqual(selected, (before, 'explicit'))
+        self.assertEqual(resolver.choose_baseline(live, '', lambda a, b: None), (live, 'live_master'))
+        with self.assertRaisesRegex(ValueError, '40-character'):
+            resolver.choose_baseline(live, 'b' * 10, lambda a, b: None)
+        with self.assertRaisesRegex(ValueError, 'ancestor'):
+            resolver.choose_baseline(live, before,
+                lambda a, b: {'status': 'diverged', 'merge_base_commit': {'sha': 'd' * 40}})
+        with self.assertRaisesRegex(ValueError, 'strict ancestor'):
+            resolver.choose_baseline(live, live,
+                lambda a, b: {'status': 'identical', 'merge_base_commit': {'sha': a}})
+
+    def test_explicit_baseline_source_is_attested_separately_from_live_master(self):
+        result = resolver.select(pr('master'), ['net/netbird/Makefile'],
+            version_upgrade=True, master_sha='b' * 40, before_source='explicit',
+            live_master_sha='c' * 40,
+            master_makefile='PKG_VERSION:=0.82.0\nPKG_RELEASE:=1\n',
+            candidate_makefile='PKG_VERSION:=0.84.0\nPKG_RELEASE:=1\n')
+        self.assertEqual(result['base_sha'], 'b' * 40)
+        self.assertEqual(result['before_source'], 'explicit')
+        self.assertEqual(result['live_master_sha'], 'c' * 40)
+
     def test_stable_pr_selects_latest_matching_release(self):
         result = resolver.select(pr('openwrt-25.12'), ['net/netbird/Makefile'],
                                  lambda series: '25.12.6')
@@ -31,6 +57,37 @@ class ResolvePRTests(unittest.TestCase):
     def test_master_pr_selects_snapshot(self):
         result = resolver.select(pr('master', number=30896), ['net/netbird/Makefile'])
         self.assertEqual(result['release'], 'snapshot')
+
+    def test_version_upgrade_pins_live_master_not_pr_merge_base(self):
+        candidate = pr('master', number=31525)
+        candidate['base']['sha'] = 'b' * 40
+        result = resolver.select(candidate, ['net/netbird/Makefile'],
+                                 version_upgrade=True, master_sha='c' * 40,
+                                 master_makefile='PKG_VERSION:=0.82.0\nPKG_RELEASE:=1\n',
+                                 candidate_makefile='PKG_VERSION:=0.84.0\nPKG_RELEASE:=1\n')
+        self.assertEqual(result['base_sha'], 'c' * 40)
+        self.assertEqual(result['base_version'], '0.82.0')
+        self.assertEqual(result['base_release'], '1')
+        self.assertEqual(result['mode'], 'version_upgrade')
+
+    def test_version_upgrade_rejects_non_upgrade_and_stable_branch(self):
+        args = dict(version_upgrade=True, master_sha='c' * 40,
+                    master_makefile='PKG_VERSION:=0.84.0\nPKG_RELEASE:=1\n',
+                    candidate_makefile='PKG_VERSION:=0.84.0\nPKG_RELEASE:=1\n')
+        with self.assertRaisesRegex(ValueError, 'not newer'):
+            resolver.select(pr('master'), ['net/netbird/Makefile'], **args)
+        with self.assertRaisesRegex(ValueError, 'master'):
+            resolver.select(pr('openwrt-25.12'), ['net/netbird/Makefile'], **args)
+        args['candidate_makefile'] = 'PKG_VERSION:=0.84.0\nPKG_RELEASE:=2\n'
+        with self.assertRaisesRegex(ValueError, 'not newer'):
+            resolver.select(pr('master'), ['net/netbird/Makefile'], **args)
+
+    def test_version_upgrade_rejects_malformed_version_or_ref(self):
+        args = dict(version_upgrade=True, master_sha='invalid',
+                    master_makefile='PKG_VERSION:=0.82.0\nPKG_RELEASE:=1\n',
+                    candidate_makefile='PKG_VERSION:=0.84.0\nPKG_RELEASE:=1\n')
+        with self.assertRaises(ValueError):
+            resolver.select(pr('master'), ['net/netbird/Makefile'], **args)
 
     def test_rejects_wrong_target(self):
         with self.assertRaisesRegex(ValueError, 'unsupported PR base'):
@@ -63,6 +120,10 @@ class ResolvePRTests(unittest.TestCase):
     def test_rejects_invalid_sha_and_repo(self):
         with self.assertRaises(ValueError):
             resolver.select(pr('master', sha='short'), ['net/netbird/Makefile'])
+        wrong_base = pr('master')
+        wrong_base['base']['sha'] = 'short'
+        with self.assertRaises(ValueError):
+            resolver.select(wrong_base, ['net/netbird/Makefile'])
         wrong = pr('master')
         wrong['base']['repo']['full_name'] = 'someone/else'
         with self.assertRaises(ValueError):

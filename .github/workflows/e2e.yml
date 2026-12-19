@@ -8,6 +8,21 @@ name: NetBird E2E
         required: true
         default: '30895'
         type: string
+      conffile_upgrade:
+        description: Build the base package and verify certificate files survive upgrade
+        required: false
+        default: false
+        type: boolean
+      version_upgrade:
+        description: In-place upgrade from the selected packages master baseline to this PR head
+        required: false
+        default: false
+        type: boolean
+      before_packages_commit:
+        description: Optional full master commit SHA for the version-upgrade before-state (default is live master)
+        required: false
+        default: ''
+        type: string
 permissions:
   contents: read
 jobs:
@@ -17,8 +32,15 @@ jobs:
     outputs:
       pr_number: ${{ steps.pr.outputs.pr_number }}
       head_sha: ${{ steps.pr.outputs.head_sha }}
+      base_sha: ${{ steps.pr.outputs.base_sha }}
       base_branch: ${{ steps.pr.outputs.base_branch }}
       release: ${{ steps.pr.outputs.release }}
+      base_version: ${{ steps.pr.outputs.base_version }}
+      base_release: ${{ steps.pr.outputs.base_release }}
+      before_source: ${{ steps.pr.outputs.before_source }}
+      live_master_sha: ${{ steps.pr.outputs.live_master_sha }}
+      candidate_version: ${{ steps.pr.outputs.candidate_version }}
+      candidate_release: ${{ steps.pr.outputs.candidate_release }}
     steps:
       - uses: actions/checkout@v5
       - name: Resolve PR head and assert supported target branch
@@ -26,7 +48,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr_number }}
-        run: python3 resolve-pr.py "$PR_NUMBER" "$RUNNER_TEMP/selection.json"
+          VERSION_UPGRADE: ${{ inputs.version_upgrade }}
+          BEFORE_PACKAGES_COMMIT: ${{ inputs.before_packages_commit }}
+        run: |
+          if [[ '${{ inputs.version_upgrade && inputs.conffile_upgrade }}' == 'true' ]]; then
+            echo 'version_upgrade and conffile_upgrade are mutually exclusive' >&2
+            exit 2
+          fi
+          if [[ -n "$BEFORE_PACKAGES_COMMIT" && "$VERSION_UPGRADE" != true ]]; then
+            echo 'before_packages_commit requires version_upgrade' >&2
+            exit 2
+          fi
+          python3 resolve-pr.py "$PR_NUMBER" "$RUNNER_TEMP/selection.json"
       - uses: actions/upload-artifact@v6
         with:
           name: pr-selection
@@ -55,6 +88,15 @@ jobs:
         env:
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           PACKAGES_REF: ${{ needs.prepare.outputs.head_sha }}
+          BASE_PACKAGES_REF: ${{ inputs.conffile_upgrade && needs.prepare.outputs.base_sha || '' }}
+          VERSION_UPGRADE: ${{ inputs.version_upgrade }}
+          VERSION_BASE_REF: ${{ inputs.version_upgrade && needs.prepare.outputs.base_sha || '' }}
+          BASELINE_SOURCE: ${{ needs.prepare.outputs.before_source }}
+          LIVE_MASTER_REF: ${{ needs.prepare.outputs.live_master_sha }}
+          BASE_PACKAGE_VERSION: ${{ needs.prepare.outputs.base_version }}
+          BASE_PACKAGE_RELEASE: ${{ needs.prepare.outputs.base_release }}
+          CANDIDATE_PACKAGE_VERSION: ${{ needs.prepare.outputs.candidate_version }}
+          CANDIDATE_PACKAGE_RELEASE: ${{ needs.prepare.outputs.candidate_release }}
           OPENWRT_RELEASE: ${{ needs.prepare.outputs.release }}
         run: |
           set -euo pipefail
@@ -100,6 +142,20 @@ jobs:
             ${{ runner.temp }}/image/provenance.json
           if-no-files-found: error
           retention-days: 2
+      - uses: actions/upload-artifact@v6
+        if: inputs.conffile_upgrade
+        with:
+          name: conffile-upgrade-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image/upgrade-netbird.apk
+          if-no-files-found: error
+          retention-days: 2
+      - uses: actions/upload-artifact@v6
+        if: inputs.version_upgrade
+        with:
+          name: version-upgrade-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image/upgrade-netbird.apk
+          if-no-files-found: error
+          retention-days: 2
   e2e:
     name: ${{ matrix.arch }} P2P and forced relay
     needs: build-image
@@ -123,6 +179,16 @@ jobs:
         with:
           name: openwrt-guest-${{ matrix.arch }}
           path: ${{ runner.temp }}/image
+      - uses: actions/download-artifact@v7
+        if: inputs.conffile_upgrade
+        with:
+          name: conffile-upgrade-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image
+      - uses: actions/download-artifact@v7
+        if: inputs.version_upgrade
+        with:
+          name: version-upgrade-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image
       - name: Verify guest artifact and runtime tools
         run: |
           set -euo pipefail
@@ -135,7 +201,10 @@ jobs:
           if [[ '${{ matrix.arch }}' == x86_64 ]]; then test -c /dev/kvm; fi
       - name: Start fixture and reference peer, run TAP-only QEMU
         id: runtime
-        run: sudo RUNNER_TEMP="$RUNNER_TEMP" NETBIRD_TEST_VERSION="$NETBIRD_TEST_VERSION" E2E_RESULT_DIR="$RUNNER_TEMP" GITHUB_RUN_ID="$GITHUB_RUN_ID" ./run-e2e.sh '${{ matrix.arch }}' "$RUNNER_TEMP/image/guest-${{ matrix.arch }}.img.gz"
+        env:
+          CONFFILE_UPGRADE_APK: ${{ inputs.conffile_upgrade && format('{0}/image/upgrade-netbird.apk', runner.temp) || '' }}
+          VERSION_UPGRADE_APK: ${{ inputs.version_upgrade && format('{0}/image/upgrade-netbird.apk', runner.temp) || '' }}
+        run: sudo RUNNER_TEMP="$RUNNER_TEMP" NETBIRD_TEST_VERSION="$NETBIRD_TEST_VERSION" E2E_RESULT_DIR="$RUNNER_TEMP" GITHUB_RUN_ID="$GITHUB_RUN_ID" CONFFILE_UPGRADE_APK="$CONFFILE_UPGRADE_APK" VERSION_UPGRADE_APK="$VERSION_UPGRADE_APK" ./run-e2e.sh '${{ matrix.arch }}' "$RUNNER_TEMP/image/guest-${{ matrix.arch }}.img.gz"
       - name: Verify no disposable resources remain
         id: cleanup
         if: always()
