@@ -13,6 +13,21 @@ class Transport(str, Enum):
     Relayed = 'Relayed'
 
 
+class FetchClass(str, Enum):
+    EXECUTABLE_MISSING = 'executable-missing'
+    PYTHON_DEADLINE = 'python-deadline'
+    WGET_NONZERO = 'wget-nonzero'
+    DECODE_OR_OTHER = 'decode-or-other'
+    RUNNER_UNAVAILABLE = 'runner-unavailable'
+
+
+class FetchUnavailable(Exception):
+    """Only a fixed outcome crosses the external command boundary."""
+    def __init__(self, fetch_class: FetchClass):
+        self.fetch_class = fetch_class
+        super().__init__(fetch_class.value)
+
+
 class GuestRunner(Protocol):
     def status(self) -> bytes: ...
     def fetch(self, path: str) -> str: ...
@@ -54,10 +69,17 @@ def _observation(runner, peer_ip, expected_version, phase):
 
 
 def _fetch(runner, path):
+    fetch_class = None
+    payload = None
     try:
-        return runner.fetch(path)
+        payload = runner.fetch(path)
+    except FetchUnavailable as failure:
+        fetch_class = failure.fetch_class if type(failure.fetch_class) is FetchClass else FetchClass.RUNNER_UNAVAILABLE
     except Exception:
-        return None
+        fetch_class = FetchClass.RUNNER_UNAVAILABLE
+    if fetch_class is not None or payload is None:
+        return None, fetch_class or FetchClass.RUNNER_UNAVAILABLE
+    return payload, None
 
 
 def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
@@ -97,9 +119,11 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
                            'target-idle' if state == 'Idle' else
                            'target-missing' if state is None else 'target-mismatch'))
 
-    payload = _fetch(runner, path)
+    payload, fetch_class = _fetch(runner, path)
     if payload is None:
         print('E2E-PAYLOAD-DIAG: fetch-unavailable', file=sys.stderr, flush=True)
+        assert fetch_class is not None
+        print('E2E-PAYLOAD-FETCH-CLASS: ' + fetch_class.value, file=sys.stderr, flush=True)
         raise GuestFailure('payload-invalid')
     # No sleep or additional status between the payload and post observation.
     state = _observation(runner, peer_ip, expected_version, 'post')

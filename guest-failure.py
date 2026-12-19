@@ -132,6 +132,9 @@ CONTROL_SUBCATEGORIES = {'E2E-CONTROL-SUBCATEGORY: ' + subtype for subtype in (
     'daemon-state-not-connected', 'daemon-state-shape', 'link-not-connected', 'link-shape')}
 PAYLOAD_DIAGNOSTICS = {'E2E-PAYLOAD-DIAG: fetch-unavailable',
                        'E2E-PAYLOAD-DIAG: nonce-mismatch'}
+PAYLOAD_FETCH_CLASSES = {'E2E-PAYLOAD-FETCH-CLASS: ' + kind for kind in (
+    'executable-missing', 'python-deadline', 'wget-nonzero',
+    'decode-or-other', 'runner-unavailable')}
 
 
 PHASE_MARKERS = (
@@ -267,12 +270,27 @@ def main(path):
     if paired_json is not None and records[paired_json] == b'E2E-JSON-CATEGORY: control-field-or-state' and paired_control is None:
         paired_json = None
     payload_codes = {entry.encode('ascii') for entry in PAYLOAD_DIAGNOSTICS}
+    fetch_classes = {entry.encode('ascii') for entry in PAYLOAD_FETCH_CLASSES}
     paired_payload = (first_failure - 1 if first_failure is not None and first_failure > 0
                       and records[first_failure] == b'FAIL: payload-invalid'
-                      and records[first_failure - 1] in payload_codes
-                      and not any(record in payload_codes for record in records[:first_failure - 1])
+                      and records[first_failure - 1] == b'E2E-PAYLOAD-DIAG: nonce-mismatch'
+                      and not any(record in payload_codes or record in fetch_classes
+                                  for record in records[:first_failure - 1])
                       else None)
+    paired_fetch_class = (first_failure - 1 if first_failure is not None and first_failure >= 2
+                          and records[first_failure] == b'FAIL: payload-invalid'
+                          and records[first_failure - 2] == b'E2E-PAYLOAD-DIAG: fetch-unavailable'
+                          and records[first_failure - 1] in fetch_classes
+                          and not any(record.startswith((b'E2E-PAYLOAD-DIAG:',
+                                                         b'E2E-PAYLOAD-FETCH-CLASS:'))
+                                      for record in records[:first_failure - 2]) else None)
     for index, record in enumerate(records):
+        if paired_fetch_class is not None and index == paired_fetch_class - 1:
+            safe.append(record.decode('ascii'))
+            continue
+        if index == paired_fetch_class:
+            safe.append(record.decode('ascii'))
+            continue
         if index == paired_payload:
             safe.append(record.decode('ascii'))
             continue

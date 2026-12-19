@@ -2,11 +2,14 @@
 import contextlib
 import io
 import json
+import subprocess
 import unittest
 from typing import cast
 from urllib.parse import urlsplit
+from unittest.mock import patch
 
 from guest_checks import GuestFailure
+from guest_e2e import SystemRunner
 from guest_proof import Transport, prove_nonce
 
 SECRET = 'SYNTHETIC_SECRET_DO_NOT_LOG'
@@ -48,6 +51,26 @@ class Runner:
 
 
 class ProofTests(unittest.TestCase):
+    def test_system_runner_class_reaches_proof_without_secret_or_post_status(self):
+        runner = SystemRunner(type('Config', (), {'peer_ip': PEER, 'port': 18080})())
+        observations = []
+        def pre_status():
+            observations.append('status')
+            return json.dumps(status()).encode()
+        runner.status = pre_status
+        output = io.StringIO()
+        with patch('guest_e2e.subprocess.run', side_effect=subprocess.CalledProcessError(
+                124, 'timeout ' + SECRET, output=SECRET, stderr=SECRET)), \
+                contextlib.redirect_stderr(output), self.assertRaises(GuestFailure) as caught:
+            self.prove(runner)
+        self.assertEqual(observations, ['status'])
+        self.assertEqual(output.getvalue(), 'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+                         'E2E-PAYLOAD-FETCH-CLASS: wget-nonzero\n')
+        self.assertEqual(caught.exception.code, 'payload-invalid')
+        self.assertIsNone(caught.exception.__context__)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertNotIn(SECRET, repr(caught.exception) + output.getvalue())
+
     def prove(self, runner, transport=Transport.P2P, **kwargs):
         prove_nonce(runner, peer_ip=PEER, path=PATH, expected=NONCE,
                     expected_version='0.82.0', transport=transport, **kwargs)
@@ -187,7 +210,8 @@ class ProofTests(unittest.TestCase):
             for kind in (Transport.P2P, Transport.Relayed):
                 runner = Unavailable([status(kind.value)])
                 self.assertEqual(self.fails(runner, code='payload-invalid', transport=kind),
-                                 'E2E-PAYLOAD-DIAG: fetch-unavailable\n')
+                                 'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+                                 'E2E-PAYLOAD-FETCH-CLASS: runner-unavailable\n')
                 self.assertEqual(runner.events, ['status', ('fetch', PATH)])
 
     def test_payload_diagnostic_only_after_valid_post_transport(self):

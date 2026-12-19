@@ -137,6 +137,15 @@ def _control_subcategories():
     spec.loader.exec_module(module)
     return {entry.encode('ascii') for entry in module.CONTROL_SUBCATEGORIES}
 
+def _payload_fetch_classes():
+    return {b'E2E-PAYLOAD-FETCH-CLASS: ' + value for value in (
+        b'executable-missing', b'python-deadline', b'wget-nonzero',
+        b'decode-or-other', b'runner-unavailable')}
+
+def _prior_payload_marker(record):
+    return record.startswith((b'E2E-PAYLOAD-DIAG:', b'E2E-PAYLOAD-FETCH-CLASS:'))
+
+
 class SerialEvidence:
     def __init__(self, path: Path):
         self.path = path
@@ -238,11 +247,32 @@ class SerialEvidence:
         records = self.records(strict=False) if records is None else records
         allowed = {b'E2E-PAYLOAD-DIAG: fetch-unavailable',
                    b'E2E-PAYLOAD-DIAG: nonce-mismatch'}
+        fetch_classes = _payload_fetch_classes()
         for index, record in enumerate(records):
             if record.startswith(b'FAIL: '):
                 if (record == b'FAIL: payload-invalid' and index > 0
-                        and records[index - 1] in allowed
-                        and not any(previous in allowed for previous in records[:index - 1])):
+                        and records[index - 1] == b'E2E-PAYLOAD-DIAG: nonce-mismatch'
+                        and not any(previous in allowed or previous in fetch_classes
+                                    for previous in records[:index - 1])):
+                    return records[index - 1].decode('ascii')
+                if (record == b'FAIL: payload-invalid' and index >= 2
+                        and records[index - 2] == b'E2E-PAYLOAD-DIAG: fetch-unavailable'
+                        and records[index - 1] in fetch_classes
+                        and not any(_prior_payload_marker(previous)
+                                    for previous in records[:index - 2])):
+                    return records[index - 2].decode('ascii')
+                break
+        return None
+
+    def payload_fetch_class_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
+        records = self.records(strict=False) if records is None else records
+        for index, record in enumerate(records):
+            if record.startswith(b'FAIL: '):
+                if (record == b'FAIL: payload-invalid' and index >= 2
+                        and records[index - 2] == b'E2E-PAYLOAD-DIAG: fetch-unavailable'
+                        and records[index - 1] in _payload_fetch_classes()
+                        and not any(_prior_payload_marker(previous)
+                                    for previous in records[:index - 2])):
                     return records[index - 1].decode('ascii')
                 break
         return None
@@ -440,6 +470,9 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
                     payload_diagnostic = evidence.payload_diagnostic_record(records)
                     if payload_diagnostic is not None:
                         print(payload_diagnostic, file=sys.stderr)
+                        fetch_class = evidence.payload_fetch_class_record(records)
+                        if fetch_class is not None:
+                            print(fetch_class, file=sys.stderr)
                     if reason == 'baseline':
                         stage = evidence.baseline_payload_stage(records)
                         if stage is not None:

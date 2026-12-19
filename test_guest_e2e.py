@@ -12,6 +12,30 @@ from pathlib import Path
 from guest_checks import GuestFailure
 from guest_e2e import GuestConfig, SystemRunner, _versions, _final_version, _ip, run_version_upgrade_guest, main
 
+class FetchClassTests(unittest.TestCase):
+    def test_subprocess_failure_classes_have_no_original_exception_chain(self):
+        secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+        failures = ((FileNotFoundError(secret), 'executable-missing'),
+                    (subprocess.TimeoutExpired('timeout ' + secret, 10), 'python-deadline'),
+                    (subprocess.CalledProcessError(124, 'timeout ' + secret, output=secret), 'wget-nonzero'),
+                    (UnicodeError(secret), 'decode-or-other'),
+                    (OSError(secret), 'decode-or-other'))
+        for failure, expected in failures:
+            with self.subTest(expected=expected), patch('guest_e2e.subprocess.run', side_effect=failure):
+                runner = SystemRunner(type('Config', (), {'peer_ip': '100.64.0.2', 'port': 8080})())
+                with self.assertRaises(Exception) as caught:
+                    runner.fetch('/p2p-nonce')
+                error = caught.exception
+                self.assertEqual(error.fetch_class.value, expected)
+                self.assertIsNone(error.__context__)
+                self.assertIsNone(error.__cause__)
+                self.assertNotIn(secret, repr(error) + repr(error.__dict__))
+
+    def test_successful_empty_fetch_is_still_empty_string(self):
+        with patch('guest_e2e.subprocess.run', return_value=type('Result', (), {'stdout': '  '})()):
+            runner = SystemRunner(type('Config', (), {'peer_ip': '100.64.0.2', 'port': 8080})())
+            self.assertEqual(runner.fetch('/p2p-nonce'), '')
+
 STATUS = ('Management: Connected\nSignal: Connected\nPeers detail:\n  peer.example:\n'
           '    NetBird IP: 100.64.0.2\n    Status: Connected\n    Connection type: {kind}\n'
           'Daemon version: {version}\nCLI version: {version}\nNetBird IP: 100.64.0.1\n')

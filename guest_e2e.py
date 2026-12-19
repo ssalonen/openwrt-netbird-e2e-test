@@ -11,7 +11,7 @@ from typing import NoReturn
 
 from guest_checks import GuestFailure, StateSnapshot, installed_package
 from guest_status_json import StatusSchemaFailure, decode_status_json, decode_readiness_json
-from guest_proof import Transport, prove_nonce
+from guest_proof import FetchClass, FetchUnavailable, Transport, prove_nonce
 
 _VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+')
 _IP = re.compile(r'100\.[0-9]+\.[0-9]+\.[0-9]+')
@@ -114,14 +114,22 @@ class SystemRunner:
             raise GuestFailure('status-transport-invalid')
         return bytes(data)
     def fetch(self, path):
+        failure_class = None
         try:
             result = subprocess.run(('timeout', '8', 'wget', '-T', '5', '-qO-',
                 f'http://{self.config.peer_ip}:{self.config.port}{path}'),
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=10,
                 encoding='utf-8')
             return result.stdout.strip()
+        except FileNotFoundError:
+            failure_class = FetchClass.EXECUTABLE_MISSING
+        except subprocess.TimeoutExpired:
+            failure_class = FetchClass.PYTHON_DEADLINE
+        except subprocess.CalledProcessError:
+            failure_class = FetchClass.WGET_NONZERO
         except (OSError, UnicodeError, subprocess.SubprocessError):
-            raise GuestFailure('payload-invalid') from None
+            failure_class = FetchClass.DECODE_OR_OTHER
+        raise FetchUnavailable(failure_class)
     def sleep(self, seconds): time.sleep(seconds)
     def checksum(self, path):
         try:

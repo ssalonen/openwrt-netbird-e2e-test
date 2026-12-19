@@ -23,6 +23,28 @@ MARKERS = (
 
 
 class FailureFilterTests(unittest.TestCase):
+    def test_fetch_class_only_in_unique_first_failure_chain(self):
+        parent = b'E2E-PAYLOAD-DIAG: fetch-unavailable'
+        label = b'E2E-PAYLOAD-FETCH-CLASS: wget-nonzero'
+        fail = b'FAIL: payload-invalid'
+        valid = b'\n'.join((parent, label, fail)) + b'\n'
+        invalid = (valid[:-1], valid.replace(b'\n', b'\r\r\n'),
+                   valid.replace(label, label + SECRET), valid.replace(parent, parent + SECRET),
+                   valid.replace(label + b'\n', label + b'\nnoise\n'),
+                   parent + b'\n' + valid, label + b'\n' + valid,
+                   (label + SECRET + b'\n') + valid,
+                   (parent + SECRET + b'\n') + valid,
+                   b'FAIL: package-invalid\n' + valid,
+                   valid.replace(fail, b'FAIL: status-transport-invalid'),
+                   valid.replace(label, b'E2E-PAYLOAD-FETCH-CLASS: made-up'))
+        for data, accepted in ((valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                               *((data, False) for data in invalid)):
+            with self.subTest(data=data[:100]):
+                lines = self.run_filter(data)
+                self.assertEqual(parent.decode() in lines, accepted)
+                self.assertEqual(label.decode() in lines, accepted)
+                self.assertNotIn(SECRET.decode(), '\n'.join(lines))
+
     def test_payload_diagnostic_only_with_first_adjacent_exact_payload_failure(self):
         for reason in (b'fetch-unavailable', b'nonce-mismatch'):
             diag = b'E2E-PAYLOAD-DIAG: ' + reason
@@ -41,7 +63,7 @@ class FailureFilterTests(unittest.TestCase):
             ):
                 with self.subTest(data=data):
                     lines = self.run_filter(b'private=' + SECRET + b'\n' + data)
-                    self.assertEqual(diag.decode() in lines, accepted)
+                    self.assertEqual(diag.decode() in lines, accepted and reason == b'nonce-mismatch')
 
     def test_stage_and_payload_diagnostic_are_independent_excerpt_records(self):
         lines = self.run_filter(b'UPGRADE-STAGE: baseline-p2p\n'
