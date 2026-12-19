@@ -48,10 +48,13 @@ string (possibly empty during Connecting), and the full renderer builds
 `sshServer.sessions` as an actual list even without an SSH server
 (`status.go:290–295`). In v0.84 the reduced `client/cmd/status.go:103–128`
 overview leaves `sessions:null`, so the array excludes that reduced response.
-In v0.82 a nil full-status response passed through the converter can also
-produce an empty sessions array: this witness is not universal. Such an
-empty-IP Connecting observation remains **not ready** and cannot pass a
-version checkpoint or nonce proof. Only initial `decode_readiness_json`
+In v0.82 `mapSSHServer(nil)` itself builds an empty sessions array, but
+that does **not** establish a nil-full-status CLI response: the converter
+first dereferences `managementState.Error` (`status.go:172–188`) and cannot
+render that nil input. The array excludes v0.84's known reduced overview,
+not every conceivable incomplete response. An empty-IP Connecting
+observation remains **not ready** and cannot pass a version checkpoint or
+nonce proof. Only initial `decode_readiness_json`
 accepts exact Connecting as a fully projected not-ready observation, with
 all peers, versions, link booleans and bounded envelope checked before
 returning. Empty IP additionally requires `sshServer` dict,
