@@ -22,6 +22,72 @@ PREFIX = (b'E2E-BASELINE-VERSION: 0.82.0\nE2E-BASELINE-IP: 100.4.5.6\n'
 FINAL = (b'UPGRADE-SERVER-P2P-PASS\nUPGRADE-SERVER-RELAY-PASS\n'
          b'E2E-GUEST-VERSION: 0.84.0\nVERSION-UPGRADE-PASS\nRELAY-OVERLAY-PASS\n')
 
+def test_baseline_payload_last_observed_stage_is_fixed_and_not_proof():
+    secret = b'SYNTHETIC_SECRET_DO_NOT_LOG'
+    fail = b'FAIL: payload-invalid\n'
+    stages = (b'baseline-package', b'baseline-service', b'baseline-enrollment',
+              b'baseline-state', b'baseline-p2p')
+    cases = [(b'', 'none-observed')]
+    for stage in stages:
+        cases.append((b'UPGRADE-STAGE: ' + stage + b'\n', stage.decode()))
+    cases += [
+        (b'UPGRADE-STAGE: baseline-package\nUPGRADE-STAGE: baseline-enrollment\n'
+         b'UPGRADE-STAGE: baseline-state\nUPGRADE-STAGE: baseline-p2p\n', 'baseline-p2p'),
+        (b'UPGRADE-STAGE: baseline-state\r\n', 'baseline-state'),
+        (b'UPGRADE-STAGE: baseline-state\nUPGRADE-STAGE: baseline-state\n', 'none-observed'),
+        (b'UPGRADE-STAGE: baseline-package\nUPGRADE-STAGE: baseline-state' + secret + b'\n', 'none-observed'),
+        (b'UPGRADE-STAGE: baseline-package\nUPGRADE-STAGE: baseline-state\r\r\n', 'none-observed'),
+        (b'UPGRADE-STAGE: baseline-package\nUPGRADE-STAGE: baseline-state\rX\n', 'none-observed'),
+        (b'UPGRADE-STAGE: baseline-package\nUPGRADE-BASELINE-READY\n', 'none-observed'),
+        (b'UPGRADE-STAGE: baseline-package\nFAIL: package-invalid\n'
+         b'UPGRADE-STAGE: baseline-state\n', None),
+        (b'UPGRADE-STAGE: baseline-package\nFAIL: unknown\n'
+         b'UPGRADE-STAGE: baseline-state\n', 'no-diagnostic'),
+        (b'UPGRADE-STAGE: baseline-state\nFAIL: payload-invalid\n'
+         b'UPGRADE-STAGE: baseline-p2p\n', 'baseline-state'),
+    ]
+    for prior, expected in cases:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'serial'
+            path.write_bytes(b'password=' + secret + b'\n' + prior + fail)
+            output = StringIO()
+            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError) as error:
+                await_baseline(SerialEvidence(path), BASE, collector=lambda: 1, attempts=1)
+            if expected is None:
+                assert output.getvalue() == 'FAIL: package-invalid\n'
+            elif expected == 'no-diagnostic':
+                assert output.getvalue() == 'FAIL: payload-invalid\n'
+            else:
+                assert output.getvalue() == ('E2E-PAYLOAD-LAST-STAGE: ' + expected +
+                                             '\nFAIL: payload-invalid\n')
+            assert error.exception.reason == 'baseline_guest_failure'
+            assert secret.decode() not in output.getvalue() + repr(error.exception)
+
+def test_unterminated_payload_failure_never_creates_stage_diagnostic():
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'serial'
+        path.write_bytes(b'UPGRADE-STAGE: baseline-state\nFAIL: payload-invalid')
+        output = StringIO()
+        with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError) as error:
+            await_baseline(SerialEvidence(path), BASE, collector=lambda: 1, attempts=1)
+        assert output.getvalue() == ''
+        assert error.exception.reason == 'baseline_collector_exit'
+
+def test_payload_stage_not_emitted_for_other_failure_or_host_phase():
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'serial'
+        for gate, prior, failure, expected in (
+            (await_baseline, b'UPGRADE-STAGE: baseline-state\n', b'FAIL: package-invalid\n', 'FAIL: package-invalid\n'),
+            (await_client_prefix, PREFIX + b'UPGRADE-STAGE: baseline-state\n', b'FAIL: payload-invalid\n', 'FAIL: payload-invalid\n'),
+            (await_final, PREFIX + b'UPGRADE-STAGE: baseline-p2p\n', b'FAIL: payload-invalid\n', 'FAIL: payload-invalid\n'),
+        ):
+            path.write_bytes(prior + failure)
+            output = StringIO()
+            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                gate(SerialEvidence(path), BASE, *(() if gate is await_baseline else (NEW,)),
+                     collector=lambda: 1, attempts=1, pause=lambda _: None)
+            assert output.getvalue() == expected
+
 def test_version_diagnostic_at_first_failure_only_never_weakens_phase_proof():
     secret = b'SYNTHETIC_SECRET_DO_NOT_LOG'
     for reason in (b'read-failed', b'schema-rejected', b'version-mismatch'):

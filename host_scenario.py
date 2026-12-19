@@ -41,6 +41,17 @@ def _guest_failures():
     spec.loader.exec_module(module)
     return {entry.encode('ascii') for entry in module.FAILURES}
 
+@lru_cache(maxsize=1)
+def _baseline_stages():
+    # Share the fixed guest allowlist; do not infer a phase or guest cause.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('guest_failure', ROOT / 'guest-failure.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {entry.encode('ascii'): entry.removeprefix('UPGRADE-STAGE: ')
+            for entry in module.STAGES if entry.startswith('UPGRADE-STAGE: baseline-')}
+
 
 @lru_cache(maxsize=1)
 def _transport_diagnostics():
@@ -179,6 +190,25 @@ class SerialEvidence:
         """Return only a complete, exact, allowlisted guest FAIL record."""
         return next((record.decode('ascii') for record in self.records(strict=False)
                      if record in _guest_failures()), None)
+
+    def baseline_payload_stage(self, records: tuple[bytes, ...]) -> str | None:
+        """Last safe baseline observation before the first exact payload failure."""
+        first = next((index for index, record in enumerate(records)
+                      if record.startswith(b'FAIL: ')), None)
+        if first is None or records[first] != b'FAIL: payload-invalid':
+            return None
+        stages = _baseline_stages()
+        observed = None
+        seen = set()
+        for record in records[:first]:
+            if record == b'UPGRADE-BASELINE-READY':
+                return 'none-observed'  # The baseline wait has ended; earlier stages are stale.
+            if record.startswith(b'UPGRADE-STAGE:'):
+                if record not in stages or record in seen:
+                    return 'none-observed'
+                seen.add(record)
+                observed = stages[record]
+        return observed or 'none-observed'
 
     def version_diagnostic_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
         """Only a closed diagnostic immediately before the first exact version FAIL."""
@@ -360,6 +390,10 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
                 ssh_line_class = evidence.ssh_line_class_record(records)
                 if ssh_line_class is not None and fixed == 'FAIL: status-transport-invalid':
                     print(ssh_line_class, file=sys.stderr)
+                if reason == 'baseline' and fixed == 'FAIL: payload-invalid':
+                    stage = evidence.baseline_payload_stage(records)
+                    if stage is not None:
+                        print('E2E-PAYLOAD-LAST-STAGE: ' + stage, file=sys.stderr)
                 print(fixed, file=sys.stderr)
                 raise HostGateError(reason + '_guest_failure')
             raise HostGateError(reason + ('_collector_exit' if status is not None else '_phase_invalid'))
