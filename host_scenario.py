@@ -127,6 +127,16 @@ def _json_categories():
     spec.loader.exec_module(module)
     return {entry.encode('ascii') for entry in module.JSON_CATEGORIES}
 
+
+@lru_cache(maxsize=1)
+def _control_subcategories():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('guest_failure', ROOT / 'guest-failure.py')
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return {entry.encode('ascii') for entry in module.CONTROL_SUBCATEGORIES}
+
 class SerialEvidence:
     def __init__(self, path: Path):
         self.path = path
@@ -233,7 +243,26 @@ class SerialEvidence:
                         and records[index - 2] in _json_categories()
                         and not any(previous in _json_categories() or previous in _version_diagnostics()
                                     for previous in records[:index - 2])):
+                    if (records[index - 2] == b'E2E-JSON-CATEGORY: control-field-or-state'
+                            and self.control_subcategory_record(records) is None):
+                        return None
                     return records[index - 2].decode('ascii')
+                break
+        return None
+
+    def control_subcategory_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
+        """Only source-owned subtype in the first adjacent control rejection chain."""
+        records = self.records(strict=False) if records is None else records
+        for index, record in enumerate(records):
+            if record.startswith(b'FAIL: '):
+                if (record == b'FAIL: status-versions-invalid' and index >= 3
+                        and records[index - 1] == b'E2E-VERSION-DIAG: schema-rejected'
+                        and records[index - 2] == b'E2E-JSON-CATEGORY: control-field-or-state'
+                        and records[index - 3] in _control_subcategories()
+                        and not any(previous in _control_subcategories() or
+                                    previous in _json_categories() or previous in _version_diagnostics()
+                                    for previous in records[:index - 3])):
+                    return records[index - 3].decode('ascii')
                 break
         return None
 
@@ -368,6 +397,9 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
             if fixed is not None:
                 version_diagnostic = evidence.version_diagnostic_record(records)
                 if version_diagnostic is not None and fixed == 'FAIL: status-versions-invalid':
+                    control_subcategory = evidence.control_subcategory_record(records)
+                    if control_subcategory is not None:
+                        print(control_subcategory, file=sys.stderr)
                     json_category = evidence.json_category_record(records)
                     if json_category is not None:
                         print(json_category, file=sys.stderr)

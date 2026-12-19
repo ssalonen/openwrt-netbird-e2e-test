@@ -27,17 +27,28 @@ class JSONRejection(Enum):
     CONTROL_FIELD_OR_STATE = 'control-field-or-state'
     PEER_FIELD_OR_STATE = 'peer-field-or-state'
 
+class ControlSubcategory(Enum):
+    DAEMON_STATE_NOT_CONNECTED = 'daemon-state-not-connected'
+    DAEMON_STATE_SHAPE = 'daemon-state-shape'
+    LINK_NOT_CONNECTED = 'link-not-connected'
+    LINK_SHAPE = 'link-shape'
+
 class StatusSchemaFailure(GuestFailure):
     """Fixed code and source-owned location only; no status or exception context."""
-    def __init__(self, location: JSONRejection):
-        if not isinstance(location, JSONRejection):
+    def __init__(self, location: JSONRejection, control_subcategory: ControlSubcategory | None = None):
+        if (not isinstance(location, JSONRejection)
+                or control_subcategory is not None and
+                (location is not JSONRejection.CONTROL_FIELD_OR_STATE
+                 or not isinstance(control_subcategory, ControlSubcategory))):
             raise ValueError('invalid-json-rejection')
         super().__init__('status-transport-invalid')
         self.json_rejection = location
+        self.control_subcategory = control_subcategory
 
 class _LocationError(Exception):
-    def __init__(self, location: JSONRejection):
+    def __init__(self, location: JSONRejection, control_subcategory: ControlSubcategory | None = None):
         self.location = location
+        self.control_subcategory = control_subcategory
 
 
 @dataclass(frozen=True)
@@ -173,10 +184,12 @@ def _project(root):
         raise _LocationError(JSONRejection.VERSION_FIELD) from None
     try:
         state = _field(root, 'daemonStatus', str)
-        if state != 'Connected':
-            raise ValueError()
     except ValueError:
-        raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE) from None
+        raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE,
+                             ControlSubcategory.DAEMON_STATE_SHAPE) from None
+    if state != 'Connected':
+        raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE,
+                             ControlSubcategory.DAEMON_STATE_NOT_CONNECTED)
     try:
         own_ip = _ipv4(_field(root, 'netbirdIp', str), cidr=True)
     except ValueError:
@@ -184,10 +197,12 @@ def _project(root):
     try:
         management = _field(_field(root, 'management', dict), 'connected', bool)
         signal = _field(_field(root, 'signal', dict), 'connected', bool)
-        if not management or not signal:
-            raise ValueError()
     except ValueError:
-        raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE) from None
+        raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE,
+                             ControlSubcategory.LINK_SHAPE) from None
+    if not management or not signal:
+        raise _LocationError(JSONRejection.CONTROL_FIELD_OR_STATE,
+                             ControlSubcategory.LINK_NOT_CONNECTED)
     try:
         return _project_peers(root, cli, daemon, state, own_ip, management, signal)
     except ValueError:
@@ -228,6 +243,7 @@ def decode_status_json(raw: bytes) -> StatusEvidence:
     """Accept one UTF-8 JSON object; reject ambiguous or reduced status."""
     result = None
     location = JSONRejection.ENVELOPE_OR_BOUNDS
+    control_subcategory = None
     try:
         if type(raw) is not bytes or not 0 < len(raw) <= _MAX_BYTES:
             raise ValueError()
@@ -237,10 +253,11 @@ def decode_status_json(raw: bytes) -> StatusEvidence:
         result = _project(document)
     except _LocationError as error:
         location = error.location
+        control_subcategory = error.control_subcategory
     except (ValueError, UnicodeError, TypeError, RecursionError, OverflowError):
         pass  # JSONDecodeError.doc can contain the complete private status.
     if result is None:
-        raise StatusSchemaFailure(location)
+        raise StatusSchemaFailure(location, control_subcategory)
     return result
 
 

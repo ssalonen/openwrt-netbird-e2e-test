@@ -8,7 +8,8 @@ import json
 import unittest
 
 from guest_checks import GuestFailure
-from guest_status_json import JSONRejection, StatusSchemaFailure, decode_status_json, peer_state
+from guest_status_json import (ControlSubcategory, JSONRejection, StatusSchemaFailure,
+                               decode_status_json, peer_state)
 
 
 def test_source_category_allowlist_matches_host_excerpt():
@@ -22,6 +23,10 @@ def test_source_category_allowlist_matches_host_excerpt():
     expected = {'E2E-JSON-CATEGORY: ' + item.value for item in JSONRejection}
     assert module.JSON_CATEGORIES == expected
     assert _json_categories() == {item.encode('ascii') for item in expected}
+    subtypes = {'E2E-CONTROL-SUBCATEGORY: ' + item.value for item in ControlSubcategory}
+    from host_scenario import _control_subcategories
+    assert module.CONTROL_SUBCATEGORIES == subtypes
+    assert _control_subcategories() == {item.encode('ascii') for item in subtypes}
 
 
 def peer(ip='100.90.0.2', state='Connected', transport='P2P', key='PeerKey', fqdn='peer.example.com'):
@@ -58,6 +63,42 @@ def encode(value):
 
 
 class JSONStatusEvidenceTests(unittest.TestCase):
+    def test_control_subcategories_preserve_rejection_without_private_values(self):
+        secret = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+        cases = []
+        for value in ('Connecting', secret, 7, None):
+            data = overview(); data['daemonStatus'] = value; data['private'] = secret
+            cases.append((data, ControlSubcategory.DAEMON_STATE_SHAPE if type(value) is not str
+                          else ControlSubcategory.DAEMON_STATE_NOT_CONNECTED))
+        for link in ('management', 'signal'):
+            for value, subtype in ((False, ControlSubcategory.LINK_NOT_CONNECTED),
+                                   (secret, ControlSubcategory.LINK_SHAPE),
+                                   (None, ControlSubcategory.LINK_SHAPE)):
+                data = overview(); data[link]['connected'] = value; data['private'] = secret
+                cases.append((data, subtype))
+            for value in (None, secret, [], {'connected': 1}):
+                data = overview(); data[link] = value; data['private'] = secret
+                cases.append((data, ControlSubcategory.LINK_SHAPE))
+        for data, subtype in cases:
+            with self.subTest(subtype=subtype, field=data.get('daemonStatus')):
+                with self.assertRaises(StatusSchemaFailure) as caught:
+                    decode_status_json(encode(data))
+                error = caught.exception
+                self.assertIs(error.json_rejection, JSONRejection.CONTROL_FIELD_OR_STATE)
+                self.assertIs(error.control_subcategory, subtype)
+                self.assertEqual(str(error), 'status-transport-invalid')
+                self.assertIsNone(error.__context__)
+                self.assertNotIn(secret, repr(error) + repr(error.__dict__))
+
+    def test_envelope_duplicate_keys_and_bounds_have_no_control_subcategory(self):
+        for raw in (b'{"daemonStatus":"Connected","daemonStatus":"Connecting"}',
+                    b'{' + b'"private":"SYNTHETIC_SECRET_DO_NOT_LOG",' +
+                    b'"padding":"' + b'x' * (256 * 1024) + b'"}'):
+            with self.assertRaises(StatusSchemaFailure) as caught:
+                decode_status_json(raw)
+            self.assertIs(caught.exception.json_rejection, JSONRejection.ENVELOPE_OR_BOUNDS)
+            self.assertIsNone(caught.exception.control_subcategory)
+
     def test_closed_rejection_locations_preserve_fail_closed_projection(self):
         cases = []
         cases.append((b'{"private":"SYNTHETIC_SECRET_DO_NOT_LOG",', JSONRejection.ENVELOPE_OR_BOUNDS))

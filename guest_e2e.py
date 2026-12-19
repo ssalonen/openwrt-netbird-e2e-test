@@ -181,9 +181,11 @@ def _package(config, runner, version, release):
         raise GuestFailure('package-invalid')
 
 
-def _version_failure(reason, json_category=None) -> NoReturn:
+def _version_failure(reason, json_category=None, control_subcategory=None) -> NoReturn:
     # Only callers supply source-owned fixed literals and enum members.
     if reason == 'schema-rejected' and json_category is not None:
+        if json_category.value == 'control-field-or-state' and control_subcategory is not None:
+            print('E2E-CONTROL-SUBCATEGORY: ' + control_subcategory.value, flush=True)
         print('E2E-JSON-CATEGORY: ' + json_category.value, flush=True)
     print('E2E-VERSION-DIAG: ' + reason, flush=True)
     raise GuestFailure('status-versions-invalid')
@@ -192,6 +194,7 @@ def _version_failure(reason, json_category=None) -> NoReturn:
 def _version_observation(runner):
     """One read, then one decode; never attach private exception context."""
     json_category = None
+    control_subcategory = None
     try:
         raw = runner.status_json()
     except Exception:
@@ -201,13 +204,14 @@ def _version_observation(runner):
             status = decode_status_json(raw)
         except StatusSchemaFailure as error:
             json_category = error.json_rejection
+            control_subcategory = error.control_subcategory
             failed = 'schema-rejected'
         except Exception:
             failed = 'schema-rejected'
         else:
             return status
     # Raising outside both handlers avoids retaining their exceptions in __context__.
-    _version_failure(failed, json_category)
+    _version_failure(failed, json_category, control_subcategory)
 
 
 def _versions(runner, expected):

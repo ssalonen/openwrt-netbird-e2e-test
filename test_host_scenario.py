@@ -122,7 +122,7 @@ def test_version_diagnostic_at_first_failure_only_never_weakens_phase_proof():
                     evidence.proof() if accepted else await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
 
 def test_json_category_requires_exact_adjacent_schema_chain():
-    category = b'E2E-JSON-CATEGORY: control-field-or-state'
+    category = b'E2E-JSON-CATEGORY: peer-field-or-state'
     diag = b'E2E-VERSION-DIAG: schema-rejected'
     fail = b'FAIL: status-versions-invalid'
     valid = b'\n'.join((category, diag, fail)) + b'\n'
@@ -147,6 +147,39 @@ def test_json_category_requires_exact_adjacent_schema_chain():
                 with unittest.TestCase().assertRaises(HostGateError):
                     await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
             assert (category.decode() in err.getvalue()) == accepted
+            assert secret.decode() not in err.getvalue()
+
+
+def test_control_subcategory_requires_exact_four_record_chain():
+    subtype = b'E2E-CONTROL-SUBCATEGORY: daemon-state-not-connected'
+    category = b'E2E-JSON-CATEGORY: control-field-or-state'
+    diag = b'E2E-VERSION-DIAG: schema-rejected'
+    fail = b'FAIL: status-versions-invalid'
+    valid = b'\n'.join((subtype, category, diag, fail)) + b'\n'
+    secret = b'SYNTHETIC_SECRET_DO_NOT_LOG'
+    invalid = (valid[:-1], valid.replace(subtype, subtype + b'\r\r'),
+               valid.replace(category, category + b'\r\r'),
+               valid.replace(diag, diag + b'\r\r'),
+               valid.replace(fail, fail + b'\r\r'),
+               valid.replace(subtype, subtype + secret),
+               valid.replace(category, b'E2E-JSON-CATEGORY: peer-field-or-state'),
+               valid.replace(diag, b'E2E-VERSION-DIAG: read-failed'),
+               subtype + b'\n' + valid,
+               subtype + b'\nnoise\n' + b'\n'.join((category, diag, fail)) + b'\n',
+               b'\n'.join((category, diag, fail)) + b'\n',
+               b'FAIL: package-invalid\n' + valid)
+    for data, accepted in ((valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                           *((item, False) for item in invalid)):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'serial'
+            path.write_bytes(b'private=' + secret + b'\n' + data)
+            evidence = SerialEvidence(path)
+            assert (evidence.control_subcategory_record() == subtype.decode()) == accepted
+            assert (evidence.json_category_record() == category.decode()) == accepted
+            err = StringIO()
+            with redirect_stderr(err), unittest.TestCase().assertRaises(HostGateError):
+                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+            assert (subtype.decode() in err.getvalue()) == accepted
             assert secret.decode() not in err.getvalue()
 
 

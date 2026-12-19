@@ -404,6 +404,7 @@ class StatusProjectionTests(unittest.TestCase):
                 read.assert_called_once_with()
                 self.assertIsNone(caught.exception.__context__)
                 self.assertEqual(output.getvalue(),
+                                 'E2E-CONTROL-SUBCATEGORY: link-not-connected\n'
                                  'E2E-JSON-CATEGORY: control-field-or-state\n'
                                  'E2E-VERSION-DIAG: schema-rejected\n')
 

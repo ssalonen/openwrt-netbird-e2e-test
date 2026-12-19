@@ -128,6 +128,8 @@ VERSION_DIAGNOSTICS = {'E2E-VERSION-DIAG: ' + reason for reason in
 JSON_CATEGORIES = {'E2E-JSON-CATEGORY: ' + category for category in (
     'envelope-or-bounds', 'version-field', 'root-ip',
     'control-field-or-state', 'peer-field-or-state')}
+CONTROL_SUBCATEGORIES = {'E2E-CONTROL-SUBCATEGORY: ' + subtype for subtype in (
+    'daemon-state-not-connected', 'daemon-state-shape', 'link-not-connected', 'link-shape')}
 
 
 PHASE_MARKERS = (
@@ -253,7 +255,19 @@ def main(path):
                    and records[first_failure - 2] in {entry.encode('ascii') for entry in JSON_CATEGORIES}
                    and not any(record in {entry.encode('ascii') for entry in JSON_CATEGORIES | VERSION_DIAGNOSTICS}
                                for record in records[:first_failure - 2]) else None)
+    subtypes = {entry.encode('ascii') for entry in CONTROL_SUBCATEGORIES}
+    paired_control = (first_failure - 3 if paired_json is not None and first_failure is not None
+                      and first_failure >= 3
+                      and records[paired_json] == b'E2E-JSON-CATEGORY: control-field-or-state'
+                      and records[first_failure - 3] in subtypes
+                      and not any(record in subtypes for record in records[:first_failure - 3])
+                      else None)
+    if paired_json is not None and records[paired_json] == b'E2E-JSON-CATEGORY: control-field-or-state' and paired_control is None:
+        paired_json = None
     for index, record in enumerate(records):
+        if index == paired_control:
+            safe.append(record.decode('ascii'))
+            continue
         if index == paired_json:
             safe.append(record.decode('ascii'))
             continue

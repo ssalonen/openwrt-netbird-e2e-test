@@ -23,6 +23,28 @@ MARKERS = (
 
 
 class FailureFilterTests(unittest.TestCase):
+    def test_control_subcategory_only_in_first_exact_four_record_chain(self):
+        subtype = b'E2E-CONTROL-SUBCATEGORY: link-shape'
+        category = b'E2E-JSON-CATEGORY: control-field-or-state'
+        diag = b'E2E-VERSION-DIAG: schema-rejected'
+        fail = b'FAIL: status-versions-invalid'
+        valid = b'\n'.join((subtype, category, diag, fail)) + b'\n'
+        invalid = (valid[:-1], valid.replace(subtype, subtype + b'\r\r'),
+                   valid.replace(category, category + b'\r\r'),
+                   valid.replace(diag, diag + b'\r\r'),
+                   valid.replace(fail, fail + b'\r\r'),
+                   valid.replace(subtype, subtype + SECRET),
+                   valid.replace(category, b'E2E-JSON-CATEGORY: peer-field-or-state'),
+                   valid.replace(diag, b'E2E-VERSION-DIAG: read-failed'),
+                   subtype + b'\n' + valid,
+                   b'\n'.join((category, diag, fail)) + b'\n',
+                   b'FAIL: package-invalid\n' + valid)
+        for data, accepted in ((valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                               *((item, False) for item in invalid)):
+            with self.subTest(data=data[:60]):
+                self.assertEqual(subtype.decode() in self.run_filter(data), accepted)
+                self.assertEqual(category.decode() in self.run_filter(data), accepted)
+
     def test_json_category_only_in_exact_first_schema_chain(self):
         category = b'E2E-JSON-CATEGORY: peer-field-or-state'
         diag = b'E2E-VERSION-DIAG: schema-rejected'
