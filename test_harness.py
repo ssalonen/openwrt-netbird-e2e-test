@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Active Python host compatibility and serial verdict contracts."""
+import gzip
+import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -19,6 +22,68 @@ def test_launcher_executes_python_cli_without_a_shell_harness():
         assert result.returncode == 2
         assert 'usage: run_e2e.py ARCH IMAGE' in result.stderr
         assert 'harness.sh run' not in result.stderr
+
+
+def test_legacy_payload_fixture_exposes_only_nonces_without_running_docker():
+    # Execute the real fixture-writing block, stopping before namespace/network setup.
+    source = (ROOT / 'harness.sh').read_text()
+    start = source.index('    umask 077\n')
+    end = source.index('    ip netns add "$ns"\n', start)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        state = root / 'state'
+        image = root / 'image.gz'
+        image.write_bytes(gzip.compress(b'image'))
+        for module in ('guest_e2e.py', 'guest_checks.py', 'guest_proof.py', 'guest_status_json.py'):
+            shutil.copyfile(ROOT / module, root / module)
+        script = root / 'fixture.sh'
+        script.write_text('''#!/usr/bin/env bash
+set -euo pipefail
+state="$STATE"
+payload="nbpayload-fixture"
+PEER_CONTAINER=nbref-fixture
+PEER_PAYLOAD_PORT=18080
+NB_SETUP_KEY=SYNTHETIC-PRIVATE-KEY
+NB_MANAGEMENT_URL=http://fixture.example
+PEER_OVERLAY_IP=100.64.0.2
+p2p_nonce=nonce-p2p
+relay_nonce=nonce-relay
+upgrade_p2p_nonce=nonce-upgrade-p2p
+upgrade_relay_nonce=nonce-upgrade-relay
+server_p2p_nonce=nonce-server-p2p
+server_relay_nonce=nonce-server-relay
+warmup_nonce=nonce-warmup
+docker() { printf '%s\\n' "$@" > "$DOCKER_ARGS"; }
+''' + source[start:end])
+        arguments = root / 'docker-args'
+        result = subprocess.run(['bash', str(script)], cwd=root, capture_output=True,
+                                text=True, timeout=10,
+                                env={**os.environ, 'STATE': str(state), 'IMAGE': str(image),
+                                     'DOCKER_ARGS': str(arguments)})
+        assert result.returncode == 0, result.stderr
+        assert 'SYNTHETIC-PRIVATE-KEY' not in result.stdout + result.stderr
+        names = ('p2p', 'relay', 'upgrade-p2p', 'upgrade-relay',
+                 'server-p2p', 'server-relay', 'warmup')
+        docroot = state / 'payload'
+        assert not docroot.is_symlink()
+        assert docroot.stat().st_mode & 0o777 == 0o700
+        assert {p.name for p in docroot.iterdir()} == {name + '-nonce' for name in names}
+        for name in names:
+            path = docroot / (name + '-nonce')
+            assert path.is_file() and not path.is_symlink()
+            assert path.stat().st_mode & 0o777 == 0o600
+            assert (path.stat().st_uid, path.stat().st_gid) == (docroot.stat().st_uid, docroot.stat().st_gid)
+            assert path.read_text().strip() == 'nonce-' + name
+            assert not (state / (name + '-nonce')).exists()
+            if name != 'warmup':
+                assert (state / 'config' / (name + '-nonce')).read_text().strip() == 'nonce-' + name
+        assert (state / 'config' / 'setup-key').read_text().strip() == 'SYNTHETIC-PRIVATE-KEY'
+        assert (state / 'disk.img').read_bytes() == b'image'
+        args = arguments.read_text().splitlines()
+        assert args[args.index('--mount') + 1] == f'type=bind,src={docroot},dst=/payload,readonly'
+        assert args[args.index('--network') + 1] == 'container:nbref-fixture'
+        assert args[args.index('--directory') + 1] == '/payload'
+        assert 'SYNTHETIC-PRIVATE-KEY' not in repr(args)
 
 
 def test_strict_serial_gate_cannot_promote_a_bad_line_to_pass():
@@ -65,6 +130,7 @@ def test_fresh_and_conffile_require_measured_daemon_marker():
 
 if __name__ == '__main__':
     for test in (test_launcher_executes_python_cli_without_a_shell_harness,
+                 test_legacy_payload_fixture_exposes_only_nonces_without_running_docker,
                  test_strict_serial_gate_cannot_promote_a_bad_line_to_pass,
                  test_fresh_conffile_and_historical_have_distinct_mode_routes,
                  test_fresh_and_conffile_require_measured_daemon_marker):

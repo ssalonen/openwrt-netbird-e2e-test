@@ -128,6 +128,7 @@ run)
     mkdir -p "$state"
     gzip -dc "$IMAGE" > "$state/disk.img"
     mkdir -m 700 "$state/config"
+    mkdir -m 700 "$state/payload"
     for module in guest_e2e.py guest_checks.py guest_proof.py guest_status_json.py; do
         cp "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/$module" "$state/config/$module"
     done
@@ -149,20 +150,20 @@ run)
     printf '%s\n' "$PEER_PAYLOAD_PORT" > "$state/config/payload-port"
     printf '%s\n' "$p2p_nonce" > "$state/config/p2p-nonce"
     printf '%s\n' "$relay_nonce" > "$state/config/relay-nonce"
-    printf '%s\n' "$p2p_nonce" > "$state/p2p-nonce"
-    printf '%s\n' "$relay_nonce" > "$state/relay-nonce"
+    printf '%s\n' "$p2p_nonce" > "$state/payload/p2p-nonce"
+    printf '%s\n' "$relay_nonce" > "$state/payload/relay-nonce"
     printf '%s\n' "$upgrade_p2p_nonce" > "$state/config/upgrade-p2p-nonce"
     printf '%s\n' "$upgrade_relay_nonce" > "$state/config/upgrade-relay-nonce"
-    printf '%s\n' "$upgrade_p2p_nonce" > "$state/upgrade-p2p-nonce"
-    printf '%s\n' "$upgrade_relay_nonce" > "$state/upgrade-relay-nonce"
+    printf '%s\n' "$upgrade_p2p_nonce" > "$state/payload/upgrade-p2p-nonce"
+    printf '%s\n' "$upgrade_relay_nonce" > "$state/payload/upgrade-relay-nonce"
     printf '%s\n' "$server_p2p_nonce" > "$state/config/server-p2p-nonce"
     printf '%s\n' "$server_relay_nonce" > "$state/config/server-relay-nonce"
-    printf '%s\n' "$server_p2p_nonce" > "$state/server-p2p-nonce"
-    printf '%s\n' "$server_relay_nonce" > "$state/server-relay-nonce"
+    printf '%s\n' "$server_p2p_nonce" > "$state/payload/server-p2p-nonce"
+    printf '%s\n' "$server_relay_nonce" > "$state/payload/server-relay-nonce"
     # HTTP-only disposable trigger; never shared as a proof nonce with the guest.
-    printf '%s\n' "$warmup_nonce" > "$state/warmup-nonce"
+    printf '%s\n' "$warmup_nonce" > "$state/payload/warmup-nonce"
     docker run -d --rm --name "$payload" --network "container:$PEER_CONTAINER" \
-        --mount "type=bind,src=$state,dst=/payload,readonly" python:3.12-alpine \
+        --mount "type=bind,src=$state/payload,dst=/payload,readonly" python:3.12-alpine \
         python3 -m http.server "$PEER_PAYLOAD_PORT" --bind 0.0.0.0 --directory /payload >/dev/null
 
     ip netns add "$ns"

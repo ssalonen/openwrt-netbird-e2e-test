@@ -528,6 +528,8 @@ class GuestVM:
         self.owned.append('state')
         config = c.state / 'config'
         config.mkdir(mode=0o700)
+        payload_dir = c.state / 'payload'
+        payload_dir.mkdir(mode=0o700)
         unpack_failed = False
         try:
             with gzip.open(c.image, 'rb') as source, (c.state / 'disk.img').open('wb') as target:
@@ -553,7 +555,7 @@ class GuestVM:
         for name in ('p2p', 'relay', 'upgrade-p2p', 'upgrade-relay',
                      'server-p2p', 'server-relay', 'warmup'):
             nonce = secrets.token_hex(24)
-            _private_write(c.state / (name + '-nonce'), nonce)
+            _private_write(payload_dir / (name + '-nonce'), nonce)
             if name != 'warmup':
                 _private_write(config / (name + '-nonce'), nonce)
         self.owned.append('namespace')  # command failure may follow creation
@@ -586,7 +588,7 @@ class GuestVM:
         self._cmd(['docker', 'run', '-d', '--rm', '--name', payload,
                    '--label', 'netbird.e2e.owner=' + self.payload_token,
                    '--network', 'container:' + c.peer,
-                   '--mount', f'type=bind,src={c.state},dst=/payload,readonly',
+                   '--mount', f'type=bind,src={payload_dir},dst=/payload,readonly',
                    'python:3.12-alpine', 'python3', '-m', 'http.server', str(self.peer_port),
                    '--bind', '0.0.0.0', '--directory', '/payload'])
         qemu = 'qemu-system-x86_64' if c.arch == 'x86_64' else 'qemu-system-aarch64'

@@ -504,11 +504,37 @@ class ResourceTests(ConfigTests):
                          'server-p2p', 'server-relay')
                 paths = [config.state / 'config' / (name + '-nonce') for name in names]
                 nonces = [path.read_text().strip() for path in paths]
-                self.assertEqual(len(set(nonces + [(config.state / 'warmup-nonce').read_text().strip()])), 7)
-                self.assertTrue(all((config.state / (name + '-nonce')).read_text().strip() == nonce
+                docroot = config.state / 'payload'
+                exposed = names + ('warmup',)
+                self.assertFalse(docroot.is_symlink())
+                self.assertEqual(docroot.stat().st_mode & 0o777, 0o700)
+                self.assertEqual({entry.name for entry in docroot.iterdir()},
+                                 {name + '-nonce' for name in exposed})
+                for name in exposed:
+                    path = docroot / (name + '-nonce')
+                    self.assertFalse(path.is_symlink())
+                    self.assertTrue(path.is_file())
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual((path.stat().st_uid, path.stat().st_gid),
+                                     (docroot.stat().st_uid, docroot.stat().st_gid))
+                self.assertEqual(len(set(nonces + [(docroot / 'warmup-nonce').read_text().strip()])), 7)
+                self.assertTrue(all((docroot / (name + '-nonce')).read_text().strip() == nonce
                                     for name, nonce in zip(names, nonces)))
                 self.assertEqual((config.state / 'config' / 'setup-key').read_text().strip(), SECRET)
                 self.assertEqual((config.state / 'config' / 'setup-key').stat().st_mode & 0o777, 0o600)
+                self.assertEqual((config.state / 'disk.img').read_bytes(), b'image')
+                self.assertFalse(any((config.state / (name + '-nonce')).exists() for name in exposed))
+                docker = next(args for args in fake.calls if args[:2] == ('docker', 'run')
+                              and args[args.index('--name') + 1] == 'nbpayload-' + config.run_id)
+                mounts = [docker[index + 1] for index, value in enumerate(docker[:-1])
+                          if value == '--mount']
+                self.assertEqual(mounts, [f'type=bind,src={docroot},dst=/payload,readonly'])
+                self.assertEqual(docker[docker.index('--network') + 1], 'container:' + config.peer)
+                self.assertNotIn(str(config.state / 'config'), repr(docker))
+                self.assertNotIn(str(config.state / 'disk.img'), repr(docker))
+                self.assertNotIn(SECRET, repr(fake.calls))
+        self.assertFalse((config.state / 'payload').exists())
+        self.assertFalse(config.state.exists())
 
     def test_partial_docker_run_and_qemu_launch_still_remove_owned_names(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)
