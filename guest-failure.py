@@ -288,7 +288,24 @@ def main(path):
                                                          b'E2E-PAYLOAD-FETCH-CLASS:'))
                                       for record in records[:first_failure - 2]) else None)
     payload_chain_start = None
+    version_chain_start = None
+    version_chain_length = (4 if paired_control is not None else
+                            3 if paired_json is not None else 2)
+    # A rejected parent immediately before the diagnostic is not an independent
+    # two-record chain; do not reserve an orphan after pairing rejects its parent.
+    version_parent = (records[paired_version - 1] if paired_version is not None
+                      and paired_version > 0 else b'')
+    version_source_start = (paired_control if paired_control is not None else
+                            paired_json if paired_json is not None else paired_version)
+    reserve_version = (paired_version is not None and
+                       (paired_json is not None or not version_parent.startswith(
+                           (b'E2E-JSON-CATEGORY:', b'E2E-CONTROL-SUBCATEGORY:'))) and
+                       not any(record.startswith((b'E2E-CONTROL-SUBCATEGORY:',
+                                                  b'E2E-JSON-CATEGORY:', b'E2E-VERSION-DIAG:'))
+                               for record in records[:version_source_start]))
     for index, record in enumerate(records):
+        if reserve_version and index == version_source_start:
+            version_chain_start = len(safe)
         if paired_fetch_class is not None and index == paired_fetch_class - 1:
             payload_chain_start = len(safe)
             safe.append(record.decode('ascii'))
@@ -315,11 +332,13 @@ def main(path):
         if record in fixed or candidate.fullmatch(record):
             safe.append(record.decode('ascii'))
     excerpt = safe[-8:]
-    if payload_chain_start is not None:
-        # Reserve the first terminal payload chain as one unit; fill the remaining
-        # budget from the latest independently allowlisted records, in order.
-        length = 3 if paired_fetch_class is not None else 2
-        selected = set(range(payload_chain_start, payload_chain_start + length))
+    chain_start = payload_chain_start if payload_chain_start is not None else version_chain_start
+    if chain_start is not None:
+        # Retain the validated first terminal chain intact, then take the newest
+        # independent allowlisted records without changing their original order.
+        length = ((3 if paired_fetch_class is not None else 2)
+                  if payload_chain_start is not None else version_chain_length)
+        selected = set(range(chain_start, chain_start + length))
         for index in range(len(safe) - 1, -1, -1):
             if len(selected) == 8:
                 break

@@ -23,6 +23,64 @@ MARKERS = (
 
 
 class FailureFilterTests(unittest.TestCase):
+    def test_tail_limit_keeps_first_version_chain_atomic(self):
+        subtype = b'E2E-CONTROL-SUBCATEGORY: daemon-state-idle'
+        control = b'E2E-JSON-CATEGORY: control-field-or-state'
+        peer = b'E2E-JSON-CATEGORY: peer-field-or-state'
+        schema = b'E2E-VERSION-DIAG: schema-rejected'
+        mismatch = b'E2E-VERSION-DIAG: version-mismatch'
+        fail = b'FAIL: status-versions-invalid'
+        later = tuple(marker for marker in MARKERS if marker != b'FAIL: status-transport-invalid')[:9]
+        self.assertEqual(len(later), 9)
+        suffix = b''.join(marker + b'\n' for marker in later)
+        for chain, retained in (
+            ((subtype, control, schema, fail), (subtype, control, schema, fail)),
+            ((peer, schema, fail), (peer, schema, fail)),
+            ((mismatch, fail), (mismatch, fail)),
+        ):
+            with self.subTest(chain=chain):
+                lines = self.run_filter(b'private=' + SECRET + b'\n' +
+                                        b''.join(marker + b'\r\n' for marker in chain) + suffix)
+                self.assertEqual(lines, [marker.decode() for marker in retained] +
+                                 [marker.decode() for marker in later[-(8 - len(retained)):]])
+                self.assertNotIn(SECRET.decode(), '\n'.join(lines))
+
+    def test_tail_limit_does_not_reserve_invalid_or_second_version_chain(self):
+        subtype = b'E2E-CONTROL-SUBCATEGORY: daemon-state-idle'
+        category = b'E2E-JSON-CATEGORY: control-field-or-state'
+        diag = b'E2E-VERSION-DIAG: schema-rejected'
+        fail = b'FAIL: status-versions-invalid'
+        valid = b'\n'.join((subtype, category, diag, fail)) + b'\n'
+        later = b''.join(marker + b'\n' for marker in MARKERS if marker != b'FAIL: status-transport-invalid')
+        for data in (
+            valid[:-1], valid.replace(b'\n', b'\r\r\n'),
+            valid.replace(subtype, subtype + SECRET),
+            valid.replace(category, category + SECRET),
+            valid.replace(diag, diag + SECRET),
+            valid.replace(fail, fail + SECRET),
+            valid.replace(diag + b'\n', diag + b'\nnoise\n'),
+            subtype + SECRET + b'\n' + valid,
+            subtype + b'\n' + valid,
+            category + SECRET + b'\n' + valid,
+            diag + SECRET + b'\n' + valid,
+            subtype + SECRET + b'\n' + diag + b'\n' + fail + b'\n',
+            subtype + SECRET + b'\nUPGRADE-STAGE: baseline-p2p\n' + diag + b'\n' + fail + b'\n',
+            valid.replace(category, b'E2E-JSON-CATEGORY: peer-field-or-state'),
+            b'FAIL: package-invalid\n' + valid,
+            b'FAIL: status-versions-invalid\n' + valid,
+        ):
+            with self.subTest(data=data[:100]):
+                lines = self.run_filter(b'private=' + SECRET + b'\n' + data + later)
+                self.assertEqual(len(lines), 8)
+                self.assertNotIn(subtype.decode(), lines)
+                self.assertNotIn(category.decode(), lines)
+                if b'UPGRADE-STAGE: baseline-p2p\n' in data:
+                    self.assertNotIn(diag.decode(), lines)
+                self.assertNotIn(SECRET.decode(), '\n'.join(lines))
+        lines = self.run_filter(valid + later + valid)
+        self.assertEqual(lines[:4], [marker.decode() for marker in (subtype, category, diag, fail)])
+        self.assertEqual(len(lines), 8)
+
     def test_tail_limit_keeps_first_failure_payload_chain_atomic(self):
         later = b''.join(marker + b'\n' for marker in (
             MARKERS[0], MARKERS[1], MARKERS[3], MARKERS[4], MARKERS[5], MARKERS[6], MARKERS[7]))
