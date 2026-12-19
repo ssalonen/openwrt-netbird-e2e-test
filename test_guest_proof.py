@@ -168,8 +168,44 @@ class ProofTests(unittest.TestCase):
 
     def test_wrong_payload_is_not_success_even_with_both_boundaries(self):
         runner = Runner([status(), status()], payload=SECRET)
-        self.fails(runner, code='payload-invalid')
+        self.assertEqual(self.fails(runner, code='payload-invalid'),
+                         'E2E-PAYLOAD-DIAG: nonce-mismatch\n')
         self.assertEqual(runner.events, ['status', ('fetch', PATH), 'status'])
+
+    def test_proof_fetch_unavailable_never_observes_post_transport(self):
+        for value in (None, RuntimeError(SECRET)):
+            class Unavailable(Runner):
+                def fetch(self, path):
+                    self.events.append(('fetch', path))
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+            for kind in (Transport.P2P, Transport.Relayed):
+                runner = Unavailable([status(kind.value)])
+                self.assertEqual(self.fails(runner, code='payload-invalid', transport=kind),
+                                 'E2E-PAYLOAD-DIAG: fetch-unavailable\n')
+                self.assertEqual(runner.events, ['status', ('fetch', PATH)])
+
+    def test_payload_diagnostic_only_after_valid_post_transport(self):
+        for kind in (Transport.P2P, Transport.Relayed):
+            runner = Runner([status(kind.value), status(kind.value)], payload=SECRET)
+            self.assertEqual(self.fails(runner, code='payload-invalid', transport=kind),
+                             'E2E-PAYLOAD-DIAG: nonce-mismatch\n')
+            self.assertEqual(runner.events, ['status', ('fetch', PATH), 'status'])
+        runner = Runner([status(), status('Relayed')], payload=SECRET)
+        self.assertEqual(self.fails(runner), 'E2E-TRANSPORT-DIAG: post-target-mismatch\n')
+
+    def test_failed_warmup_never_emits_payload_diagnostic(self):
+        class BadWarmup(Runner):
+            def fetch(self, path):
+                self.events.append(('fetch', path))
+                if path == '/warmup-nonce':
+                    raise RuntimeError(SECRET)
+                return self.payload
+        runner = BadWarmup([status('Idle')])
+        self.assertEqual(self.fails(runner, attempts=1),
+                         'E2E-TRANSPORT-DIAG: pre-initial-idle\n')
+        self.assertEqual(runner.events, ['status', ('fetch', '/warmup-nonce')])
 
     def test_invalid_peer_ip_rejected_before_io_with_fixed_failure(self):
         for peer_ip in (None, 42, SECRET, PEER + SECRET, '100.256.1.3',
@@ -193,11 +229,13 @@ class ProofTests(unittest.TestCase):
         for path in bad_paths:
             with self.subTest(path=path):
                 runner = Runner([])
-                with self.assertRaises(GuestFailure) as caught:
+                output = io.StringIO()
+                with contextlib.redirect_stderr(output), self.assertRaises(GuestFailure) as caught:
                     prove_nonce(runner, peer_ip=PEER, path=cast(str, path), expected=NONCE,
                                 transport=Transport.P2P, expected_version='0.82.0')
                 self.assertEqual(caught.exception.code, 'payload-invalid')
                 self.assertEqual(runner.events, [])
+                self.assertEqual(output.getvalue(), '')
 
     def test_attempts_and_version_boundaries_rejected_before_io(self):
         for attempts, version in ((0, '0.82.0'), (31, '0.82.0'),
@@ -212,7 +250,8 @@ class ProofTests(unittest.TestCase):
 
     def test_warmup_payload_never_substitutes_for_proof_and_nonce_must_be_nonempty(self):
         runner = Runner([status('Idle'), status(), status()], payload='', warmup=NONCE)
-        self.assertEqual(self.fails(runner, code='payload-invalid', attempts=2), '')
+        self.assertEqual(self.fails(runner, code='payload-invalid', attempts=2),
+                         'E2E-PAYLOAD-DIAG: nonce-mismatch\n')
         self.assertEqual(runner.events, ['status', ('fetch', '/warmup-nonce'),
                                          ('sleep', 1), 'status', ('fetch', PATH), 'status'])
         runner = Runner([])

@@ -23,6 +23,33 @@ MARKERS = (
 
 
 class FailureFilterTests(unittest.TestCase):
+    def test_payload_diagnostic_only_with_first_adjacent_exact_payload_failure(self):
+        for reason in (b'fetch-unavailable', b'nonce-mismatch'):
+            diag = b'E2E-PAYLOAD-DIAG: ' + reason
+            fail = b'FAIL: payload-invalid'
+            valid = diag + b'\n' + fail + b'\n'
+            for data, accepted in (
+                (valid, True), (valid.replace(b'\n', b'\r\n'), True),
+                (diag + b'\n', False), (valid[:-1], False),
+                (valid.replace(diag, diag + b'\r\r'), False),
+                (valid.replace(fail, fail + b'\r\r'), False),
+                (valid.replace(diag, diag + SECRET), False),
+                (diag + b'\nnoise\n' + fail + b'\n', False),
+                (diag + b'\n' + valid, False),
+                (b'FAIL: package-invalid\n' + valid, False),
+                (diag + b'\nFAIL: status-transport-invalid\n', False),
+            ):
+                with self.subTest(data=data):
+                    lines = self.run_filter(b'private=' + SECRET + b'\n' + data)
+                    self.assertEqual(diag.decode() in lines, accepted)
+
+    def test_stage_and_payload_diagnostic_are_independent_excerpt_records(self):
+        lines = self.run_filter(b'UPGRADE-STAGE: baseline-p2p\n'
+                                b'E2E-PAYLOAD-DIAG: nonce-mismatch\n'
+                                b'FAIL: payload-invalid\n')
+        self.assertEqual(lines, ['UPGRADE-STAGE: baseline-p2p',
+                                 'E2E-PAYLOAD-DIAG: nonce-mismatch', 'FAIL: payload-invalid'])
+
     def test_control_subcategory_only_in_first_exact_four_record_chain(self):
         subtype = b'E2E-CONTROL-SUBCATEGORY: link-shape'
         category = b'E2E-JSON-CATEGORY: control-field-or-state'

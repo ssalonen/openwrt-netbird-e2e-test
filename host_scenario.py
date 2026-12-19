@@ -233,6 +233,20 @@ class SerialEvidence:
                 break
         return None
 
+    def payload_diagnostic_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
+        """Only a unique, complete diagnostic adjacent to the first payload FAIL."""
+        records = self.records(strict=False) if records is None else records
+        allowed = {b'E2E-PAYLOAD-DIAG: fetch-unavailable',
+                   b'E2E-PAYLOAD-DIAG: nonce-mismatch'}
+        for index, record in enumerate(records):
+            if record.startswith(b'FAIL: '):
+                if (record == b'FAIL: payload-invalid' and index > 0
+                        and records[index - 1] in allowed
+                        and not any(previous in allowed for previous in records[:index - 1])):
+                    return records[index - 1].decode('ascii')
+                break
+        return None
+
     def json_category_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
         """Closed location only in the first exact adjacent schema-failure chain."""
         records = self.records(strict=False) if records is None else records
@@ -422,10 +436,14 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
                 ssh_line_class = evidence.ssh_line_class_record(records)
                 if ssh_line_class is not None and fixed == 'FAIL: status-transport-invalid':
                     print(ssh_line_class, file=sys.stderr)
-                if reason == 'baseline' and fixed == 'FAIL: payload-invalid':
-                    stage = evidence.baseline_payload_stage(records)
-                    if stage is not None:
-                        print('E2E-PAYLOAD-LAST-STAGE: ' + stage, file=sys.stderr)
+                if fixed == 'FAIL: payload-invalid':
+                    payload_diagnostic = evidence.payload_diagnostic_record(records)
+                    if payload_diagnostic is not None:
+                        print(payload_diagnostic, file=sys.stderr)
+                    if reason == 'baseline':
+                        stage = evidence.baseline_payload_stage(records)
+                        if stage is not None:
+                            print('E2E-PAYLOAD-LAST-STAGE: ' + stage, file=sys.stderr)
                 print(fixed, file=sys.stderr)
                 raise HostGateError(reason + '_guest_failure')
             raise HostGateError(reason + ('_collector_exit' if status is not None else '_phase_invalid'))

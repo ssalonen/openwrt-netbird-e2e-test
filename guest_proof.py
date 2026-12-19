@@ -99,6 +99,7 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
 
     payload = _fetch(runner, path)
     if payload is None:
+        print('E2E-PAYLOAD-DIAG: fetch-unavailable', file=sys.stderr, flush=True)
         raise GuestFailure('payload-invalid')
     # No sleep or additional status between the payload and post observation.
     state = _observation(runner, peer_ip, expected_version, 'post')
@@ -106,4 +107,5 @@ def prove_nonce(runner: GuestRunner, *, peer_ip: str, path: str, expected: str,
         _failure('post-' + ('target-idle' if state == 'Idle' else
                             'target-missing' if state is None else 'target-mismatch'))
     if payload != expected:
+        print('E2E-PAYLOAD-DIAG: nonce-mismatch', file=sys.stderr, flush=True)
         raise GuestFailure('payload-invalid')

@@ -73,6 +73,37 @@ def test_unterminated_payload_failure_never_creates_stage_diagnostic():
         assert output.getvalue() == ''
         assert error.exception.reason == 'baseline_collector_exit'
 
+def test_payload_diagnostic_pairs_first_exact_terminal_and_precedes_stage_context():
+    secret = b'SYNTHETIC_SECRET_DO_NOT_LOG'
+    fail = b'FAIL: payload-invalid'
+    for reason in (b'fetch-unavailable', b'nonce-mismatch'):
+        diag = b'E2E-PAYLOAD-DIAG: ' + reason
+        valid = diag + b'\n' + fail + b'\n'
+        for data, accepted in (
+            (valid, True), (valid.replace(b'\n', b'\r\n'), True),
+            (diag + b'\n', False), (valid[:-1], False),
+            (valid.replace(diag, diag + b'\r\r'), False),
+            (valid.replace(fail, fail + b'\r\r'), False),
+            (valid.replace(diag, diag + secret), False),
+            (diag + b'\nnoise\n' + fail + b'\n', False),
+            (diag + b'\n' + valid, False),
+            (b'FAIL: package-invalid\n' + valid, False),
+            (diag + b'\nFAIL: status-transport-invalid\n', False),
+        ):
+            with TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'serial'
+                path.write_bytes(b'password=' + secret + b'\nUPGRADE-STAGE: baseline-p2p\n' + data)
+                evidence = SerialEvidence(path)
+                assert (evidence.payload_diagnostic_record() == diag.decode()) == accepted
+                output = StringIO()
+                with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                    await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+                assert (diag.decode() + '\n' in output.getvalue()) == accepted
+                if accepted:
+                    assert output.getvalue() == (diag.decode() + '\nE2E-PAYLOAD-LAST-STAGE: baseline-p2p\n'
+                                                 'FAIL: payload-invalid\n')
+                assert secret.decode() not in output.getvalue()
+
 def test_payload_stage_not_emitted_for_other_failure_or_host_phase():
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / 'serial'
@@ -87,6 +118,17 @@ def test_payload_stage_not_emitted_for_other_failure_or_host_phase():
                 gate(SerialEvidence(path), BASE, *(() if gate is await_baseline else (NEW,)),
                      collector=lambda: 1, attempts=1, pause=lambda _: None)
             assert output.getvalue() == expected
+
+def test_payload_diagnostic_remains_separate_from_nonbaseline_stage_context():
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'serial'
+        for gate, prior in ((await_client_prefix, PREFIX), (await_final, PREFIX)):
+            path.write_bytes(prior + b'E2E-PAYLOAD-DIAG: fetch-unavailable\nFAIL: payload-invalid\n')
+            output = StringIO()
+            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                gate(SerialEvidence(path), BASE, NEW, collector=lambda: 1, attempts=1)
+            assert output.getvalue() == ('E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+                                         'FAIL: payload-invalid\n')
 
 def test_version_diagnostic_at_first_failure_only_never_weakens_phase_proof():
     secret = b'SYNTHETIC_SECRET_DO_NOT_LOG'
