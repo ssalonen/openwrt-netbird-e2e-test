@@ -460,13 +460,42 @@ class StatusProjectionTests(unittest.TestCase):
             runner = Runner(Path(directory))
             frame = json.loads(runner.status_json()); runner.events.clear()
             frame['management']['connected'] = False
-            frame['peers']['details'][0]['connectionType'] = 'invalid'
+            other = dict(frame['peers']['details'][0], netbirdIp='100.64.0.3',
+                         publicKey='other-key', fqdn='other.example', connectionType='invalid')
+            frame['peers']['details'].append(other)
+            frame['peers']['total'] = 2
+            frame['peers']['connected'] = 2
             frame['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
             output = io.StringIO()
             with patch.object(runner, 'status_json', return_value=json.dumps(frame).encode()) as read, contextlib.redirect_stdout(output):
-                with self.assertRaises(GuestFailure): _versions(runner, '0.82.0')
+                with self.assertRaises(GuestFailure) as caught: _versions(runner, '0.82.0')
             read.assert_called_once_with()
+            self.assertIsNone(caught.exception.__context__)
             self.assertEqual(runner.events, [])
+            self.assertEqual(output.getvalue(), 'E2E-JSON-CATEGORY: peer-field-or-state\nE2E-VERSION-DIAG: schema-rejected\n')
+
+    def test_second_disconnected_observation_with_bad_other_peer_stops_before_third_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Runner(Path(directory))
+            valid = json.loads(runner.status_json()); runner.events.clear()
+            valid['management']['connected'] = False
+            bad = json.loads(json.dumps(valid))
+            bad['management']['connected'] = True
+            bad['signal']['connected'] = False
+            bad['private'] = 'SYNTHETIC_SECRET_DO_NOT_LOG'
+            bad['peers']['details'].append(dict(bad['peers']['details'][0],
+                netbirdIp='100.64.0.3', publicKey='other-key', fqdn='other.example',
+                connectionType='invalid'))
+            bad['peers']['total'] = 2
+            bad['peers']['connected'] = 2
+            frames = iter((json.dumps(valid).encode(), json.dumps(bad).encode()))
+            output = io.StringIO()
+            with patch.object(runner, 'status_json', side_effect=lambda: (runner.events.append('status-json'), next(frames))[1]) as read, patch.object(runner, 'sleep', side_effect=lambda _: runner.events.append(('sleep', 1))), contextlib.redirect_stdout(output):
+                with self.assertRaises(GuestFailure) as caught: _versions(runner, '0.82.0')
+            self.assertEqual(caught.exception.code, 'status-versions-invalid')
+            self.assertIsNone(caught.exception.__context__)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(runner.events, ['status-json', ('sleep', 1), 'status-json'])
             self.assertEqual(output.getvalue(), 'E2E-JSON-CATEGORY: peer-field-or-state\nE2E-VERSION-DIAG: schema-rejected\n')
 
     def test_final_version_read_failure_is_single_observation_and_private(self):

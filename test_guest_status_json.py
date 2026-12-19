@@ -74,12 +74,15 @@ class JSONStatusEvidenceTests(unittest.TestCase):
                 decode_status_json(encode(data))
             for bad in ('invalid peer', 'duplicate peer'):
                 corrupt = json.loads(encode(data))
+                # The first peer remains valid; all later peers must be checked.
+                other = peer('100.90.0.3', key='OtherKey', fqdn='other.example.com')
                 if bad == 'invalid peer':
-                    corrupt['peers']['details'][0]['connectionType'] = 'bogus'
+                    other['connectionType'] = 'bogus'
                 else:
-                    corrupt['peers']['details'].append(corrupt['peers']['details'][0].copy())
-                    corrupt['peers']['total'] = 2
-                    corrupt['peers']['connected'] = 2
+                    corrupt['peers']['details'].append(other.copy())
+                corrupt['peers']['details'].append(other)
+                corrupt['peers']['total'] = len(corrupt['peers']['details'])
+                corrupt['peers']['connected'] = corrupt['peers']['total']
                 with self.assertRaises(StatusSchemaFailure) as caught:
                     decode_readiness_json(encode(corrupt))
                 self.assertIs(caught.exception.json_rejection, JSONRejection.PEER_FIELD_OR_STATE)
