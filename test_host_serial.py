@@ -552,4 +552,3 @@ def test_host_versions_and_mode_entrypoints_use_measured_evidence():
         log.write_bytes(log.read_bytes().replace(b'0.84.0', b'0.82.0'))
         with unittest.TestCase().assertRaises(HostGateError):
             _simple_final(SerialEvidence(log), NEW, RunMode.CONFFILE, collector=lambda: None)
-
