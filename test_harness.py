@@ -6,8 +6,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from host_runtime import HostGateError, RunMode
-from host_scenario import SerialEvidence, _simple_final, await_client_prefix
-from test_host_scenario import BASE, NEW, PREFIX, config
+from host_serial import SerialEvidence, _simple_final, await_client_prefix
+from test_host_serial import BASE, NEW, PREFIX
+from test_host_scenario import config
 
 ROOT = Path(__file__).resolve().parent
 
