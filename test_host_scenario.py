@@ -12,7 +12,7 @@ import unittest
 from host_runtime import HostGateError, RunConfig, RunMode
 from host_serial import SerialEvidence, await_baseline, await_client_prefix, await_final
 from host_scenario import run_version_upgrade, migrate_server
-from test_host_serial import BASE, NEW, PREFIX, FINAL
+from serial_test_fixtures import BASE, NEW, PREFIX, FINAL
 
 
 def test_late_baseline_ip_cannot_release_guest_or_server():

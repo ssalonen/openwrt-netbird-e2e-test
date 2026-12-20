@@ -32,6 +32,20 @@ class FailureFilterTests(unittest.TestCase):
             'E2E-VERSION-DIAG: schema-rejected',
             'FAIL: status-versions-invalid'])
 
+    def test_retired_marker_before_active_chain_cannot_publish_or_reassign_failure(self):
+        active = (b'E2E-TRANSPORT-DIAG: pre-parser-rejected\n'
+                  b'FAIL: status-transport-invalid\n')
+        old = b'E2E-PARSER-CATEGORY: pre-peer-field\n'
+        self.assertEqual(self.run_filter(old + active), [
+            'E2E-TRANSPORT-DIAG: pre-parser-rejected',
+            'FAIL: status-transport-invalid'])
+        # A previous retired terminal blocks later payload-chain attribution.
+        payload = (b'E2E-PAYLOAD-DIAG: fetch-unavailable\n'
+                   b'E2E-PAYLOAD-FETCH-CLASS: python-deadline\n'
+                   b'FAIL: payload-invalid\n')
+        self.assertEqual(self.run_filter(old + b'FAIL: baseline APK not installed\n' + payload), [
+            'FAIL: payload-invalid'])
+
     def test_server_proof_stage_is_first_failure_paired_and_cap_atomic(self):
         diag = b'E2E-TRANSPORT-DIAG: pre-target-mismatch'
         fail = b'FAIL: status-transport-invalid'

@@ -9,6 +9,7 @@ from host_runtime import HostGateError
 from host_serial import (SerialEvidence, await_baseline, await_client_prefix,
                          await_final, _simple_final)
 from host_runtime import RunMode
+from serial_test_fixtures import BASE, NEW, PREFIX, FINAL
 
 
 def test_serial_interface_requires_ordered_lf_or_crlf_and_first_terminal_failure():
@@ -35,16 +36,6 @@ def test_serial_interface_requires_ordered_lf_or_crlf_and_first_terminal_failure
         assert error.exception.reason == 'baseline_guest_failure'
         assert output.getvalue() == 'FAIL: package-invalid\n'
 
-BASE = '0.82.0'
-NEW = '0.84.0'
-PREFIX = (b'E2E-BASELINE-VERSION: 0.82.0\nE2E-BASELINE-IP: 100.4.5.6\n'
-          b'UPGRADE-BASELINE-P2P-PASS\nUPGRADE-BASELINE-READY\n'
-          b'UPGRADE-IN-PLACE-PASS\nUPGRADE-IP-PASS\nUPGRADE-STATE-PASS\n'
-          b'UPGRADE-KEYLESS-PASS\nUPGRADE-P2P-PASS\nP2P-OVERLAY-PASS\nUPGRADE-REBOOT-PASS\n'
-          b'E2E-CLIENT-VERSION: 0.84.0\nUPGRADE-RELAY-PASS\nUPGRADE-CLIENT-PHASE-READY\n')
-FINAL = (b'UPGRADE-SERVER-P2P-PASS\nUPGRADE-SERVER-RELAY-PASS\n'
-         b'E2E-GUEST-VERSION: 0.84.0\nVERSION-UPGRADE-PASS\nRELAY-OVERLAY-PASS\n')
-
 def test_retired_shell_failure_is_not_an_exact_host_failure():
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / 'serial'
@@ -70,6 +61,26 @@ def test_host_omits_retired_text_category_but_reports_active_transport_failure()
         assert error.exception.reason == 'baseline_guest_failure'
         assert output.getvalue() == ('E2E-TRANSPORT-DIAG: pre-parser-rejected\n'
                                      'FAIL: status-transport-invalid\n')
+
+
+def test_retired_marker_before_active_transport_chain_keeps_first_terminal_boundary():
+    active = b'E2E-TRANSPORT-DIAG: pre-parser-rejected\nFAIL: status-transport-invalid\n'
+    old = b'E2E-PARSER-CATEGORY: pre-peer-field\n'
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'serial'
+        for data, diagnostic in ((old + active, True),
+                                 (old + b'FAIL: baseline APK not installed\n' + active, False)):
+            path.write_bytes(data)
+            evidence = SerialEvidence(path)
+            assert evidence.transport_diagnostic_record() == (
+                'E2E-TRANSPORT-DIAG: pre-parser-rejected' if diagnostic else None)
+            output = StringIO()
+            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
+                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+            assert output.getvalue() == (
+                ('E2E-TRANSPORT-DIAG: pre-parser-rejected\n' if diagnostic else '') +
+                'FAIL: status-transport-invalid\n')
+            assert 'PARSER-CATEGORY' not in output.getvalue()
 
 
 def test_baseline_payload_last_observed_stage_is_fixed_and_not_proof():
@@ -540,7 +551,6 @@ def test_missing_checkpoint_classifies_collector_exit_and_timeout_without_secret
 
 
 def test_host_versions_and_mode_entrypoints_use_measured_evidence():
-    from host_serial import _simple_final
     with TemporaryDirectory() as tmp:
         log = Path(tmp) / 'console.log'
         log.write_bytes(b'E2E-MOUNT-OK\nP2P-OVERLAY-PASS\nRELAY-STOP-BEGIN\n'

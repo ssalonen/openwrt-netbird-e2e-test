@@ -1,5 +1,7 @@
 # Structured NetBird Status Proof Implementation Plan
 
+> Historical plan: the `guest_checks.py` text parser described below was removed by the [readability refactor](2026-12-20-python-e2e-readability.md). The active guest uses JSON status only; there is no text fallback.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Replace the disposable OpenWrt guest's active text status proof with strictly validated, source-shaped NetBird JSON without weakening historical version/identity, target P2P/relay nonce, or cleanup gates.
