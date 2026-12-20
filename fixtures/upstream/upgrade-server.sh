@@ -7,7 +7,8 @@ new=${3:?new version required}
 diagnostic=${4:-}
 stage=preflight
 # Only this fixed code crosses the fixture/host boundary; Docker output stays private.
-# shellcheck disable=SC2329 # EXIT trap invokes this function indirectly.
+# ShellCheck 0.9 also mislabels the EXIT-trap body unreachable (SC2317).
+# shellcheck disable=SC2329,SC2317 # EXIT trap invokes this function indirectly.
 on_exit() {
     local status=$?
     if [[ -n "$diagnostic" && $status -ne 0 ]]; then

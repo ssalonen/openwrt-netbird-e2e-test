@@ -112,8 +112,12 @@ def test_preflight_runs_unittest_and_harness_in_provisioned_venv_without_global_
                              'echo "system Python lacks yaml" >&2\n'
                              'exit 88\n')
     system_python.chmod(0o755)
-    (fake_bin / 'yamllint').write_text('#!/bin/sh\nexit 0\n')
-    (fake_bin / 'yamllint').chmod(0o755)
+    for name in ('yamllint', 'shellcheck'):
+        command = fake_bin / name
+        command.write_text('#!/bin/sh\n'
+                           'printf "%s %s\\n" "${0##*/}" "$*" >> "$PREFLIGHT_TRACE"\n'
+                           'exit 0\n')
+        command.chmod(0o755)
     env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ['PATH'],
                RUNNER_TEMP=str(tmp_path), PREFLIGHT_TRACE=str(trace),
                FAKE_VENV_PYTHON=str(venv_python))
@@ -130,4 +134,9 @@ def test_preflight_runs_unittest_and_harness_in_provisioned_venv_without_global_
     assert [line for line in calls if line.startswith('system ')] == [
         f'system -m venv {tmp_path}/netbird-preflight-venv',
         'system -m compileall -q .',
+    ]
+    assert [line for line in calls if line.startswith('shellcheck ')] == [
+        'shellcheck build-image.sh run-e2e.sh verify-cleanup.sh '
+        + ' '.join(str(path.relative_to(ROOT)) for path in sorted((ROOT / 'fixtures/upstream').glob('*.sh')))
+        + ' image-overlay/etc/rc.local',
     ]
