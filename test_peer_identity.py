@@ -36,20 +36,30 @@ def test_authenticated_lookup_selects_only_matching_overlay_peer():
                    {'ip': '100.99.1.4', 'id': 'other'}]) == SECRET
 
 
-def test_authenticated_lookup_rejects_missing_duplicate_or_empty_id():
-    cases = (
-        [], [{'ip': IP, 'id': 'first'}, {'ip': IP + '/16', 'id': 'second'}],
-        [{'ip': None, 'id': 'first'}], [{'ip': IP, 'id': ''}],
-        [{'ip': IP, 'id': None}], [{'ip': IP}], {'ip': IP, 'id': SECRET},
-    )
-    for peers in cases:
-        with patch.object(identity.urllib.request, 'urlopen',
-                          return_value=io.BytesIO(json.dumps(peers).encode())) as opener:
-            output = io.StringIO()
-            with redirect_stdout(output), TestCase().assertRaises(ValueError):
-                identity.peer_id(URL, 'synthetic-token', IP)
-            assert opener.call_args.args[0].get_header('Authorization') == 'Token synthetic-token', peers
-            assert output.getvalue() == '', peers
+class AuthenticatedLookupNegatives(TestCase):
+    def test_rejects_missing_duplicate_empty_and_non_string_matching_ids(self):
+        cases = (
+            ('missing', []),
+            ('duplicate', [{'ip': IP, 'id': 'first'}, {'ip': IP + '/16', 'id': 'second'}]),
+            ('nonmatching-invalid-ip', [{'ip': None, 'id': 'first'}]),
+            ('empty', [{'ip': IP, 'id': ''}]),
+            ('null', [{'ip': IP, 'id': None}]),
+            ('absent-id', [{'ip': IP}]),
+            ('numeric', [{'ip': IP, 'id': 42}]),
+            ('boolean', [{'ip': IP, 'id': True}]),
+            ('object', [{'ip': IP, 'id': {'private': SECRET}}]),
+            ('wrong-root', {'ip': IP, 'id': SECRET}),
+        )
+        for name, peers in cases:
+            with self.subTest(case=name):
+                with patch.object(identity.urllib.request, 'urlopen',
+                                  return_value=io.BytesIO(json.dumps(peers).encode())) as opener:
+                    output = io.StringIO()
+                    with redirect_stdout(output), self.assertRaises(ValueError):
+                        identity.peer_id(URL, 'synthetic-token', IP)
+                    self.assertEqual(opener.call_args.args[0].get_header('Authorization'),
+                                     'Token synthetic-token')
+                    self.assertEqual(output.getvalue(), '')
 
 
 def test_invalid_url_or_overlay_ip_rejected_before_network():
