@@ -555,10 +555,11 @@ def await_final(evidence, baseline, candidate, *, collector=None, attempts=240, 
 
 def _peer_status(config, fixture, reason):
     try:
-        peer = _container_owned(config.peer, fixture.peer_token)
+        peer = _container_owned(config, config.peer, fixture.peer_token)
         if not peer:
             raise HostGateError(reason)
-        text = run_checked(['docker', 'exec', peer, 'netbird', 'status'], timeout=15)
+        text = run_checked(['docker', 'exec', peer, 'netbird', 'status'],
+                           env=fixture_command_env(config), timeout=15)
         versions = re.findall(r'(?m)^\s*Daemon version: ([0-9]+\.[0-9]+\.[0-9]+)\s*$', text)
         ips = re.findall(r'(?m)^\s*NetBird IP: (100(?:\.[0-9]{1,3}){3})(?:/[0-9]+)?\s*$', text)
         if (len(versions) != 1 or versions[0] != config.fixture_version or
@@ -578,7 +579,7 @@ def _identity(config, fixture, ip, filename, mode, reason):
             raise HostGateError(reason)
         run_checked(['python3', str(ROOT / 'peer-identity.py'), 'http://' + fixture.server_ip,
                      str(config.fixture_work / 'state/pat'), ip, str(config.state / filename), mode],
-                    timeout=30, capture_private=False)
+                    env=fixture_command_env(config), timeout=30, capture_private=False)
     except HostGateError:
         raise HostGateError(reason) from None
 
@@ -603,11 +604,12 @@ def _server_image(config, expected, *, upgraded):
                 '-f', str(work / 'compose.ci.yml')]
         if upgraded:
             args += ['-f', str(work / 'compose.upgrade.yml')]
-        container_id = run_checked(args + ['ps', '-q', 'netbird-server'], timeout=15).strip()
+        container_id = run_checked(args + ['ps', '-q', 'netbird-server'],
+                                   env=fixture_command_env(config), timeout=15).strip()
         if not HEX64.fullmatch(container_id) or not VERSION.fullmatch(expected):
             raise ValueError('invalid server identity')
         inspected = json.loads(run_checked(['docker', 'inspect', '-f', '{{json .}}', container_id],
-                                           timeout=15), object_pairs_hook=_unique_json)
+                                           env=fixture_command_env(config), timeout=15), object_pairs_hook=_unique_json)
         image = inspected['Config']['Image']
         labels = inspected['Config']['Labels']
         if (inspected['Id'] != container_id or inspected['State']['Running'] is not True or
@@ -710,8 +712,9 @@ def _verify_cleanup(config):
     github_id = work_name[len('nbfixture-'):-len(fixture_suffix)]
     try:
         run_checked([str(ROOT / 'verify-cleanup.sh'), config.arch],
-                    env=os.environ.copy() | {'RUNNER_TEMP': str(config.state.parent),
-                        'GITHUB_RUN_ID': github_id}, timeout=60, capture_private=False)
+                    env=fixture_command_env(config, RUNNER_TEMP=str(config.state.parent),
+                                            GITHUB_RUN_ID=github_id),
+                    timeout=60, capture_private=False)
     except HostGateError:
         raise HostGateError('cleanup_failed') from None
 

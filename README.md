@@ -19,6 +19,8 @@ The workflow needs no prebuilt image, APK URL, or long-lived credentials:
 
 In fresh and conffile modes, the control-plane fixture and Docker reference peer use the PR Makefile's NetBird version; in version-upgrade mode both start at the selected before-state version and only the server subsequently upgrades. The report checks measured guest and reference daemon versions at the relevant stages. The fixture uses HTTP on an ephemeral CI runner and synthetic credentials only; do not expose it on a non-disposable host. The guest receives its disposable key through a temporary **read-only 9p share**, never as a serial-console command or QEMU argument. `run-e2e.sh` only launches `run_e2e.py`; Python resource contexts own reverse-order cleanup, including forwarding/firewall restoration, followed by the independent `verify-cleanup.sh` read-back gate.
 
+The fixture and payload adapters target a disposable hosted runner's **local default Docker daemon**. Their subprocesses use a source-owned fixed PATH (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`), scratch-local HOME and `LANG=C`, plus only explicit fixture inputs; Docker creation, ownership checks, migration and teardown use that same environment. Ambient Docker contexts, proxy settings, credentials and custom CA settings are not forwarded. A runner that requires those settings may fail closed; this harness does not support a remote Docker context.
+
 ## Optional upgrade modes
 
 - `conffile_upgrade=true`: keep the existing same-version, one-release-bump test. Install the base APK in the guest image, apply the PR APK before enrollment, and check certificate contents and modes. This mode is intended for conffile-only PRs.
