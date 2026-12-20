@@ -2,7 +2,9 @@
 # Read back every named disposable host resource after the E2E job.
 set -euo pipefail
 arch=${1:?usage: verify-cleanup.sh x86_64|arm64}
-run_id="e2e${GITHUB_RUN_ID: -6}"
+github_id=${GITHUB_RUN_ID:-local}
+if ((${#github_id} > 6)); then suffix=${github_id: -6}; else suffix=$github_id; fi
+run_id="e2e$suffix"
 fixture_arch=${arch/_/-}
 work="${RUNNER_TEMP:-/tmp}/nbfixture-${GITHUB_RUN_ID:-local}-${fixture_arch}"
 ns="nbqemu-$run_id"
@@ -19,6 +21,10 @@ if ip link show wt0 >/dev/null 2>&1; then leak reference_tunnel; fi
 if docker ps -a --format '{{.Names}}' | grep -Fxq "$peer"; then leak reference_peer; fi
 if docker ps -a --format '{{.Names}}' | grep -Fxq "nbpayload-$run_id"; then leak payload_server; fi
 if docker ps -aq --filter "label=com.docker.compose.project=nbfixture-${GITHUB_RUN_ID:-local}-${fixture_arch}" | grep -q .; then leak fixture_containers; fi
-if iptables-save | grep -Fq "openwrt-netbird-e2e-$run_id"; then leak firewall; fi
+rules=$(iptables-save)
+if grep -Fq "openwrt-netbird-e2e-$run_id" <<<"$rules" ||
+   grep -Eq -- "^-A FORWARD .*-(i|o) gw-$run_id([[:space:]]|$)" <<<"$rules"; then
+  leak firewall
+fi
 if [[ $failed -ne 0 ]]; then exit 1; fi
 printf 'PASS: no per-run namespace, TAP, gateway, Docker peer, fixture, firewall rules, disk, or setup key\n'
