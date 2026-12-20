@@ -1,5 +1,7 @@
 # Staged NetBird Guest and Server Upgrade Implementation Plan
 
+> Historical plan: the 2026-12-20 shell-scenario cleanup supersedes retained-shell instructions here; use the live README and workflow for current commands.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Prove a pinned historical OpenWrt NetBird guest upgrade before and after a state-preserving server upgrade, with the old Docker reference peer fixed throughout.

@@ -67,6 +67,9 @@ jobs:
           "$RUNNER_TEMP/netbird-preflight-venv/bin/python" -m unittest discover
           "$RUNNER_TEMP/netbird-preflight-venv/bin/python" test_harness.py
           python3 -m compileall -q .
-          bash -n harness.sh build-image.sh run-e2e.sh server-phase.sh verify-cleanup.sh fixtures/upstream/*.sh
-          sh -n image-overlay/etc/rc.local guest-*.sh
+          for file in build-image.sh run-e2e.sh verify-cleanup.sh fixtures/upstream/*.sh; do
+            bash -n "$file"
+          done
+          sh -n image-overlay/etc/rc.local
+          shellcheck build-image.sh run-e2e.sh verify-cleanup.sh fixtures/upstream/*.sh image-overlay/etc/rc.local
           yamllint -d '{extends: default, rules: {line-length: disable}}' .github/workflows/runner-preflight.yml

@@ -74,14 +74,22 @@ def test_collector_requires_completed_exact_success_record():
             assert log_path.read_bytes() == b'RELAY-OVERLAY-PASS\r\n'
 
 
-def test_version_upgrade_can_extend_passive_serial_deadline():
-    script = (HERE / 'serial-console.py').read_text()
-    assert 'SERIAL_TIMEOUT' in script
-    assert 'SERIAL_TIMEOUT=1200' in (HERE / 'harness.sh').read_text()
+def test_version_upgrade_uses_active_guest_vm_serial_deadline():
+    from unittest.mock import patch
+    from host_runtime import GuestVM, RunMode
+    from test_host_scenario import config
+    with tempfile.TemporaryDirectory() as temp:
+        vm = GuestVM(config(temp, RunMode.VERSION), setup_key='private',
+                     management_url='http://192.0.2.1', peer_ip='100.64.0.2')
+        vm.owned.append('qemu')
+        with patch('host_runtime.subprocess.Popen') as popen:
+            vm.start_serial_collector()
+        assert popen.call_args.kwargs['env']['SERIAL_TIMEOUT'] == '1200'
+        assert 'private' not in repr(popen.call_args)
 
 
 if __name__ == "__main__":
     test_guest_results_are_captured_without_writing_to_serial()
     test_failure_marker_waits_for_complete_serial_line()
-    test_version_upgrade_can_extend_passive_serial_deadline()
+    test_version_upgrade_uses_active_guest_vm_serial_deadline()
     print("PASS: passive serial capture")

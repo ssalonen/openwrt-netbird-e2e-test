@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from host_runtime import (ROOT, Fixture, GuestVM, HostGateError, RunConfig,
-                          RunMode, HEX64, VERSION, _unique_json, _container_owned, run_checked)
+                          RunMode, HEX64, VERSION, _unique_json, _container_owned,
+                          fixture_command_env, run_checked)
 
 # Only complete byte records count, even for preliminary checkpoints.
 PREFIX = ('E2E-BASELINE-VERSION:', 'E2E-BASELINE-IP:', 'UPGRADE-BASELINE-P2P-PASS',
@@ -650,7 +651,7 @@ def migrate_server(config, fixture, evidence, guest_ip, *, collector=None, pause
     try:
         helper_result = run_checked([str(ROOT / 'fixtures/upstream/upgrade-server.sh'), str(config.fixture_work),
                                      config.fixture_version, config.candidate_version, str(stage_file)],
-                                    timeout=300)
+                                    env=fixture_command_env(config), timeout=300)
     except HostGateError:
         raise HostGateError('server_transition_failed', _stage(stage_file)) from None
     helper_match = re.fullmatch(

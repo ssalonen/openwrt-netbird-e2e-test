@@ -941,12 +941,20 @@ def test_server_migration_runs_after_real_prefix_and_stages_are_fixed():
             peer_token = 'token'
         status = ('Management: Connected\nSignal: Connected\nNetBird IP: 100.4.5.7\n'
                   'Daemon version: 0.82.0\n')
+        hostile = {'VERSION_UPGRADE_APK': '/nonexistent/ambient.apk',
+                   'UPGRADE_APK': '/nonexistent/other.apk',
+                   'HTTPS_PROXY': 'http://synthetic-proxy.invalid',
+                   'SYNTHETIC_CREDENTIAL': 'synthetic-private-value'}
         def cli(argv, **kwargs):
             if argv[0].endswith('upgrade-server.sh'):
+                assert kwargs['env']['PATH'] == '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+                assert kwargs['env']['LANG'] == 'C'
+                assert not set(kwargs['env']) & set(hostile)
                 assert not (c.state / 'config/continue-server-upgrade').exists()
                 return 'Server migration verified (image, management API, mounts)\nSERVER-CONTAINER-ID: ' + 'b'*64 + '\n'
             return status
-        with patch('host_scenario._server_image', side_effect=[(BASE, 'a'*64), (NEW, 'b'*64)]) as images, \
+        with patch.dict('os.environ', hostile), \
+             patch('host_scenario._server_image', side_effect=[(BASE, 'a'*64), (NEW, 'b'*64)]) as images, \
              patch('host_scenario._container_owned', return_value='b'*64), \
              patch('host_scenario.run_checked', side_effect=cli):
             measured = migrate_server(c, Fixture(), SerialEvidence(log), '100.4.5.6')

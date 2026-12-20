@@ -294,6 +294,56 @@ class ResourceTests(ConfigTests):
             else:
                 self.fail('expected fixed error')
 
+    def test_fixture_adapters_ignore_inherited_upgrade_proxy_and_credentials(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI()
+        captured = {}
+        hostile = {'VERSION_UPGRADE_APK': '/nonexistent/ambient.apk',
+                   'UPGRADE_APK': '/nonexistent/other.apk',
+                   'HTTPS_PROXY': 'http://synthetic-proxy.invalid',
+                   'HTTP_PROXY': 'http://synthetic-proxy.invalid',
+                   'ALL_PROXY': 'http://synthetic-proxy.invalid',
+                   'NO_PROXY': 'synthetic.invalid',
+                   'SYNTHETIC_CREDENTIAL': SECRET}
+        def cli(argv, **kwargs):
+            name = Path(str(argv[0])).name
+            if name in ('start.sh', 'bootstrap.sh', 'stop.sh'):
+                captured[name] = kwargs.get('env')
+            result = fake(argv, **kwargs)
+            if name == 'start.sh':
+                config.fixture_work.mkdir()
+                (config.fixture_work / 'owner-marker').write_text(str(config.fixture_work) + '\n')
+            if name == 'bootstrap.sh':
+                state = config.fixture_work / 'state'
+                state.mkdir()
+                (state / 'setup-key').write_text(SECRET)
+                (state / 'pat').write_text(SECRET)
+            if name == 'stop.sh':
+                import shutil
+                shutil.rmtree(config.fixture_work)
+            return result
+        with patch.dict(os.environ, hostile), patch('host_runtime.run_checked', cli), \
+             patch('host_runtime.host_link_exists', return_value=False):
+            with Fixture(config) as fixture:
+                self.assertEqual(fixture.peer_ip, '100.64.0.2')
+        self.assertEqual(set(captured), {'start.sh', 'bootstrap.sh', 'stop.sh'})
+        for name, env in captured.items():
+            with self.subTest(adapter=name):
+                self.assertIsNotNone(env)
+                self.assertFalse(set(hostile) & set(env))
+                self.assertEqual(env['PATH'], '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin')
+                self.assertEqual(env['HOME'], str(config.fixture_work.parent))
+                self.assertEqual(env['LANG'], 'C')
+        self.assertEqual(set(captured['start.sh']),
+                         {'PATH', 'HOME', 'LANG', 'FIXTURE_ROOT', 'FIXTURE_RUN_ID',
+                          'NETBIRD_FIXTURE_REF', 'NETBIRD_SERVER_VERSION'})
+        self.assertEqual(set(captured['bootstrap.sh']), {'PATH', 'HOME', 'LANG', 'NETBIRD_URL'})
+        self.assertEqual(set(captured['stop.sh']), {'PATH', 'HOME', 'LANG'})
+        self.assertEqual(captured['start.sh']['NETBIRD_FIXTURE_REF'], 'v0.84.0')
+        self.assertEqual(captured['start.sh']['NETBIRD_SERVER_VERSION'], '0.84.0')
+        self.assertEqual(captured['bootstrap.sh']['NETBIRD_URL'], 'http://10.0.0.2')
+        self.assertFalse(config.fixture_work.exists())
+
     def test_fixture_acquisition_failure_stops_only_owned_work_and_reads_back(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)
         fake = FakeCLI(fail_at='bootstrap.sh')

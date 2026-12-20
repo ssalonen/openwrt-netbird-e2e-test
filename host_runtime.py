@@ -329,6 +329,12 @@ def _container_owned(name: str, token: str) -> str | None:
     return container_id
 
 
+def fixture_command_env(config: RunConfig, **explicit: str) -> dict[str, str]:
+    """Keep fixture subprocesses independent of caller credentials and mode flags."""
+    return {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'HOME': str(config.fixture_work.parent), 'LANG': 'C', **explicit}
+
+
 class Fixture:
     """Own the upstream server and host-network reference peer only."""
     def __init__(self, config: RunConfig):
@@ -360,10 +366,10 @@ class Fixture:
 
     def _acquire(self) -> None:
         c = self.config
-        env = os.environ.copy() | {
-            'FIXTURE_ROOT': str(c.fixture_work.parent), 'FIXTURE_RUN_ID': c.fixture_work.name,
-            'NETBIRD_FIXTURE_REF': 'v' + c.fixture_version,
-            'NETBIRD_SERVER_VERSION': c.fixture_version}
+        env = fixture_command_env(
+            c, FIXTURE_ROOT=str(c.fixture_work.parent), FIXTURE_RUN_ID=c.fixture_work.name,
+            NETBIRD_FIXTURE_REF='v' + c.fixture_version,
+            NETBIRD_SERVER_VERSION=c.fixture_version)
         # start.sh may fail after writing its marker: treat that marker as owned.
         failed = False
         try:
@@ -380,7 +386,7 @@ class Fixture:
             raise HostGateError('server_ip_missing')
         self.server_ip = match[1]
         run_checked([str(ROOT / 'fixtures/upstream/bootstrap.sh'), str(c.fixture_work / 'state')],
-                    env=os.environ.copy() | {'NETBIRD_URL': 'http://' + self.server_ip},
+                    env=fixture_command_env(c, NETBIRD_URL='http://' + self.server_ip),
                     timeout=180, capture_private=False)
         state = c.fixture_work / 'state'
         if not (state / 'pat').is_file() or not (state / 'setup-key').is_file():
@@ -455,7 +461,7 @@ class Fixture:
         if self.started and _owned(c.fixture_work) and not preserve_fixture:
             try:
                 run_checked([str(ROOT / 'fixtures/upstream/stop.sh'), str(c.fixture_work)],
-                            timeout=120, capture_private=False)
+                            env=fixture_command_env(c), timeout=120, capture_private=False)
             except HostGateError:
                 failed = True
         if self.started and c.fixture_work.exists():

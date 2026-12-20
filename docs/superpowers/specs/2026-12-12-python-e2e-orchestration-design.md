@@ -1,5 +1,7 @@
 # Readable Python OpenWrt NetBird E2E design
 
+> Historical design: the 2026-12-20 shell-scenario cleanup supersedes the retained-shell description here; use the live README and workflow for current commands.
+
 ## Intent
 
 Make the already-passing draft PR #1 test readable at the scenario level. A reviewer should see what versions and transports are selected, what is prepared, and which measurements prove each phase, without reconstructing the sequence from Bash traps and files. Refactor the host **and** the disposable OpenWrt guest test logic to Python. This is a test-harness change, not a change to the NetBird package under test. The user expressly allowed installing Python into the test image. PR #1 remains draft for human review.
