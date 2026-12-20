@@ -44,7 +44,42 @@ class FailureFilterTests(unittest.TestCase):
                    b'E2E-PAYLOAD-FETCH-CLASS: python-deadline\n'
                    b'FAIL: payload-invalid\n')
         self.assertEqual(self.run_filter(old + b'FAIL: baseline APK not installed\n' + payload), [
-            'FAIL: payload-invalid'])
+            'guest failure with unrecognized terminal marker'])
+
+    def test_first_terminal_controls_failure_publication_and_has_failure(self):
+        active = (b'E2E-PAYLOAD-DIAG: nonce-mismatch\nFAIL: payload-invalid\n'
+                  b'UPGRADE-STATE-PASS\nUPGRADE-STAGE: baseline-state\n')
+        for earlier in (b'FAIL: retired secret=' + SECRET + b'\n',
+                        b'FAIL: retired secret=' + SECRET + b'\r\n',
+                        b'FAIL: payload-invalid\r\r\n',
+                        b'prefix FAIL: payload-invalid\n'):
+            with self.subTest(earlier=earlier[:30]):
+                lines = self.run_filter(earlier + active)
+                self.assertNotIn('FAIL: payload-invalid', lines)
+                self.assertNotIn('E2E-PAYLOAD-DIAG: nonce-mismatch', lines)
+                self.assertNotIn('UPGRADE-STATE-PASS', lines)
+                self.assertIn('UPGRADE-STAGE: baseline-state', lines)
+                self.assertIn('guest failure with unrecognized terminal marker', lines)
+                self.assertFalse(self.run_has_failure(earlier + active))
+        known = b'FAIL: package-invalid\r\n' + active
+        self.assertIn('FAIL: package-invalid', self.run_filter(known))
+        self.assertNotIn('FAIL: payload-invalid', self.run_filter(known))
+        self.assertTrue(self.run_has_failure(known))
+        self.assertTrue(self.run_has_failure(b'FAIL: payload-invalid\n'))
+        later = b''.join(b'UPGRADE-STAGE: baseline-state\n' for _ in range(10))
+        capped = self.run_filter(b'FAIL: unknown\n' + later + b'UPGRADE-STATE-PASS\n')
+        self.assertEqual(len(capped), 8)
+        self.assertEqual(capped[0], 'guest failure with unrecognized terminal marker')
+        self.assertNotIn('UPGRADE-STATE-PASS', capped)
+
+    def run_has_failure(self, data: bytes) -> bool:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'serial'
+            log.write_bytes(data)
+            result = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'),
+                                     '--has-failure', str(log)], capture_output=True)
+        self.assertEqual(result.stdout + result.stderr, b'')
+        return result.returncode == 0
 
     def test_server_proof_stage_is_first_failure_paired_and_cap_atomic(self):
         diag = b'E2E-TRANSPORT-DIAG: pre-target-mismatch'
@@ -154,7 +189,12 @@ class FailureFilterTests(unittest.TestCase):
         ):
             with self.subTest(data=data[:100]):
                 lines = self.run_filter(b'private=' + SECRET + b'\n' + data + later)
-                self.assertEqual(len(lines), 8)
+                if data in (valid[:-1], valid.replace(b'\n', b'\r\r\n'),
+                            valid.replace(fail, fail + SECRET)):
+                    self.assertLessEqual(len(lines), 8)
+                    self.assertIn('guest failure with unrecognized terminal marker', lines)
+                else:
+                    self.assertEqual(len(lines), 8)
                 self.assertNotIn(subtype.decode(), lines)
                 self.assertNotIn(category.decode(), lines)
                 if b'UPGRADE-STAGE: baseline-p2p\n' in data:
@@ -357,7 +397,9 @@ class FailureFilterTests(unittest.TestCase):
                                 b'\v' + marker + b'\n'):
                     with self.subTest(invalid=invalid):
                         self.assertEqual(self.run_filter(invalid),
-                                         ['guest failed without a recognized safe marker'])
+                                         ['guest failure with unrecognized terminal marker'
+                                          if b'FAIL: ' in invalid and invalid.endswith(b'\n')
+                                          else 'guest failed without a recognized safe marker'])
 
     def test_order_and_last_eight_are_complete_allowlisted_records_only(self):
         data = (b'secret=' + SECRET + b'\n' + MARKERS[0] + b'\r\n' + MARKERS[1] + b'\n'

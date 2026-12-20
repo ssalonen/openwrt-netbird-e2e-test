@@ -46,6 +46,26 @@ def test_late_baseline_ip_cannot_release_guest_or_server():
             await_baseline(SerialEvidence(log), BASE, attempts=1, pause=lambda _: None)
 
 
+def test_unknown_first_terminal_never_releases_server_migration():
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        c.state.mkdir()
+        (c.state / 'config').mkdir()
+        log = c.state / 'console.log'
+        log.write_bytes(b'prefix FAIL: retired-secret\n' + PREFIX)
+        with unittest.TestCase().assertRaises(HostGateError):
+            await_client_prefix(SerialEvidence(log), BASE, NEW, collector=lambda: 0,
+                                attempts=1, pause=lambda _: None)
+        fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
+                                        'peer_token': 'owned'})()
+        with patch('host_scenario.run_checked') as command:
+            with unittest.TestCase().assertRaises(HostGateError):
+                migrate_server(c, fixture, SerialEvidence(log), '100.4.5.6',
+                               collector=lambda: 0, pause=lambda _: None)
+            command.assert_not_called()
+        assert not (c.state / 'config/continue-server-upgrade').exists()
+
+
 def test_any_unterminated_tail_blocks_phase_gates_and_mutation():
     with TemporaryDirectory() as tmp:
         c = config(tmp)

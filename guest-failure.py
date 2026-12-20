@@ -71,15 +71,19 @@ def lf_records(path):
     return Path(path).read_bytes().split(b'\n')[:-1]
 
 
+def first_terminal(records):
+    return next((index for index, record in enumerate(records) if b'FAIL: ' in record), None)
+
+
 def has_fixed_failure(path):
-    # Only LF-terminated records count; CR is allowed once, immediately before LF.
-    # splitlines() would turn embedded CR/VT/FF or an unterminated tail into false evidence.
+    # A later allowlisted code never overrides the first complete terminal record.
     try:
         records = lf_records(path)
     except OSError:
         return False
+    first = first_terminal(records)
     fixed = {marker.encode('ascii') for marker in FAILURES}
-    return any(record.removesuffix(b'\r') in fixed for record in records)
+    return first is not None and records[first].removesuffix(b'\r') in fixed
 
 
 def paired_server_stage(raw_records, records, failure):
@@ -120,8 +124,7 @@ def main(path):
     safe = []
     raw_records = lf_records(path)
     records = [raw.removesuffix(b'\r') for raw in raw_records]
-    first_failure = next((index for index, record in enumerate(records)
-                          if record.startswith(b'FAIL: ')), None)
+    first_failure = first_terminal(raw_records)
     paired_stage = paired_server_stage(raw_records, records, first_failure)
     paired_version = (first_failure - 1 if first_failure is not None and first_failure > 0
                       and records[first_failure] == b'FAIL: status-versions-invalid'
@@ -163,6 +166,7 @@ def main(path):
     payload_chain_start = None
     version_chain_start = None
     stage_chain_start = None
+    unknown_start = None
     version_chain_length = (4 if paired_control is not None else
                             3 if paired_json is not None else 2)
     # A rejected parent immediately before the diagnostic is not an independent
@@ -177,7 +181,17 @@ def main(path):
                        not any(record.startswith((b'E2E-CONTROL-SUBCATEGORY:',
                                                   b'E2E-JSON-CATEGORY:', b'E2E-VERSION-DIAG:'))
                                for record in records[:version_source_start]))
+    unknown_failure = (first_failure is not None and
+                       records[first_failure] not in {entry.encode('ascii') for entry in FAILURES})
+    transport_fixed = {entry.encode('ascii') for entry in TRANSPORT_DIAGNOSTICS}
     for index, record in enumerate(records):
+        if unknown_failure and index == first_failure:
+            unknown_start = len(safe)
+            safe.append('guest failure with unrecognized terminal marker')
+            continue
+        if (first_failure is not None and index > first_failure and b'FAIL: ' in raw_records[index]
+                or unknown_failure and (record in transport_fixed or record.endswith(b'-PASS'))):
+            continue
         if index == paired_stage:
             stage_chain_start = len(safe)
             safe.append(record.decode('ascii'))
@@ -209,13 +223,15 @@ def main(path):
             safe.append(record.decode('ascii'))
     excerpt = safe[-8:]
     chain_start = (stage_chain_start if stage_chain_start is not None else
-                   payload_chain_start if payload_chain_start is not None else version_chain_start)
+                   payload_chain_start if payload_chain_start is not None else
+                   version_chain_start if version_chain_start is not None else unknown_start)
     if chain_start is not None:
         # Retain the validated first terminal chain intact, then take the newest
         # independent allowlisted records without changing their original order.
         length = (3 if stage_chain_start is not None else
                   (3 if paired_fetch_class is not None else 2)
-                  if payload_chain_start is not None else version_chain_length)
+                  if payload_chain_start is not None else
+                  version_chain_length if version_chain_start is not None else 1)
         selected = set(range(chain_start, chain_start + length))
         for index in range(len(safe) - 1, -1, -1):
             if len(selected) == 8:

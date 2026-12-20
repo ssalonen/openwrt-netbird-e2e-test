@@ -78,9 +78,38 @@ def test_retired_marker_before_active_transport_chain_keeps_first_terminal_bound
             with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
                 await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
             assert output.getvalue() == (
-                ('E2E-TRANSPORT-DIAG: pre-parser-rejected\n' if diagnostic else '') +
-                'FAIL: status-transport-invalid\n')
+                'E2E-TRANSPORT-DIAG: pre-parser-rejected\nFAIL: status-transport-invalid\n'
+                if diagnostic else '')
             assert 'PARSER-CATEGORY' not in output.getvalue()
+
+
+def test_first_complete_terminal_blocks_later_fixed_failure_and_phase_proof():
+    active = b'E2E-TRANSPORT-DIAG: pre-parser-rejected\nFAIL: status-transport-invalid\n'
+    with TemporaryDirectory() as tmp:
+        log = Path(tmp) / 'serial'
+        for first in (b'FAIL: retired secret=SYNTHETIC_SECRET\n',
+                      b'FAIL: retired secret=SYNTHETIC_SECRET\r\n',
+                      b'FAIL: package-invalid\r\r\n',
+                      b'prefix FAIL: package-invalid\n'):
+            log.write_bytes(first + active)
+            evidence = SerialEvidence(log)
+            assert evidence.fixed_failure_record() is None
+            assert evidence.transport_diagnostic_record() is None
+            output = StringIO()
+            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError) as error:
+                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+            assert error.exception.reason == 'baseline_collector_exit'
+            assert output.getvalue() == ''
+            assert 'SYNTHETIC_SECRET' not in repr(error.exception)
+        log.write_bytes(PREFIX[:PREFIX.index(b'UPGRADE-IN-PLACE-PASS')] +
+                        b'prefix FAIL: package-invalid\n')
+        evidence = SerialEvidence(log)
+        with unittest.TestCase().assertRaises(HostGateError):
+            evidence.proof()
+        with unittest.TestCase().assertRaises(HostGateError):
+            await_baseline(evidence, BASE, collector=lambda: 0, attempts=1)
+        log.write_bytes(b'FAIL: package-invalid\r\n' + active)
+        assert SerialEvidence(log).fixed_failure_record() == 'FAIL: package-invalid'
 
 
 def test_baseline_payload_last_observed_stage_is_fixed_and_not_proof():
@@ -117,11 +146,13 @@ def test_baseline_payload_last_observed_stage_is_fixed_and_not_proof():
             if expected is None:
                 assert output.getvalue() == 'FAIL: package-invalid\n'
             elif expected == 'no-diagnostic':
-                assert output.getvalue() == 'FAIL: payload-invalid\n'
+                assert output.getvalue() == ''
+                assert error.exception.reason == 'baseline_collector_exit'
             else:
                 assert output.getvalue() == ('E2E-PAYLOAD-LAST-STAGE: ' + expected +
                                              '\nFAIL: payload-invalid\n')
-            assert error.exception.reason == 'baseline_guest_failure'
+            assert error.exception.reason == ('baseline_collector_exit' if expected == 'no-diagnostic'
+                                              else 'baseline_guest_failure')
             assert secret.decode() not in output.getvalue() + repr(error.exception)
 
 
@@ -501,7 +532,7 @@ def test_transport_diagnostic_must_immediately_precede_matching_terminal_failure
              (code + b'\nFAIL: package-invalid\n', None, b'FAIL: package-invalid'),
              (code + b'\nnot a failure\n' + transport_fail + b'\n', None, transport_fail),
              (code + b'\nFAIL: package-invalid\n' + transport_fail + b'\n', None, b'FAIL: package-invalid'),
-             (b'FAIL: unknown\n' + code + b'\n' + transport_fail + b'\n', None, transport_fail),
+             (b'FAIL: unknown\n' + code + b'\n' + transport_fail + b'\n', None, None),
              (transport_fail + b'\n' + code + b'\n', None, transport_fail))
     for data, expected, failure in cases:
         with TemporaryDirectory() as tmp:
@@ -512,7 +543,8 @@ def test_transport_diagnostic_must_immediately_precede_matching_terminal_failure
             output = StringIO()
             with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
                 await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
-            assert output.getvalue() == ((expected + '\n') if expected else '') + failure.decode() + '\n'
+            assert output.getvalue() == ((expected + '\n') if expected else '') + (
+                failure.decode() + '\n' if failure else '')
 
 
 def test_guest_failure_filter_does_not_substring_print_transport_diagnostic():

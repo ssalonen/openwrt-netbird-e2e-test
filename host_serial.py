@@ -83,6 +83,11 @@ def _prior_payload_marker(record):
     return record.startswith((b'E2E-PAYLOAD-DIAG:', b'E2E-PAYLOAD-FETCH-CLASS:'))
 
 
+def _first_terminal(records):
+    # A malformed or prefixed complete FAIL record cannot authorize later evidence.
+    return next((record for record in records if b'FAIL: ' in record), None)
+
+
 class SerialEvidence:
     def __init__(self, path: Path):
         self.path = path
@@ -102,7 +107,7 @@ class SerialEvidence:
         ordered, values = [], {}
         names = set(PREFIX + FINAL + SIMPLE + ('CONFFILE-UPGRADE-PASS',))
         for record in self.records():
-            if record in _guest_failures():
+            if b'FAIL: ' in record:
                 raise HostGateError('guest_failure')
             # Never splitlines, decode with replacement, or normalize embedded CR.
             if any(byte < 32 or byte == 127 for byte in record):
@@ -143,9 +148,9 @@ class SerialEvidence:
         return self.fixed_failure_record() is not None
 
     def fixed_failure_record(self) -> str | None:
-        """Return only a complete, exact, allowlisted guest FAIL record."""
-        return next((record.decode('ascii') for record in self.records(strict=False)
-                     if record in _guest_failures()), None)
+        """Publish the first terminal only when its whole record is allowlisted."""
+        first = _first_terminal(self.records(strict=False))
+        return first.decode('ascii') if first is not None and first in _guest_failures() else None
 
     def server_proof_stage_record(self) -> str | None:
         try:
@@ -154,14 +159,14 @@ class SerialEvidence:
             return None
         records = [record.removesuffix(b'\r') for record in raw]
         first = next((index for index, record in enumerate(records)
-                      if record.startswith(b'FAIL: ')), None)
+                      if b'FAIL: ' in record), None)
         index = _server_stage_pair()(raw, records, first)
         return records[index].decode('ascii') if index is not None else None
 
     def baseline_payload_stage(self, records: tuple[bytes, ...]) -> str | None:
         """Last safe baseline observation before the first exact payload failure."""
         first = next((index for index, record in enumerate(records)
-                      if record.startswith(b'FAIL: ')), None)
+                      if b'FAIL: ' in record), None)
         if first is None or records[first] != b'FAIL: payload-invalid':
             return None
         stages = _baseline_stages()
@@ -181,7 +186,7 @@ class SerialEvidence:
         """Only a closed diagnostic immediately before the first exact version FAIL."""
         records = self.records(strict=False) if records is None else records
         for index, record in enumerate(records):
-            if record.startswith(b'FAIL: '):
+            if b'FAIL: ' in record:
                 if (record == b'FAIL: status-versions-invalid' and index > 0
                         and records[index - 1] in _version_diagnostics()
                         and not any(previous in _version_diagnostics()
@@ -195,7 +200,7 @@ class SerialEvidence:
         records = self.records(strict=False) if records is None else records
         fetch_classes = _payload_fetch_classes()
         for index, record in enumerate(records):
-            if record.startswith(b'FAIL: '):
+            if b'FAIL: ' in record:
                 if (record == b'FAIL: payload-invalid' and index > 0
                         and records[index - 1] == b'E2E-PAYLOAD-DIAG: nonce-mismatch'
                         and not any(_prior_payload_marker(previous)
@@ -213,7 +218,7 @@ class SerialEvidence:
     def payload_fetch_class_record(self, records: tuple[bytes, ...] | None = None) -> str | None:
         records = self.records(strict=False) if records is None else records
         for index, record in enumerate(records):
-            if record.startswith(b'FAIL: '):
+            if b'FAIL: ' in record:
                 if (record == b'FAIL: payload-invalid' and index >= 2
                         and records[index - 2] == b'E2E-PAYLOAD-DIAG: fetch-unavailable'
                         and records[index - 1] in _payload_fetch_classes()
@@ -227,7 +232,7 @@ class SerialEvidence:
         """Closed location only in the first exact adjacent schema-failure chain."""
         records = self.records(strict=False) if records is None else records
         for index, record in enumerate(records):
-            if record.startswith(b'FAIL: '):
+            if b'FAIL: ' in record:
                 if (record == b'FAIL: status-versions-invalid' and index >= 2
                         and records[index - 1] == b'E2E-VERSION-DIAG: schema-rejected'
                         and records[index - 2] in _json_categories()
@@ -244,7 +249,7 @@ class SerialEvidence:
         """Only source-owned subtype in the first adjacent control rejection chain."""
         records = self.records(strict=False) if records is None else records
         for index, record in enumerate(records):
-            if record.startswith(b'FAIL: '):
+            if b'FAIL: ' in record:
                 if (record == b'FAIL: status-versions-invalid' and index >= 3
                         and records[index - 1] == b'E2E-VERSION-DIAG: schema-rejected'
                         and records[index - 2] == b'E2E-JSON-CATEGORY: control-field-or-state'
@@ -260,7 +265,7 @@ class SerialEvidence:
         """Pair an exact diagnostic with the first terminal transport FAIL."""
         records = self.records(strict=False) if records is None else records
         for index, record in enumerate(records):
-            if record.startswith(b'FAIL: '):
+            if b'FAIL: ' in record:
                 if (record == b'FAIL: status-transport-invalid' and index > 0
                         and records[index - 1] in _transport_diagnostics()):
                     return records[index - 1].decode('ascii')
@@ -268,7 +273,7 @@ class SerialEvidence:
         return None
 
     def any_failure(self) -> bool:
-        return any(record.startswith(b'FAIL: ') for record in self.records(strict=False))
+        return _first_terminal(self.records(strict=False)) is not None
 
 
 def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time.sleep):
@@ -276,9 +281,9 @@ def _await(evidence, marker, reason, *, collector=None, attempts=240, pause=time
     for _ in range(attempts):
         records = evidence.records(strict=False)
         status = collector() if collector is not None else None
-        if any(record.startswith(b'FAIL: ') for record in records):
-            fixed = next((record.decode('ascii') for record in records
-                          if record in _guest_failures()), None)
+        first = _first_terminal(records)
+        if first is not None:
+            fixed = first.decode('ascii') if first in _guest_failures() else None
             if fixed is not None:
                 version_diagnostic = evidence.version_diagnostic_record(records)
                 if version_diagnostic is not None and fixed == 'FAIL: status-versions-invalid':
