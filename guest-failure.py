@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Print only fixed, non-secret guest upgrade failure/stage markers."""
-import re
 import sys
 from pathlib import Path
 
