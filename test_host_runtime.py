@@ -1,13 +1,16 @@
 """Host resource contract tests; only external CLI commands are faked."""
 import hashlib
+import io
 import gzip
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from contextlib import redirect_stdout, redirect_stderr
 from unittest.mock import patch
 
 from host_runtime import (Fixture, GuestVM, HostGateError, ResourceCleanupError,
@@ -19,6 +22,7 @@ SECRET = 'SYNTHETIC-PRIVATE-KEY'
 class FakeCLI:
     def __init__(self, fail_at=None, leak=None, qemu_pid=True, canonical_ctstate=False):
         self.calls = []
+        self.environments = []
         self.fail_at = fail_at
         self.leak = leak
         self.qemu_pid = qemu_pid
@@ -39,6 +43,7 @@ class FakeCLI:
     def __call__(self, argv, *, env=None, timeout=30, capture_private=True):
         args = tuple(str(x) for x in argv)
         self.calls.append(args)
+        self.environments.append((args, dict(env) if env is not None else None))
         line = ' '.join(args)
         if self.fail_at and self.fail_at in line:
             raise HostGateError('command_failed')
@@ -294,6 +299,113 @@ class ResourceTests(ConfigTests):
             else:
                 self.fail('expected fixed error')
 
+    def test_fixture_adapters_ignore_inherited_upgrade_proxy_and_credentials(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI()
+        captured = {}
+        hostile = {'VERSION_UPGRADE_APK': '/nonexistent/ambient.apk',
+                   'UPGRADE_APK': '/nonexistent/other.apk',
+                   'HTTPS_PROXY': 'http://synthetic-proxy.invalid',
+                   'HTTP_PROXY': 'http://synthetic-proxy.invalid',
+                   'ALL_PROXY': 'http://synthetic-proxy.invalid',
+                   'NO_PROXY': 'synthetic.invalid',
+                   'DOCKER_HOST': 'tcp://foreign.invalid:2375',
+                   'DOCKER_CONTEXT': 'foreign',
+                   'DOCKER_CONFIG': str(self.root / 'foreign-docker-credentials'),
+                   'SYNTHETIC_CREDENTIAL': SECRET}
+        def cli(argv, **kwargs):
+            name = Path(str(argv[0])).name
+            if name in ('start.sh', 'bootstrap.sh', 'stop.sh'):
+                captured[name] = kwargs.get('env')
+            result = fake(argv, **kwargs)
+            if name == 'start.sh':
+                config.fixture_work.mkdir()
+                (config.fixture_work / 'owner-marker').write_text(str(config.fixture_work) + '\n')
+            if name == 'bootstrap.sh':
+                state = config.fixture_work / 'state'
+                state.mkdir()
+                (state / 'setup-key').write_text(SECRET)
+                (state / 'pat').write_text(SECRET)
+            if name == 'stop.sh':
+                import shutil
+                shutil.rmtree(config.fixture_work)
+            return result
+        with patch.dict(os.environ, hostile), patch('host_runtime.run_checked', cli), \
+             patch('host_runtime.host_link_exists', return_value=False):
+            with Fixture(config) as fixture:
+                self.assertEqual(fixture.peer_ip, '100.64.0.2')
+        self.assertEqual(set(captured), {'start.sh', 'bootstrap.sh', 'stop.sh'})
+        for name, env in captured.items():
+            with self.subTest(adapter=name):
+                self.assertIsNotNone(env)
+                self.assertFalse(set(hostile) & set(env))
+                self.assertEqual(env['PATH'], '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin')
+                self.assertEqual(env['HOME'], str(config.fixture_work.parent))
+                self.assertEqual(env['LANG'], 'C')
+        self.assertEqual(set(captured['start.sh']),
+                         {'PATH', 'HOME', 'LANG', 'FIXTURE_ROOT', 'FIXTURE_RUN_ID',
+                          'NETBIRD_FIXTURE_REF', 'NETBIRD_SERVER_VERSION'})
+        self.assertEqual(set(captured['bootstrap.sh']), {'PATH', 'HOME', 'LANG', 'NETBIRD_URL'})
+        self.assertEqual(set(captured['stop.sh']), {'PATH', 'HOME', 'LANG'})
+        self.assertEqual(captured['start.sh']['NETBIRD_FIXTURE_REF'], 'v0.84.0')
+        self.assertEqual(captured['start.sh']['NETBIRD_SERVER_VERSION'], '0.84.0')
+        self.assertEqual(captured['bootstrap.sh']['NETBIRD_URL'], 'http://10.0.0.2')
+        docker_calls = [(args, env) for args, env in fake.environments if args[0] == 'docker']
+        self.assertTrue(any(args[:2] == ('docker', 'run') for args, _ in docker_calls))
+        self.assertTrue(any(args[:3] == ('docker', 'rm', '-f') for args, _ in docker_calls))
+        self.assertTrue(any(args[:2] == ('docker', 'inspect') for args, _ in docker_calls))
+        for args, env in docker_calls:
+            with self.subTest(docker=args[:3]):
+                self.assertEqual(env, {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                                       'HOME': str(config.fixture_work.parent), 'LANG': 'C'})
+        self.assertFalse(config.fixture_work.exists())
+
+    def test_real_stop_adapter_uses_private_environment_and_removes_owned_fixture(self):
+        import host_runtime
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        work = config.fixture_work
+        work.mkdir()
+        (work / 'owner-marker').write_text(str(work) + '\n')
+        (work / 'docker-compose.yml').write_text('services: {}\n')
+        (work / 'compose.ci.yml').write_text('services: {}\n')
+        fake_bin = self.root / 'fakebin'
+        fake_bin.mkdir()
+        trace = self.root / 'docker-env'
+        argv_trace = self.root / 'docker-args'
+        docker = fake_bin / 'docker'
+        docker.write_text('#!/bin/sh\n/usr/bin/env > ' + shlex.quote(str(trace)) + '\n'
+                          'printf "%s\\n" "$*" > ' + shlex.quote(str(argv_trace)) + '\n'
+                          'printf "%s\\n" "' + SECRET + '"\n'
+                          'printf "%s\\n" "' + SECRET + '" >&2\n')
+        docker.chmod(0o700)
+        real_env = host_runtime.fixture_command_env
+        def test_env(c, **explicit):
+            value = real_env(c, **explicit)
+            # Substitute only the external docker binary; keep production's
+            # allowlist and all other subprocess semantics intact.
+            return value | {'PATH': str(fake_bin) + ':' + value['PATH']}
+        hostile = {'DOCKER_HOST': 'tcp://foreign.invalid:2375',
+                   'DOCKER_CONTEXT': 'foreign', 'DOCKER_CONFIG': str(self.root / 'creds'),
+                   'VERSION_UPGRADE_APK': '/nonexistent/ambient.apk',
+                   'HTTPS_PROXY': 'http://synthetic-proxy.invalid',
+                   'SYNTHETIC_CREDENTIAL': SECRET,
+                   'PATH': str(fake_bin) + ':/usr/bin:/bin'}
+        fixture = Fixture(config)
+        fixture.started = True
+        output = io.StringIO()
+        with patch.dict(os.environ, hostile), \
+             patch('host_runtime.fixture_command_env', side_effect=test_env), \
+             redirect_stdout(output), redirect_stderr(output):
+            self.assertFalse(fixture._cleanup())
+        self.assertFalse(work.exists())
+        self.assertTrue(trace.is_file())
+        child = dict(line.split('=', 1) for line in trace.read_text().splitlines())
+        self.assertEqual(set(child), {'PATH', 'HOME', 'LANG', 'PWD', 'SHLVL', '_'})
+        self.assertFalse(set(hostile) - {'PATH'} & set(child))
+        self.assertEqual(child['HOME'], str(config.fixture_work.parent))
+        self.assertIn('down --volumes --remove-orphans', argv_trace.read_text())
+        self.assertNotIn(SECRET, output.getvalue())
+
     def test_fixture_acquisition_failure_stops_only_owned_work_and_reads_back(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)
         fake = FakeCLI(fail_at='bootstrap.sh')
@@ -494,6 +606,27 @@ class ResourceTests(ConfigTests):
                                      (first.st_mode & 0o777, first.st_uid, first.st_gid))
         self.assertFalse(config.state.exists())
         self.assertFalse(fake.present)
+
+    def test_payload_docker_creation_identity_and_cleanup_share_isolated_daemon(self):
+        config = RunConfig.from_env('x86_64', self.image, self.env)
+        fake = FakeCLI()
+        hostile = {'DOCKER_HOST': 'tcp://foreign.invalid:2375',
+                   'DOCKER_CONTEXT': 'foreign', 'DOCKER_CONFIG': str(self.root / 'docker-secret'),
+                   'HTTPS_PROXY': 'http://synthetic-proxy.invalid',
+                   'SYNTHETIC_CREDENTIAL': SECRET}
+        with patch.dict(os.environ, hostile), patch('host_runtime.run_checked', fake):
+            with GuestVM(config, setup_key=SECRET, management_url='http://10.0.0.2',
+                         peer_ip='100.64.0.2'):
+                pass
+        docker_calls = [(args, env) for args, env in fake.environments if args[0] == 'docker']
+        self.assertTrue(any(args[:2] == ('docker', 'run') for args, _ in docker_calls))
+        self.assertTrue(any(args[:3] == ('docker', 'rm', '-f') for args, _ in docker_calls))
+        self.assertTrue(any(args[:2] == ('docker', 'inspect') for args, _ in docker_calls))
+        for args, env in docker_calls:
+            with self.subTest(docker=args[:3]):
+                self.assertEqual(env, {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                                       'HOME': str(config.fixture_work.parent), 'LANG': 'C'})
+        self.assertFalse(config.state.exists())
 
     def test_guest_share_has_distinct_proof_and_warmup_paths(self):
         config = RunConfig.from_env('x86_64', self.image, self.env)

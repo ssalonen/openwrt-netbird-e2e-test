@@ -847,6 +847,32 @@ def test_host_versions_and_mode_entrypoints_use_measured_evidence():
             _simple_final(SerialEvidence(log), NEW, RunMode.CONFFILE, collector=lambda: None)
 
 
+def test_peer_status_uses_same_owned_docker_daemon_as_fixture():
+    from host_scenario import _peer_status
+    with TemporaryDirectory() as tmp:
+        c = config(tmp)
+        fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'peer_token': 'owned'})()
+        peer_id = 'a' * 64
+        status = ('Management: Connected\nSignal: Connected\nNetBird IP: 100.4.5.7\n'
+                  'Daemon version: 0.82.0\n')
+        hostile = {'DOCKER_HOST': 'tcp://foreign.invalid:2375',
+                   'DOCKER_CONTEXT': 'foreign', 'DOCKER_CONFIG': str(Path(tmp) / 'credentials'),
+                   'HTTPS_PROXY': 'http://synthetic-proxy.invalid',
+                   'SYNTHETIC_CREDENTIAL': 'synthetic-private-value'}
+        with patch.dict('os.environ', hostile), \
+             patch('host_runtime.run_checked', side_effect=[c.peer + '\n', peer_id + '\n', 'owned\n']) as owned, \
+             patch('host_scenario.run_checked', return_value=status) as command:
+            assert _peer_status(c, fixture, 'reference_before_invalid') == BASE
+        calls = owned.call_args_list + command.call_args_list
+        assert len(calls) == 4
+        assert [call.args[0][:2] for call in calls] == [
+            ['docker', 'ps'], ['docker', 'inspect'], ['docker', 'inspect'], ['docker', 'exec']]
+        for call in calls:
+            assert call.kwargs.get('env') == {
+                'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                'HOME': str(c.fixture_work.parent), 'LANG': 'C'}
+
+
 def test_server_image_measurement_binds_compose_id_owner_and_version():
     from host_scenario import _server_image
     with TemporaryDirectory() as tmp:
@@ -859,11 +885,16 @@ def test_server_image_measurement_binds_compose_id_owner_and_version():
                 'Image': 'netbirdio/netbird-server:' + version,
                 'Labels': {'com.docker.compose.project': project or c.fixture_work.name,
                            'com.docker.compose.service': service}}, 'State': {'Running': True}})
+        hostile = {'DOCKER_HOST': 'tcp://foreign.invalid:2375',
+                   'DOCKER_CONTEXT': 'foreign', 'DOCKER_CONFIG': str(Path(tmp) / 'credentials'),
+                   'HTTPS_PROXY': 'http://synthetic-proxy.invalid',
+                   'SYNTHETIC_CREDENTIAL': 'synthetic-private-value'}
         for inspected, expected_error in ((image(), None), (image(version=NEW), 'server_image_invalid'),
                                           (image(identity='b'*64), 'server_image_invalid'),
                                           (image(service='other'), 'server_image_invalid'),
                                           (image(project='foreign'), 'server_image_invalid')):
-            with patch('host_scenario.run_checked', side_effect=[old_id + '\n', inspected]) as command:
+            with patch.dict('os.environ', hostile), \
+                 patch('host_scenario.run_checked', side_effect=[old_id + '\n', inspected]) as command:
                 if expected_error is None:
                     assert _server_image(c, BASE, upgraded=False) == (BASE, old_id)
                 else:
@@ -871,6 +902,10 @@ def test_server_image_measurement_binds_compose_id_owner_and_version():
                         _server_image(c, BASE, upgraded=False)
                     assert error.exception.reason == expected_error
                 assert command.call_args_list[1].args[0][-1] == old_id
+                for call in command.call_args_list:
+                    assert call.kwargs.get('env') == {
+                        'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                        'HOME': str(c.fixture_work.parent), 'LANG': 'C'}
         with patch('host_scenario.run_checked', side_effect=[old_id + '\n', image()]):
             with unittest.TestCase().assertRaises(HostGateError):
                 _server_image(c, NEW, upgraded=True)
@@ -941,12 +976,24 @@ def test_server_migration_runs_after_real_prefix_and_stages_are_fixed():
             peer_token = 'token'
         status = ('Management: Connected\nSignal: Connected\nNetBird IP: 100.4.5.7\n'
                   'Daemon version: 0.82.0\n')
+        hostile = {'VERSION_UPGRADE_APK': '/nonexistent/ambient.apk',
+                   'UPGRADE_APK': '/nonexistent/other.apk',
+                   'HTTPS_PROXY': 'http://synthetic-proxy.invalid',
+                   'SYNTHETIC_CREDENTIAL': 'synthetic-private-value'}
         def cli(argv, **kwargs):
+            if argv[0] in ('docker', 'python3'):
+                assert kwargs.get('env') == {
+                    'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                    'HOME': str(c.fixture_work.parent), 'LANG': 'C'}
             if argv[0].endswith('upgrade-server.sh'):
+                assert kwargs['env']['PATH'] == '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+                assert kwargs['env']['LANG'] == 'C'
+                assert not set(kwargs['env']) & set(hostile)
                 assert not (c.state / 'config/continue-server-upgrade').exists()
                 return 'Server migration verified (image, management API, mounts)\nSERVER-CONTAINER-ID: ' + 'b'*64 + '\n'
             return status
-        with patch('host_scenario._server_image', side_effect=[(BASE, 'a'*64), (NEW, 'b'*64)]) as images, \
+        with patch.dict('os.environ', hostile), \
+             patch('host_scenario._server_image', side_effect=[(BASE, 'a'*64), (NEW, 'b'*64)]) as images, \
              patch('host_scenario._container_owned', return_value='b'*64), \
              patch('host_scenario.run_checked', side_effect=cli):
             measured = migrate_server(c, Fixture(), SerialEvidence(log), '100.4.5.6')
@@ -1237,10 +1284,18 @@ def test_independent_cleanup_uses_exact_run_id_and_fails_closed():
         c = config(tmp)
         c = RunConfig(c.arch, c.image, c.mode, c.candidate_version, c.fixture_version,
                       Path(tmp) / 'nbfixture-123456-x86-64', c.state, c.peer, c.run_id)
-        with patch('host_scenario.run_checked', side_effect=HostGateError('command_failed')) as command:
+        hostile = {'DOCKER_HOST': 'tcp://foreign.invalid:2375',
+                   'DOCKER_CONTEXT': 'foreign', 'DOCKER_CONFIG': str(Path(tmp) / 'credentials'),
+                   'HTTPS_PROXY': 'http://synthetic-proxy.invalid',
+                   'SYNTHETIC_CREDENTIAL': 'synthetic-private-value'}
+        with patch.dict('os.environ', hostile), \
+             patch('host_scenario.run_checked', side_effect=HostGateError('command_failed')) as command:
             with unittest.TestCase().assertRaises(HostGateError):
                 _execute(c, lambda _: {'p2p_connection': True})
-            assert command.call_args.kwargs['env']['GITHUB_RUN_ID'] == '123456'
+            assert command.call_args.kwargs['env'] == {
+                'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                'HOME': str(c.fixture_work.parent), 'LANG': 'C',
+                'RUNNER_TEMP': str(c.state.parent), 'GITHUB_RUN_ID': '123456'}
         assert json.loads((Path(tmp) / 'e2e-result.json').read_text()) == {
             'version_upgrade': True, 'server_migration': False, 'server_migration_reason': 'cleanup_failed'}
 

@@ -1,7 +1,16 @@
 """Behavior tests for the scoped, state-preserving fixture server transition."""
+import json
 import os
 import subprocess
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
+from unittest import TestCase
+from unittest.mock import patch
+
+from host_runtime import HostGateError
+from host_scenario import SerialEvidence, _execute, migrate_server
+from test_host_scenario import PREFIX, config
 
 SCRIPT = Path(__file__).parent / 'fixtures/upstream/upgrade-server.sh'
 
@@ -207,23 +216,52 @@ def test_same_subnet_wrong_container_cannot_release_on_http_200(tmp_path):
         assert 'SYNTHETIC_DOCKER_SECRET' not in result.stderr + result.stdout, fault
 
 
-def test_wrong_endpoint_failure_stage_does_not_resume_guest(tmp_path):
-    from test_server_phase import phase
+def host_rejects_helper_stage(tmp_path, helper_stage):
+    """Feed the real helper's diagnostic through the active Python migration gate."""
+    c = config(tmp_path)
+    c.state.mkdir()
+    (c.state / 'config').mkdir()
+    (c.state / 'console.log').write_bytes(PREFIX)
+    fixture = type('Fixture', (), {'peer_ip': '100.4.5.7', 'server_ip': '192.0.2.1',
+                                    'peer_token': 'owned'})()
+    def command(argv, **kwargs):
+        assert argv[0].endswith('/fixtures/upstream/upgrade-server.sh')
+        assert not (c.state / 'config/continue-server-upgrade').exists()
+        Path(argv[4]).write_bytes(helper_stage.read_bytes())
+        raise HostGateError('command_failed')
+    with patch('host_scenario._server_image', return_value=('0.82.0', 'a'*64)), \
+         patch('host_scenario._peer_status', return_value='0.82.0'), \
+         patch('host_scenario._identity'), \
+         patch('host_scenario.run_checked', side_effect=command) as helper_command, \
+         patch('host_scenario._verify_cleanup'):
+        output = StringIO()
+        with redirect_stderr(output), TestCase().assertRaises(HostGateError) as error:
+            _execute(c, lambda _: migrate_server(c, fixture, SerialEvidence(c.state / 'console.log'),
+                                                 '100.4.5.6', collector=lambda: None, pause=lambda _: None))
+        helper_command.assert_called_once()
+    assert not (c.state / 'config/continue-server-upgrade').exists()
+    assert error.exception.__context__ is None
+    partial = json.loads((tmp_path / 'e2e-result.json').read_text())
+    return error.exception, partial, output.getvalue()
 
+
+def test_wrong_endpoint_failure_stage_does_not_resume_guest(tmp_path):
     upgrade = tmp_path / 'upgrade'
     upgrade.mkdir()
     result, _, _ = run(upgrade, missing_health=True,
                        binding_fault='network_other_container')
     assert result.returncode != 0
-    stage = (upgrade / 'state' / 'server-transition-stage').read_text().strip()
+    stage_file = upgrade / 'state' / 'server-transition-stage'
+    assert stage_file.read_bytes() == b'verify_health_network_invalid\n'
     host = tmp_path / 'host'
     host.mkdir()
-    host_result, _, state, partial = phase(host, upgrade_ok=False, stage_code=stage)
-    assert host_result.returncode != 0
-    assert host_result.stderr.strip() == 'server migration failed: server_transition_failed (stage: verify_health_network_invalid)'
-    assert not (state / 'config' / 'continue-server-upgrade').exists()
+    error, partial, output = host_rejects_helper_stage(host, stage_file)
+    assert error.reason == 'server_transition_failed'
+    assert error.stage == 'verify_health_network_invalid'
     assert partial == {'version_upgrade': True, 'server_migration': False,
-                       'server_migration_reason': 'server_transition_failed'}
+                       'server_migration_reason': 'server_transition_failed',
+                       'server_migration_stage': 'verify_health_network_invalid'}
+    assert output == ''
 
 
 def test_post_curl_container_swap_or_stop_cannot_release(tmp_path):
@@ -298,8 +336,6 @@ def test_exhausted_http_retries_report_only_final_attempt(tmp_path):
 
 
 def test_real_upgrade_http_subreasons_cross_host_allowlist_without_secret(tmp_path):
-    from test_server_phase import phase
-
     for endpoint, expected in (('error_200', 'verify_health_http_curl_failed'),
                                ('503', 'verify_health_http_status'),
                                ('418', 'verify_health_http_status')):
@@ -308,17 +344,17 @@ def test_real_upgrade_http_subreasons_cross_host_allowlist_without_secret(tmp_pa
         result, _, _ = run(location, missing_health=True, endpoint=endpoint,
                            secret='SYNTHETIC_CURL_SECRET')
         assert result.returncode != 0
-        stage = (location / 'state' / 'server-transition-stage').read_text().strip()
-        assert stage == expected
+        stage_file = location / 'state' / 'server-transition-stage'
+        assert stage_file.read_bytes() == (expected + '\n').encode()
         host = tmp_path / ('host_' + endpoint)
         host.mkdir()
-        host_result, _, state, partial = phase(host, upgrade_ok=False, stage_code=stage)
-        assert host_result.returncode != 0
-        assert host_result.stderr.strip() == f'server migration failed: server_transition_failed (stage: {expected})'
-        assert not (state / 'config' / 'continue-server-upgrade').exists()
+        error, partial, output = host_rejects_helper_stage(host, stage_file)
+        assert error.reason == 'server_transition_failed'
+        assert error.stage == expected
         assert partial == {'version_upgrade': True, 'server_migration': False,
-                           'server_migration_reason': 'server_transition_failed'}
-        assert 'SYNTHETIC_CURL_SECRET' not in host_result.stdout + host_result.stderr
+                           'server_migration_reason': 'server_transition_failed',
+                           'server_migration_stage': expected}
+        assert 'SYNTHETIC_CURL_SECRET' not in result.stdout + result.stderr + output + repr(error) + repr(partial)
 
 
 def test_refuses_unowned_fixture_before_docker(tmp_path):

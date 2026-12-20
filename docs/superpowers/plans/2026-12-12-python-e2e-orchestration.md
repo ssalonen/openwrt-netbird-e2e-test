@@ -1,5 +1,7 @@
 # Python OpenWrt NetBird E2E Refactor Implementation Plan
 
+> Historical plan: the 2026-12-20 shell-scenario cleanup supersedes retained-shell instructions here; use the live README and workflow for current commands.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Replace the host and disposable OpenWrt guest test-scenario orchestration with readable Python functions and typed internal failures, preserving the verified E2E gate.

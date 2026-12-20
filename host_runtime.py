@@ -315,18 +315,28 @@ def _link_present(text: str, name: str) -> bool:
     return bool(re.search(r'(?:^|\n)(?:\d+: )?' + re.escape(name) + r'[:@]', text))
 
 
-def _container_owned(name: str, token: str) -> str | None:
+def _container_owned(config: RunConfig, name: str, token: str) -> str | None:
     """Resolve a mutable name once; validate owner only on immutable Docker ID."""
-    names = run_checked(['docker', 'ps', '-a', '--format', '{{.Names}}'], timeout=10).splitlines()
+    env = fixture_command_env(config)
+    names = run_checked(['docker', 'ps', '-a', '--format', '{{.Names}}'],
+                        env=env, timeout=10).splitlines()
     if name not in names:
         return None
-    container_id = run_checked(['docker', 'inspect', '-f', '{{.Id}}', name], timeout=10).strip()
+    container_id = run_checked(['docker', 'inspect', '-f', '{{.Id}}', name],
+                               env=env, timeout=10).strip()
     if not HEX64.fullmatch(container_id):
         raise HostGateError('container_identity_invalid')
-    label = run_checked(['docker', 'inspect', '-f', '{{index .Config.Labels "netbird.e2e.owner"}}', container_id], timeout=10)
+    label = run_checked(['docker', 'inspect', '-f', '{{index .Config.Labels "netbird.e2e.owner"}}', container_id],
+                        env=env, timeout=10)
     if label.strip() != token:
         raise HostGateError('container_ownership_mismatch')
     return container_id
+
+
+def fixture_command_env(config: RunConfig, **explicit: str) -> dict[str, str]:
+    """Keep fixture subprocesses independent of caller credentials and mode flags."""
+    return {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+            'HOME': str(config.fixture_work.parent), 'LANG': 'C', **explicit}
 
 
 class Fixture:
@@ -345,7 +355,8 @@ class Fixture:
             raise HostGateError('fixture_already_exists')
         if host_link_exists('wt0'):
             raise HostGateError('preexisting_tunnel')
-        if c.peer in run_checked(['docker', 'ps', '-a', '--format', '{{.Names}}'], timeout=10).splitlines():
+        if c.peer in run_checked(['docker', 'ps', '-a', '--format', '{{.Names}}'],
+                                 env=fixture_command_env(c), timeout=10).splitlines():
             raise HostGateError('reference_peer_collision')
         failure: HostGateError | None = None
         try:
@@ -360,10 +371,10 @@ class Fixture:
 
     def _acquire(self) -> None:
         c = self.config
-        env = os.environ.copy() | {
-            'FIXTURE_ROOT': str(c.fixture_work.parent), 'FIXTURE_RUN_ID': c.fixture_work.name,
-            'NETBIRD_FIXTURE_REF': 'v' + c.fixture_version,
-            'NETBIRD_SERVER_VERSION': c.fixture_version}
+        env = fixture_command_env(
+            c, FIXTURE_ROOT=str(c.fixture_work.parent), FIXTURE_RUN_ID=c.fixture_work.name,
+            NETBIRD_FIXTURE_REF='v' + c.fixture_version,
+            NETBIRD_SERVER_VERSION=c.fixture_version)
         # start.sh may fail after writing its marker: treat that marker as owned.
         failed = False
         try:
@@ -380,7 +391,7 @@ class Fixture:
             raise HostGateError('server_ip_missing')
         self.server_ip = match[1]
         run_checked([str(ROOT / 'fixtures/upstream/bootstrap.sh'), str(c.fixture_work / 'state')],
-                    env=os.environ.copy() | {'NETBIRD_URL': 'http://' + self.server_ip},
+                    env=fixture_command_env(c, NETBIRD_URL='http://' + self.server_ip),
                     timeout=180, capture_private=False)
         state = c.fixture_work / 'state'
         if not (state / 'pat').is_file() or not (state / 'setup-key').is_file():
@@ -395,13 +406,15 @@ class Fixture:
                      '--mount', f'type=bind,src={c.fixture_work / "reference-data"},dst=/var/lib/netbird',
                      '-e', 'NB_SETUP_KEY_FILE=/run/secrets/netbird-setup-key',
                      '-e', 'NB_MANAGEMENT_URL=http://' + self.server_ip,
-                     'netbirdio/netbird:' + c.fixture_version], timeout=120, capture_private=False)
-        peer_id = _container_owned(c.peer, self.peer_token)
+                     'netbirdio/netbird:' + c.fixture_version], env=fixture_command_env(c),
+                    timeout=120, capture_private=False)
+        peer_id = _container_owned(c, c.peer, self.peer_token)
         if peer_id is None:
             raise HostGateError('reference_peer_missing')
         for attempt in range(60):
             try:
-                status = run_checked(['docker', 'exec', peer_id, 'netbird', 'status'], timeout=15)
+                status = run_checked(['docker', 'exec', peer_id, 'netbird', 'status'],
+                                     env=fixture_command_env(c), timeout=15)
             except HostGateError:
                 # A newly started daemon may not answer yet; discard private output.
                 status = ''
@@ -422,7 +435,7 @@ class Fixture:
         preserve_fixture = False
         if self.peer_created:
             try:
-                own_peer = _container_owned(c.peer, self.peer_token)
+                own_peer = _container_owned(c, c.peer, self.peer_token)
             except HostGateError:
                 own_peer = False
                 failed = True
@@ -431,11 +444,12 @@ class Fixture:
                 for args in (['docker', 'exec', own_peer, 'netbird', 'down'],
                              ['docker', 'rm', '-f', own_peer]):
                     try:
-                        run_checked(args, timeout=30, capture_private=False)
+                        run_checked(args, env=fixture_command_env(c), timeout=30,
+                                    capture_private=False)
                     except HostGateError:
                         failed = True
                 try:
-                    if _container_owned(c.peer, self.peer_token):
+                    if _container_owned(c, c.peer, self.peer_token):
                         preserve_fixture = True
                         failed = True
                 except HostGateError:
@@ -455,14 +469,15 @@ class Fixture:
         if self.started and _owned(c.fixture_work) and not preserve_fixture:
             try:
                 run_checked([str(ROOT / 'fixtures/upstream/stop.sh'), str(c.fixture_work)],
-                            timeout=120, capture_private=False)
+                            env=fixture_command_env(c), timeout=120, capture_private=False)
             except HostGateError:
                 failed = True
         if self.started and c.fixture_work.exists():
             failed = True
         if self.peer_created:
             try:
-                names = run_checked(['docker', 'ps', '-a', '--format', '{{.Names}}'], timeout=10).splitlines()
+                names = run_checked(['docker', 'ps', '-a', '--format', '{{.Names}}'],
+                                    env=fixture_command_env(c), timeout=10).splitlines()
                 if c.peer in names or host_link_exists('wt0'):
                     failed = True
             except HostGateError:
@@ -509,7 +524,8 @@ class GuestVM:
         return self
 
     def _cmd(self, argv: Sequence[str], timeout: int = 30) -> str:
-        return run_checked(argv, timeout=timeout, capture_private=True)
+        env = fixture_command_env(self.config) if argv[0] == 'docker' else None
+        return run_checked(argv, env=env, timeout=timeout, capture_private=True)
 
     def _acquire(self) -> None:
         c = self.config
@@ -652,12 +668,12 @@ class GuestVM:
         if 'payload' in self.owned:
             name = 'nbpayload-' + c.run_id
             try:
-                payload_id = _container_owned(name, self.payload_token)
+                payload_id = _container_owned(c, name, self.payload_token)
                 if payload_id:
                     self._cmd(['docker', 'rm', '-f', payload_id])
                 # A replacement by the same name must not make cleanup pass
                 # or permit deleting the mounted guest state.
-                if _container_owned(name, self.payload_token):
+                if _container_owned(c, name, self.payload_token):
                     preserve_vm = True
                     failed = True
             except HostGateError:
