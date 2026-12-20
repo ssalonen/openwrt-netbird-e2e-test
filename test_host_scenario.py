@@ -23,6 +23,31 @@ PREFIX = (b'E2E-BASELINE-VERSION: 0.82.0\nE2E-BASELINE-IP: 100.4.5.6\n'
 FINAL = (b'UPGRADE-SERVER-P2P-PASS\nUPGRADE-SERVER-RELAY-PASS\n'
          b'E2E-GUEST-VERSION: 0.84.0\nVERSION-UPGRADE-PASS\nRELAY-OVERLAY-PASS\n')
 
+def test_retired_shell_failure_is_not_an_exact_host_failure():
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'serial'
+        path.write_bytes(b'FAIL: baseline APK not installed\n')
+        evidence = SerialEvidence(path)
+        assert evidence.fixed_failure_record() is None
+        output = StringIO()
+        with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError) as error:
+            await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
+        assert error.exception.reason == 'baseline_collector_exit'
+        assert output.getvalue() == ''
+
+def test_host_omits_retired_text_category_but_reports_active_transport_failure():
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'serial'
+        path.write_bytes(b'E2E-PARSER-CATEGORY: pre-peer-field\n'
+                         b'E2E-TRANSPORT-DIAG: pre-parser-rejected\r\n'
+                         b'FAIL: status-transport-invalid\n')
+        output = StringIO()
+        with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError) as error:
+            await_baseline(SerialEvidence(path), BASE, collector=lambda: 1, attempts=1)
+        assert error.exception.reason == 'baseline_guest_failure'
+        assert output.getvalue() == ('E2E-TRANSPORT-DIAG: pre-parser-rejected\n'
+                                     'FAIL: status-transport-invalid\n')
+
 def test_baseline_payload_last_observed_stage_is_fixed_and_not_proof():
     secret = b'SYNTHETIC_SECRET_DO_NOT_LOG'
     fail = b'FAIL: payload-invalid\n'
@@ -526,228 +551,6 @@ def test_transport_diagnostic_must_immediately_precede_matching_terminal_failure
                 await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
             assert output.getvalue() == ((expected + '\n') if expected else '') + failure.decode() + '\n'
 
-def test_parser_category_requires_exact_adjacent_phase_and_first_terminal_failure():
-    pre = b'E2E-TRANSPORT-DIAG: pre-parser-rejected'
-    post = b'E2E-TRANSPORT-DIAG: post-parser-rejected'
-    category = b'E2E-PARSER-CATEGORY: pre-peer-field'
-    fail = b'FAIL: status-transport-invalid'
-    for data, expected in (
-        (pre + b'\n' + category + b'\n' + fail + b'\n', True),
-        (pre + b'\r\n' + category + b'\r\n' + fail + b'\r\n', True),
-        (post + b'\n' + category + b'\n' + fail + b'\n', False),
-        (category + b'\n' + fail + b'\n', False),
-        (pre + b'\n' + category + b'\nFAIL: package-invalid\n' + fail + b'\n', False),
-        (pre + b'\n' + category + b'\nnoise\n' + fail + b'\n', False),
-        (pre + b'\n' + category + b'\n' + fail + b'\r\r\n', False),
-        (pre + b'\n' + category + b'\r\r\n' + fail + b'\n', False),
-        (pre + b'\n' + category + b'\x00\n' + fail + b'\n', False),
-        (pre + b'\n' + category + b'\rX\n' + fail + b'\n', False),
-        (pre + b'\n' + category + b' SECRET\n' + fail + b'\n', False),
-        (pre + b'\nSECRET ' + category + b'\n' + fail + b'\n', False),
-        (pre + b'\n' + category + b'\n' + fail, False),
-    ):
-        with TemporaryDirectory() as tmp:
-            log = Path(tmp) / 'log'
-            log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
-            evidence = SerialEvidence(log)
-            assert evidence.parser_category_record() == (category.decode() if expected else None)
-            output = StringIO()
-            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
-                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
-            assert (category.decode() + '\n' in output.getvalue()) == expected
-            assert output.getvalue().count('E2E-PARSER-CATEGORY:') == int(expected)
-            assert 'SYNTHETIC_SECRET' not in output.getvalue()
-
-def test_post_parser_category_pairs_only_with_post_parser_diagnostic():
-    with TemporaryDirectory() as tmp:
-        log = Path(tmp) / 'log'
-        log.write_bytes(b'E2E-TRANSPORT-DIAG: post-parser-rejected\n'
-                        b'E2E-PARSER-CATEGORY: post-outside-section\n'
-                        b'FAIL: status-transport-invalid\n')
-        output = StringIO()
-        with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
-            await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
-        assert output.getvalue() == ('E2E-TRANSPORT-DIAG: post-parser-rejected\n'
-                                     'E2E-PARSER-CATEGORY: post-outside-section\n'
-                                     'FAIL: status-transport-invalid\n')
-
-def test_outside_section_requires_exact_adjacent_matching_category_and_first_failure():
-    pre = b'E2E-TRANSPORT-DIAG: pre-parser-rejected'
-    category = b'E2E-PARSER-CATEGORY: pre-outside-section'
-    section = b'E2E-OUTSIDE-SECTION: pre-events'
-    fail = b'FAIL: status-transport-invalid'
-    valid = b'\n'.join((pre, category, section, fail)) + b'\n'
-    cases = ((valid, True), (valid.replace(b'\n', b'\r\n'), True),
-             (valid.replace(section, b'E2E-OUTSIDE-SECTION: post-events'), False),
-             (valid.replace(pre, b'E2E-TRANSPORT-DIAG: post-parser-rejected'), False),
-             (valid.replace(category, b'E2E-PARSER-CATEGORY: pre-outside-field'), False),
-             (valid.replace(section, section + b' SYNTHETIC_SECRET'), False),
-             (valid.replace(section, section + b'\r\r'), False),
-             (valid.replace(section, section + b'\x00'), False),
-             (valid.replace(section, section + b'\v'), False),
-             (valid.replace(section, b'SYNTHETIC_SECRET ' + section), False),
-             (valid.replace(section + b'\n', b''), False),
-             (valid.replace(section + b'\n', section + b'\nnoise\n'), False),
-             (valid.replace(fail + b'\n', b'FAIL: package-invalid\n' + fail + b'\n'), False),
-             (b'FAIL: unknown\n' + valid, False), (valid[:-1], False))
-    for data, expected in cases:
-        with TemporaryDirectory() as tmp:
-            log = Path(tmp) / 'log'
-            log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
-            evidence = SerialEvidence(log)
-            assert evidence.outside_section_record() == (section.decode() if expected else None)
-            output = StringIO()
-            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
-                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
-            assert (section.decode() + '\n' in output.getvalue()) == expected
-            assert 'SYNTHETIC_SECRET' not in output.getvalue()
-    with TemporaryDirectory() as tmp:
-        log = Path(tmp) / 'log'
-        log.write_bytes(valid.replace(b'pre-', b'post-'))
-        output = StringIO()
-        with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
-            await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
-        assert output.getvalue() == ('E2E-TRANSPORT-DIAG: post-parser-rejected\n'
-                                     'E2E-PARSER-CATEGORY: post-outside-section\n'
-                                     'E2E-OUTSIDE-SECTION: post-events\n'
-                                     'FAIL: status-transport-invalid\n')
-
-def test_ssh_subcategory_requires_four_matching_adjacent_records_and_terminal_failure():
-    for phase in ('pre', 'post'):
-        diag = f'E2E-TRANSPORT-DIAG: {phase}-parser-rejected'.encode()
-        category = f'E2E-PARSER-CATEGORY: {phase}-outside-section'.encode()
-        section = f'E2E-OUTSIDE-SECTION: {phase}-ssh'.encode()
-        for shape in ('ssh-entry-shape', 'ssh-continuation-shape', 'ssh-transition-unknown'):
-            marker = f'E2E-SSH-REJECTION: {phase}-{shape}'.encode()
-            fail = b'FAIL: status-transport-invalid'
-            valid = b'\n'.join((diag, category, section, marker, fail)) + b'\n'
-            for data, accepted in (
-                (valid, True), (valid.replace(b'\n', b'\r\n'), True),
-                (valid.replace(marker, marker.replace(phase.encode(), b'post' if phase == 'pre' else b'pre')), False),
-                (valid.replace(section, b'E2E-OUTSIDE-SECTION: ' + phase.encode() + b'-events'), False),
-                (valid.replace(category, b'E2E-PARSER-CATEGORY: ' + phase.encode() + b'-outside-field'), False),
-                (valid.replace(diag, b'E2E-TRANSPORT-DIAG: pre-target-missing'), False),
-                (valid.replace(marker, marker + b' SYNTHETIC_SECRET'), False),
-                (valid.replace(marker, marker + b'\r\r'), False),
-                (valid.replace(marker, b'SYNTHETIC_SECRET ' + marker), False),
-                (valid.replace(marker + b'\n', marker + b'\nnoise\n'), False),
-                (b'FAIL: package-invalid\n' + valid, False),
-                (valid[:-1], False),
-            ):
-                with TemporaryDirectory() as tmp:
-                    log = Path(tmp) / 'log'
-                    log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
-                    evidence = SerialEvidence(log)
-                    assert evidence.ssh_rejection_record() == (marker.decode() if accepted else None)
-                    output = StringIO()
-                    with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
-                        await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
-                    assert (marker.decode() + '\n' in output.getvalue()) == accepted
-                    assert 'SYNTHETIC_SECRET' not in output.getvalue()
-
-def test_ssh_line_class_requires_five_matching_records_and_unknown_transition():
-    for phase in ('pre', 'post'):
-        prefix = (f'E2E-TRANSPORT-DIAG: {phase}-parser-rejected\n'
-                  f'E2E-PARSER-CATEGORY: {phase}-outside-section\n'
-                  f'E2E-OUTSIDE-SECTION: {phase}-ssh\n'
-                  f'E2E-SSH-REJECTION: {phase}-ssh-transition-unknown\n').encode()
-        fail = b'FAIL: status-transport-invalid\n'
-        for kind in ('public-label-missing-separator', 'other-colon-line', 'noncolon-line'):
-            marker = f'E2E-SSH-LINE-CLASS: {phase}-{kind}'.encode()
-            valid = prefix + marker + b'\n' + fail
-            for data, accepted in (
-                (valid, True), (valid.replace(b'\n', b'\r\n'), True),
-                (valid.replace(marker, marker.replace(phase.encode(), b'post' if phase == 'pre' else b'pre')), False),
-                (valid.replace(marker, marker + b' SYNTHETIC_SECRET'), False),
-                (valid.replace(marker, marker + b'\r\r'), False),
-                (valid.replace(marker, marker + b'\x00'), False),
-                (valid.replace(marker, b'prefix' + marker), False),
-                (valid.replace(marker, b'E2E-SSH-LINE-CLASS: ' + phase.encode() + b'-private'), False),
-                (valid.replace(b'ssh-transition-unknown', b'ssh-entry-shape'), False),
-                (valid.replace(b'-ssh\n', b'-events\n'), False),
-                (valid.replace(b'-outside-section\n', b'-outside-field\n'), False),
-                (valid.replace(b'-parser-rejected\n', b'-target-missing\n'), False),
-                (valid.replace(marker + b'\n', marker + b'\nnoise\n'), False),
-                (b'FAIL: unknown\n' + valid, False),
-                (valid[:-1], False),
-            ):
-                with TemporaryDirectory() as tmp:
-                    log = Path(tmp) / 'log'
-                    log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
-                    evidence = SerialEvidence(log)
-                    assert evidence.ssh_line_class_record() == (marker.decode() if accepted else None)
-                    output = StringIO()
-                    with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
-                        await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
-                    assert (marker.decode() + '\n' in output.getvalue()) == accepted
-                    assert 'SYNTHETIC_SECRET' not in output.getvalue()
-
-def test_ssh_line_class_guest_filter_and_host_emit_identical_safe_markers():
-    import subprocess
-    import sys
-    from host_runtime import ROOT
-    for phase in ('pre', 'post'):
-        for kind in ('public-label-missing-separator', 'other-colon-line', 'noncolon-line'):
-            data = (f'E2E-TRANSPORT-DIAG: {phase}-parser-rejected\n'
-                    f'E2E-PARSER-CATEGORY: {phase}-outside-section\n'
-                    f'E2E-OUTSIDE-SECTION: {phase}-ssh\n'
-                    f'E2E-SSH-REJECTION: {phase}-ssh-transition-unknown\n'
-                    f'E2E-SSH-LINE-CLASS: {phase}-{kind}\n'
-                    'FAIL: status-transport-invalid\n').encode()
-            with TemporaryDirectory() as tmp:
-                log = Path(tmp) / 'log'
-                log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
-                guest = subprocess.run([sys.executable, str(ROOT / 'guest-failure.py'), str(log)],
-                                       capture_output=True, text=True, check=True)
-                output = StringIO()
-                with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
-                    await_baseline(SerialEvidence(log), BASE, collector=lambda: 1, attempts=1)
-                assert output.getvalue() == guest.stdout
-                assert 'SYNTHETIC_SECRET' not in guest.stdout + guest.stderr + output.getvalue()
-
-def test_outside_label_requires_exact_adjacent_matching_category_and_first_terminal_failure():
-    pre = b'E2E-TRANSPORT-DIAG: pre-parser-rejected'
-    category = b'E2E-PARSER-CATEGORY: pre-outside-field'
-    label = b'E2E-OUTSIDE-LABEL: pre-os'
-    fail = b'FAIL: status-transport-invalid'
-    valid = pre + b'\n' + category + b'\n' + label + b'\n' + fail + b'\n'
-    for data, expected in (
-        (valid, True), (valid.replace(b'\n', b'\r\n'), True),
-        (valid.replace(label, b'E2E-OUTSIDE-LABEL: post-os'), False),
-        (valid.replace(category, b'E2E-PARSER-CATEGORY: pre-peer-field'), False),
-        (valid.replace(label, label + b' SYNTHETIC_SECRET'), False),
-        (valid.replace(label, label + b'\r\r'), False),
-        (valid.replace(label, label + b'\x00'), False),
-        (valid.replace(label, b'SYNTHETIC_SECRET ' + label), False),
-        (valid.replace(label + b'\n', b''), False),
-        (valid.replace(label + b'\n', label + b'\nnoise\n'), False),
-        (valid.replace(fail + b'\n', b'FAIL: package-invalid\n' + fail + b'\n'), False),
-        (b'FAIL: unknown\n' + valid, False),
-        (valid[:-1], False),
-    ):
-        with TemporaryDirectory() as tmp:
-            log = Path(tmp) / 'log'
-            log.write_bytes(b'password=SYNTHETIC_SECRET\n' + data)
-            evidence = SerialEvidence(log)
-            assert evidence.outside_label_record() == (label.decode() if expected else None)
-            output = StringIO()
-            with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
-                await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
-            assert (label.decode() + '\n' in output.getvalue()) == expected
-            assert 'SYNTHETIC_SECRET' not in output.getvalue()
-    with TemporaryDirectory() as tmp:
-        log = Path(tmp) / 'log'
-        log.write_bytes(valid.replace(b'pre-', b'post-'))
-        evidence = SerialEvidence(log)
-        assert evidence.outside_label_record() == 'E2E-OUTSIDE-LABEL: post-os'
-        output = StringIO()
-        with redirect_stderr(output), unittest.TestCase().assertRaises(HostGateError):
-            await_baseline(evidence, BASE, collector=lambda: 1, attempts=1)
-        assert output.getvalue() == ('E2E-TRANSPORT-DIAG: post-parser-rejected\n'
-                                     'E2E-PARSER-CATEGORY: post-outside-field\n'
-                                     'E2E-OUTSIDE-LABEL: post-os\n'
-                                     'FAIL: status-transport-invalid\n')
-
 def test_guest_failure_filter_does_not_substring_print_transport_diagnostic():
     import subprocess
     import sys
@@ -771,7 +574,7 @@ def test_guest_diagnostic_survives_cleanup_without_changing_partial_result():
         c = config(tmp)
         c.state.mkdir()
         log = c.state / 'console.log'
-        log.write_bytes(b'FAIL: baseline APK not installed\nFAIL: status-transport-invalid\n'
+        log.write_bytes(b'FAIL: package-invalid\nFAIL: status-transport-invalid\n'
                         b'FAIL: unknown SYNTHETIC_SECRET\n')
         output = StringIO()
         def scenario(_):
@@ -784,7 +587,7 @@ def test_guest_diagnostic_survives_cleanup_without_changing_partial_result():
         assert error.exception.reason == 'baseline_guest_failure'
         assert error.exception.__context__ is None
         assert not log.exists()
-        assert output.getvalue() == 'FAIL: baseline APK not installed\n'
+        assert output.getvalue() == 'FAIL: package-invalid\n'
         assert json.loads((Path(tmp) / 'e2e-result.json').read_text()) == {
             'version_upgrade': True, 'server_migration': False,
             'server_migration_reason': 'baseline_guest_failure'}

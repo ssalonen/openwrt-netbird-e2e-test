@@ -47,12 +47,12 @@ def test_failure_marker_waits_for_complete_serial_line():
                 conn.sendall(b'UPGRADE-STAGE: baseline-package\r\nFAIL: ')
                 time.sleep(0.1)
                 try:
-                    conn.sendall(b'baseline APK not installed\r\n')
+                    conn.sendall(b'package-invalid\r\n')
                 except BrokenPipeError:
                     pass
             proc.communicate(timeout=10)
             assert proc.returncode == 1
-            assert b'FAIL: baseline APK not installed\r\n' in log_path.read_bytes()
+            assert b'FAIL: package-invalid\r\n' in log_path.read_bytes()
 
 
 def test_collector_requires_completed_exact_success_record():

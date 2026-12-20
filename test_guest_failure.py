@@ -8,21 +8,30 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 SECRET = b'SYNTHETIC_SECRET_DO_NOT_LOG'
 MARKERS = (
-    b'UPGRADE-STAGE: baseline-p2p',
-    b'UPGRADE-BASELINE-READY',
-    b'FAIL: status-transport-invalid',
-    b'E2E-FETCH-DIAG: required-transport-not-in-status',
-    b'E2E-TRANSPORT-DIAG: pre-initial-idle',
-    b'E2E-PARSER-CATEGORY: pre-peer-field',
-    b'E2E-PARSER-CATEGORY: post-outside-section',
-    b'E2E-OUTSIDE-LABEL: pre-os',
-    b'E2E-OUTSIDE-LABEL: post-unknown',
-    b'E2E-CANDIDATE-ACTUAL: unavailable',
-    b'E2E-CANDIDATE-ACTUAL: 0.82.0 0.84.0',
+    b'UPGRADE-STAGE: baseline-p2p', b'UPGRADE-BASELINE-READY',
+    b'FAIL: status-transport-invalid', b'E2E-TRANSPORT-DIAG: pre-initial-idle',
+    b'UPGRADE-STAGE: baseline-package', b'UPGRADE-STAGE: baseline-service',
+    b'UPGRADE-STAGE: baseline-enrollment', b'UPGRADE-STATE-PASS',
+    b'UPGRADE-KEYLESS-PASS', b'UPGRADE-P2P-PASS',
 )
 
 
 class FailureFilterTests(unittest.TestCase):
+    def test_retired_shell_marker_is_not_published_but_active_chain_is(self):
+        data = (b'E2E-CONTROL-SUBCATEGORY: daemon-state-connecting\n'
+                b'E2E-JSON-CATEGORY: control-field-or-state\n'
+                b'E2E-VERSION-DIAG: schema-rejected\n'
+                b'FAIL: status-versions-invalid\n'
+                b'E2E-PARSER-CATEGORY: pre-peer-field\n'
+                b'E2E-FETCH-DIAG: required-transport-not-in-status\n'
+                b'E2E-CANDIDATE-ACTUAL: unavailable\n'
+                b'FAIL: baseline APK not installed\n')
+        self.assertEqual(self.run_filter(data), [
+            'E2E-CONTROL-SUBCATEGORY: daemon-state-connecting',
+            'E2E-JSON-CATEGORY: control-field-or-state',
+            'E2E-VERSION-DIAG: schema-rejected',
+            'FAIL: status-versions-invalid'])
+
     def test_server_proof_stage_is_first_failure_paired_and_cap_atomic(self):
         diag = b'E2E-TRANSPORT-DIAG: pre-target-mismatch'
         fail = b'FAIL: status-transport-invalid'
@@ -346,77 +355,6 @@ class FailureFilterTests(unittest.TestCase):
                                                  MARKERS[3], MARKERS[4], MARKERS[5],
                                                  MARKERS[6], MARKERS[0], MARKERS[1])][-8:])
 
-    def test_outside_section_filter_requires_first_terminal_paired_failure(self):
-        for phase in ('pre', 'post'):
-            diag = ('E2E-TRANSPORT-DIAG: ' + phase + '-parser-rejected').encode()
-            category = ('E2E-PARSER-CATEGORY: ' + phase + '-outside-section').encode()
-            section = ('E2E-OUTSIDE-SECTION: ' + phase + '-events').encode()
-            fail = b'FAIL: status-transport-invalid'
-            valid = b'\n'.join((diag, category, section, fail)) + b'\n'
-            for data, expected in (
-                (valid, True), (valid.replace(b'\n', b'\r\n'), True),
-                (section + b'\n', False),
-                (valid.replace(diag, b'E2E-TRANSPORT-DIAG: pre-target-missing'), False),
-                (valid.replace(category, b'E2E-PARSER-CATEGORY: pre-peer-field'), False),
-                (valid.replace(section, section + b'\r\r'), False),
-                (valid.replace(section, section + SECRET), False),
-                (valid.replace(section, b'prefix' + section), False),
-                (valid.replace(section, section + b'\x00'), False),
-                (valid.replace(section + b'\n', section + b'\nnoise\n'), False),
-                (b'FAIL: package-invalid\n' + valid, False),
-                (valid[:-1], False),
-            ):
-                with self.subTest(phase=phase, data=data):
-                    result = self.run_filter(b'password=' + SECRET + b'\n' + data)
-                    self.assertEqual(section.decode() in result, expected)
-
-    def test_ssh_filter_requires_phase_paired_terminal_failure(self):
-        for phase in ('pre', 'post'):
-            diag = ('E2E-TRANSPORT-DIAG: ' + phase + '-parser-rejected').encode()
-            category = ('E2E-PARSER-CATEGORY: ' + phase + '-outside-section').encode()
-            section = ('E2E-OUTSIDE-SECTION: ' + phase + '-ssh').encode()
-            for shape in ('ssh-entry-shape', 'ssh-continuation-shape', 'ssh-transition-unknown'):
-                marker = ('E2E-SSH-REJECTION: ' + phase + '-' + shape).encode()
-                valid = b'\n'.join((diag, category, section, marker,
-                                    b'FAIL: status-transport-invalid')) + b'\n'
-                for data, expected in (
-                    (valid, True), (valid.replace(b'\n', b'\r\n'), True),
-                    (valid.replace(marker, marker + SECRET), False),
-                    (valid.replace(marker, marker + b'\r\r'), False),
-                    (valid.replace(section, b'E2E-OUTSIDE-SECTION: ' + phase.encode() + b'-events'), False),
-                    (valid.replace(diag, b'E2E-TRANSPORT-DIAG: pre-target-missing'), False),
-                    (valid.replace(marker + b'\n', marker + b'\nnoise\n'), False),
-                    (b'FAIL: package-invalid\n' + valid, False),
-                    (valid[:-1], False),
-                ):
-                    with self.subTest(phase=phase, shape=shape, data=data):
-                        result = self.run_filter(b'password=' + SECRET + b'\n' + data)
-                        self.assertEqual(marker.decode() in result, expected)
-
-    def test_ssh_line_class_filter_requires_unknown_transition_and_first_failure(self):
-        for phase in ('pre', 'post'):
-            prefix = (f'E2E-TRANSPORT-DIAG: {phase}-parser-rejected\n'
-                      f'E2E-PARSER-CATEGORY: {phase}-outside-section\n'
-                      f'E2E-OUTSIDE-SECTION: {phase}-ssh\n'
-                      f'E2E-SSH-REJECTION: {phase}-ssh-transition-unknown\n').encode()
-            for kind in ('public-label-missing-separator', 'other-colon-line', 'noncolon-line'):
-                marker = f'E2E-SSH-LINE-CLASS: {phase}-{kind}'.encode()
-                valid = prefix + marker + b'\nFAIL: status-transport-invalid\n'
-                for data, accepted in (
-                    (valid, True), (valid.replace(b'\n', b'\r\n'), True),
-                    (valid.replace(marker, marker + SECRET), False),
-                    (valid.replace(marker, marker + b'\r\r'), False),
-                    (valid.replace(marker, marker + b'\x00'), False),
-                    (valid.replace(marker, marker.replace(phase.encode(), b'post' if phase == 'pre' else b'pre')), False),
-                    (valid.replace(b'ssh-transition-unknown', b'ssh-entry-shape'), False),
-                    (valid.replace(marker + b'\n', marker + b'\nnoise\n'), False),
-                    (b'FAIL: unknown\n' + valid, False),
-                    (valid[:-1], False),
-                ):
-                    with self.subTest(phase=phase, kind=kind, data=data):
-                        result = self.run_filter(b'password=' + SECRET + b'\n' + data)
-                        self.assertEqual(marker.decode() in result, accepted)
-                        self.assertNotIn(SECRET.decode(), '\n'.join(result))
 
 
 if __name__ == '__main__':
