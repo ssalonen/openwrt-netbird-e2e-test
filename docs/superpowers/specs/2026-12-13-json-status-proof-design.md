@@ -1,5 +1,7 @@
 # Structured NetBird status proof for the disposable OpenWrt E2E guest
 
+> Historical design: the text parser retained for negative fixtures here was subsequently removed by the [readability refactor](2026-12-20-python-e2e-readability-design.md). The active guest has no text fallback.
+
 ## Intent and evidence
 
 Draft PR #1 must demonstrate a historical `0.82.0-r1` → `0.84.0-r1` in-place upgrade, same-disk identity/state/IP continuity, target-peer P2P and forced relay with fresh nonce payloads, and cleanup on x86_64 and arm64. The Python guest currently parses the complete human-readable `netbird status -d` document to establish transport. On exact head `7dd0ddd409ed259d94485888a9a69dd4fecbb163`, hosted run [49057477942](https://github.com/ssalonen/openwrt-netbird-e2e-test/actions/runs/49057477942) built both images and passed both cleanup gates, but both baseline guests failed before P2P proof: fixed diagnostics identify an unindented, colon-bearing line while the text parser's SSH section is active. The line and its source are unknown. Do not call this a NetBird transport failure or infer its content.

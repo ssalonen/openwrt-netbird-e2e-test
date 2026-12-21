@@ -9,8 +9,10 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from host_runtime import HostGateError
-from host_scenario import SerialEvidence, _execute, migrate_server
-from test_host_scenario import PREFIX, config
+from host_serial import SerialEvidence
+from host_scenario import _execute, migrate_server
+from serial_test_fixtures import PREFIX
+from test_host_scenario import config
 
 SCRIPT = Path(__file__).parent / 'fixtures/upstream/upgrade-server.sh'
 

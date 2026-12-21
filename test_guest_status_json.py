@@ -15,7 +15,7 @@ from guest_status_json import (ControlSubcategory, JSONRejection, StatusSchemaFa
 def test_source_category_allowlist_matches_host_excerpt():
     import importlib.util
     from pathlib import Path
-    from host_scenario import _json_categories
+    from host_serial import _json_categories
     spec = importlib.util.spec_from_file_location('guest_failure', Path(__file__).with_name('guest-failure.py'))
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -24,7 +24,7 @@ def test_source_category_allowlist_matches_host_excerpt():
     assert module.JSON_CATEGORIES == expected
     assert _json_categories() == {item.encode('ascii') for item in expected}
     subtypes = {'E2E-CONTROL-SUBCATEGORY: ' + item.value for item in ControlSubcategory}
-    from host_scenario import _control_subcategories
+    from host_serial import _control_subcategories
     assert module.CONTROL_SUBCATEGORIES == subtypes
     assert _control_subcategories() == {item.encode('ascii') for item in subtypes}
     assert {item.value for item in ControlSubcategory} == {
